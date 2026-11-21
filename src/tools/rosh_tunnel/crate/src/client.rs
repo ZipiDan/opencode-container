@@ -22,10 +22,16 @@ const POLL: Duration = Duration::from_millis(20);
 
 pub fn run(cfg: ClientConfig) -> i32 {
     let log = Logger::new(!cfg.quiet, false, cfg.log_path.clone());
-    let state_path = cfg
-        .state_path
-        .clone()
-        .unwrap_or_else(|| crate::ticket::state_path(&cfg.endpoint));
+    let state_path = match cfg.state_path.clone() {
+        Some(p) => p,
+        None => match crate::ticket::state_path(&cfg.endpoint) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[rosh_tunnel] {e}");
+                return 2;
+            }
+        },
+    };
 
     if cfg.forget {
         return match std::fs::remove_file(&state_path) {
@@ -191,7 +197,9 @@ fn leer_welcome(chan: &mut Channel) -> Result<([u8; 16], [u8; 32]), String> {
 }
 
 fn ejecutar(chan: &mut Channel, con_stdin: bool) -> i32 {
-    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+    // Acotado: si el server no drena, el stdin local se frena en vez de
+    // acumularse en la memoria del cliente.
+    let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(4);
     if con_stdin {
         thread::spawn(move || {
             let stdin = std::io::stdin();

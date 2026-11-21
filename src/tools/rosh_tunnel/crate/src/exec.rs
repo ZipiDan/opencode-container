@@ -16,6 +16,57 @@ use sha2::{Digest, Sha256};
 
 const DEFAULT_BIN: &str = "/usr/local/bin/landlock_rosh";
 const BIN_NAME: &str = "landlock_rosh";
+/// PATH que se le da al comando si el server no tiene uno.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Variables que sí viajan al comando en modo entorno limpio.
+const BASELINE: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TZ",
+];
+
+/// Política de entorno para el comando remoto.
+///
+/// Por defecto el hijo **no hereda** el entorno del server: se limpia y se
+/// pasan sólo las variables de `BASELINE`, los ajustes `LANDLOCK_*` del operador
+/// y las que se pidan con `--env`. Heredar el entorno filtraba credenciales
+/// (`AWS_*`, `GITHUB_TOKEN`, …) y el `SSH_AUTH_SOCK` del operador, que Landlock
+/// no media (es un socket Unix): era una escalada real, no higiene.
+pub struct EnvPolicy {
+    pub pass: Vec<String>,
+    pub all: bool,
+}
+
+impl EnvPolicy {
+    pub fn env_for(&self, parent: &[(String, String)], client_id: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = if self.all {
+            parent.to_vec()
+        } else {
+            parent
+                .iter()
+                .filter(|(k, _)| {
+                    BASELINE.contains(&k.as_str())
+                        || k.starts_with("LC_")
+                        || k.starts_with("LANDLOCK_")
+                })
+                .cloned()
+                .collect()
+        };
+        if !self.all && !out.iter().any(|(k, _)| k == "PATH") {
+            out.push(("PATH".to_string(), DEFAULT_PATH.to_string()));
+        }
+        for name in &self.pass {
+            if let Some((_, v)) = parent.iter().find(|(k, _)| k == name) {
+                out.retain(|(k, _)| k != name);
+                out.push((name.clone(), v.clone()));
+            }
+        }
+        // Siempre: identidad para la auditoría y nada que falsee el origen SSH.
+        out.retain(|(k, _)| {
+            k != "LANDLOCK_CLIENT_ID" && k != "SSH_CONNECTION" && k != "SSH_ORIGINAL_COMMAND"
+        });
+        out.push(("LANDLOCK_CLIENT_ID".to_string(), client_id.to_string()));
+        out
+    }
+}
 
 pub struct Landlock {
     pub path: PathBuf,
@@ -35,37 +86,41 @@ impl Landlock {
                     return Err(format!("{} no es ejecutable", p.display()));
                 }
             }
-            None => match which(BIN_NAME) {
-                Some(p) => p,
-                None => {
-                    let fallback = PathBuf::from(DEFAULT_BIN);
-                    if is_executable(&fallback) {
-                        fallback
-                    } else {
-                        return Err(format!(
-                            "no encontré {BIN_NAME}: usá --landlock-path o ponelo en PATH"
-                        ));
-                    }
+            None => {
+                // Primero la ubicación estándar (predecible y root-owned); el
+                // PATH queda como respaldo, nunca como primera opción.
+                let estandar = PathBuf::from(DEFAULT_BIN);
+                if is_executable(&estandar) {
+                    estandar
+                } else if let Some(p) = which(BIN_NAME) {
+                    p
+                } else {
+                    return Err(format!(
+                        "no encontré un {BIN_NAME} ejecutable y no escribible por grupo/otros: \
+                         usá --landlock-path, instalalo en {DEFAULT_BIN} o ponelo en PATH"
+                    ));
                 }
-            },
+            }
         };
         Ok(Landlock { path, args })
     }
 
     /// Lanza el comando dentro de la jaula. `process_group(0)` aísla al hijo en
     /// su propio grupo para poder matarlo (y a sus descendientes) de una vez.
-    pub fn spawn(&self, cmd: &str, client_id: &str) -> Result<Child, String> {
+    pub fn spawn(&self, cmd: &str, client_id: &str, env: &EnvPolicy) -> Result<Child, String> {
         let mut c = Command::new(&self.path);
         c.args(&self.args).arg("-c").arg(cmd);
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // El server puede correr dentro de una sesión SSH: si el hijo heredara
-        // SSH_CONNECTION, landlock_rosh atribuiría el comando a ese origen en
-        // vez de al cliente del túnel.
-        c.env_remove("SSH_CONNECTION");
-        c.env_remove("SSH_ORIGINAL_COMMAND");
-        c.env("LANDLOCK_CLIENT_ID", client_id);
+        // Entorno limpio: el hijo recibe sólo la política (BASELINE + LANDLOCK_*
+        // + --env). Heredar todo filtraba credenciales del operador y el
+        // SSH_AUTH_SOCK, que Landlock no media (es un socket, no un path).
+        c.env_clear();
+        let parent: Vec<(String, String)> = std::env::vars().collect();
+        for (k, v) in env.env_for(&parent, client_id) {
+            c.env(k, v);
+        }
         c.process_group(0);
         c.spawn()
             .map_err(|e| format!("{}: {e}", self.path.display()))
@@ -92,12 +147,37 @@ pub fn probe(ll: &Landlock) -> Result<(), String> {
     ))
 }
 
-pub fn kill_group(child: &mut Child) {
+/// ¿El hijo terminó? Se consulta con `waitid(WNOWAIT)` para **no** recolectarlo:
+/// mientras el zombi conserva el PID, el PGID no puede reciclarse y el kill de
+/// abajo es seguro.
+pub fn child_exited(pid: i32) -> Result<bool, String> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(true);
+        }
+        return Err(format!("waitid: {e}"));
+    }
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Mata el grupo del hijo (SIGKILL a `-pid`). No recolecta: el llamador hace
+/// `child.wait()`. Pensado para ejecutarse mientras el líder sigue siendo un
+/// zombi, así el PGID no puede haberse reasignado a otro grupo.
+pub fn kill_group(child: &Child) {
     let pid = child.id() as i32;
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
-    let _ = child.wait();
 }
 
 pub fn exit_code(status: ExitStatus) -> i32 {
@@ -125,7 +205,10 @@ fn is_executable(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(m) => {
             use std::os::unix::fs::PermissionsExt;
-            m.is_file() && m.permissions().mode() & 0o111 != 0
+            let writable = m.permissions().mode() & 0o022 != 0;
+            // Un binario que el grupo o cualquiera puede escribir es un vector
+            // de sustitución: el sha256 se imprime, pero no se fija.
+            !writable && m.is_file() && m.permissions().mode() & 0o111 != 0
         }
         Err(_) => false,
     }

@@ -18,6 +18,7 @@ use crate::codec::base32_decode;
 pub const DEFAULT_PORT: u16 = 4599;
 pub const DEFAULT_ENROLL_SECS: u64 = 300;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 10;
+pub const DEFAULT_SESSION_LIFETIME_SECS: u64 = 3600;
 
 pub enum Action {
     Help,
@@ -39,6 +40,12 @@ pub struct ServerConfig {
     pub show_commands: bool,
     pub quiet: bool,
     pub log_path: Option<PathBuf>,
+    /// Variables del entorno del server que sí viajan al comando (`--env`).
+    pub env_pass: Vec<String>,
+    /// Heredar todo el entorno (`--env-all`): explícito y ruidoso.
+    pub env_all: bool,
+    /// Vida absoluta de un ticket (`None` = sin límite).
+    pub session_lifetime: Option<Duration>,
 }
 
 pub struct ClientConfig {
@@ -125,6 +132,9 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
         show_commands: true,
         quiet: false,
         log_path: None,
+        env_pass: Vec::new(),
+        env_all: false,
+        session_lifetime: Some(Duration::from_secs(DEFAULT_SESSION_LIFETIME_SECS)),
     };
 
     let mut i = 0;
@@ -210,6 +220,27 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
             "--log" => {
                 let v = value_of(raw, &mut i, inline, name)?;
                 cfg.log_path = Some(PathBuf::from(v));
+            }
+            "--env" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                for var in v.split(',') {
+                    let var = var.trim();
+                    if !var.is_empty() {
+                        cfg.env_pass.push(var.to_string());
+                    }
+                }
+            }
+            "--env-all" => cfg.env_all = true,
+            "--session-lifetime" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                let secs: u64 = v
+                    .parse()
+                    .map_err(|_| format!("--session-lifetime inválido: {v}"))?;
+                cfg.session_lifetime = if secs == 0 {
+                    None
+                } else {
+                    Some(Duration::from_secs(secs))
+                };
             }
             "--no-probe" => cfg.probe = false,
             "--show-commands" => cfg.show_commands = true,
@@ -387,6 +418,29 @@ mod tests {
         assert!(cfg.probe);
         assert!(cfg.show_commands);
         assert!(!cfg.quiet);
+    }
+
+    #[test]
+    fn env_acepta_lista_y_repetidos() {
+        let cfg = server(&[
+            "--server",
+            "--env",
+            "AWS_PROFILE,VAULT_ADDR",
+            "--env",
+            "DOCKER_HOST",
+        ]);
+        assert_eq!(
+            cfg.env_pass,
+            vec!["AWS_PROFILE", "VAULT_ADDR", "DOCKER_HOST"]
+        );
+        assert!(!cfg.env_all);
+    }
+
+    #[test]
+    fn por_defecto_no_hereda_entorno() {
+        let cfg = server(&["--server"]);
+        assert!(cfg.env_pass.is_empty());
+        assert!(!cfg.env_all);
     }
 
     #[test]

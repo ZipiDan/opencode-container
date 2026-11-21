@@ -8,9 +8,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{ChildStdin, ExitStatus};
+use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,6 +25,15 @@ use crate::ticket::TicketStore;
 use crate::wire::Frame;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshakes concurrentes admitidos (antes de autenticar). Acota el DoS de
+/// enrolamiento: un peer sin credencial no puede ocupar todos los slots de
+/// `--max-connections` ni bloquear al cliente legítimo.
+const MAX_HANDSHAKE_SLOTS: usize = 4;
+/// Bloques de 8 KiB en vuelo por conexión y por flujo. Acota la memoria a
+/// ~128 KiB por stream: si el cliente deja de leer, el comando se frena por
+/// contrapresión (antes un cliente que no leía llevaba el server a 11 GB).
+const OUT_QUEUE: usize = 16;
+const IN_QUEUE: usize = 4;
 /// Timeout de lectura del canal: es el "tick" del loop que multiplexa socket y
 /// salida del comando en un solo hilo (así el estado de Noise no se comparte).
 const POLL: Duration = Duration::from_millis(20);
@@ -47,11 +56,29 @@ fn install_signals() {
     }
 }
 
-/// Estado del token: `Claimed` evita que dos handshakes concurrentes con el
-/// mismo token ganen los dos.
+/// Contador con decremento RAII: si el hilo de la conexión entra en pánico, el
+/// slot se libera igual. Antes, diez pánicos dejaban el server rechazando todo.
+struct SlotGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> SlotGuard<'a> {
+        SlotGuard { counter }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Estado del token. No hay estado intermedio "reclamado": el token se prueba
+/// sin mutar nada y se consume con un CAS **después** de que el handshake
+/// autenticó, así un peer sin credencial no puede dejarlo tomado.
 enum TokenSlot {
     Available([u8; 32]),
-    Claimed([u8; 32]),
     Consumed,
 }
 
@@ -59,6 +86,8 @@ struct Shared {
     token: Mutex<TokenSlot>,
     tickets: Mutex<TicketStore>,
     active: AtomicUsize,
+    handshakes: AtomicUsize,
+    env: crate::exec::EnvPolicy,
     enrolled: AtomicBool,
     last_activity: Mutex<Instant>,
     landlock: Landlock,
@@ -67,24 +96,42 @@ struct Shared {
 }
 
 impl Shared {
-    fn claim_token(&self) -> Option<[u8; 32]> {
-        let mut slot = self.token.lock().unwrap();
-        if let TokenSlot::Available(psk) = *slot {
-            *slot = TokenSlot::Claimed(psk);
-            return Some(psk);
+    /// Lee el token sin cambiar su estado (se usa para intentar el handshake).
+    fn token_psk(&self) -> Option<[u8; 32]> {
+        match *self.token.lock().unwrap() {
+            TokenSlot::Available(psk) => Some(psk),
+            TokenSlot::Consumed => None,
         }
-        None
     }
 
-    fn release_token(&self) {
+    /// CAS `available → consumed`: sólo uno de los handshakes concurrentes con
+    /// el mismo token gana. Se llama después de autenticar.
+    fn consume_token(&self) -> bool {
         let mut slot = self.token.lock().unwrap();
-        if let TokenSlot::Claimed(psk) = *slot {
+        if let TokenSlot::Available(_) = *slot {
+            *slot = TokenSlot::Consumed;
+            return true;
+        }
+        false
+    }
+
+    /// Devuelve el token a `available` si el WELCOME no llegó al cliente
+    /// (nunca se emitió ticket, así que no queda nada colgado).
+    fn release_token(&self, psk: [u8; 32]) {
+        let mut slot = self.token.lock().unwrap();
+        if let TokenSlot::Consumed = *slot {
             *slot = TokenSlot::Available(psk);
         }
     }
 
-    fn consume_token(&self) {
-        *self.token.lock().unwrap() = TokenSlot::Consumed;
+    /// Reserva un slot de handshake concurrente; falla si ya hay demasiados.
+    fn enter_handshake(&self) -> Result<SlotGuard<'_>, String> {
+        let previos = self.handshakes.fetch_add(1, Ordering::SeqCst);
+        if previos >= MAX_HANDSHAKE_SLOTS {
+            self.handshakes.fetch_sub(1, Ordering::SeqCst);
+            return Err("demasiados handshakes en curso".to_string());
+        }
+        Ok(SlotGuard::new(&self.handshakes))
     }
 
     fn touch(&self) {
@@ -160,6 +207,8 @@ pub fn run(cfg: ServerConfig) -> i32 {
         eprintln!("[rosh_tunnel] FATAL: {e}");
         return 2;
     }
+    // Con --port 0 el puerto lo elige el kernel: se lee del listener.
+    let listen = listener.local_addr().unwrap_or(resolved.listen);
 
     let token = match codec::random_32() {
         Ok(t) => t,
@@ -176,13 +225,18 @@ pub fn run(cfg: ServerConfig) -> i32 {
         }
     }
 
-    imprimir_banner(&resolved.listen, &cfg, &token_texto);
+    imprimir_banner(&listen, &cfg, &token_texto);
 
     install_signals();
     let shared = Arc::new(Shared {
         token: Mutex::new(TokenSlot::Available(token)),
-        tickets: Mutex::new(TicketStore::new()),
+        tickets: Mutex::new(TicketStore::new(cfg.session_lifetime)),
         active: AtomicUsize::new(0),
+        handshakes: AtomicUsize::new(0),
+        env: crate::exec::EnvPolicy {
+            pass: cfg.env_pass.clone(),
+            all: cfg.env_all,
+        },
         enrolled: AtomicBool::new(false),
         last_activity: Mutex::new(Instant::now()),
         landlock,
@@ -190,7 +244,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
         log,
     });
 
-    accept_loop(&cfg, listener, &shared, resolved.listen)
+    accept_loop(&cfg, listener, &shared, listen)
 }
 
 fn accept_loop(
@@ -230,8 +284,9 @@ fn accept_loop(
                 }
                 let estado = Arc::clone(shared);
                 thread::spawn(move || {
+                    // El guard libera el slot aunque `handle` entre en pánico.
+                    let _slot = SlotGuard::new(&estado.active);
                     handle(&estado, stream, peer);
-                    estado.active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -281,35 +336,33 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
         .map_err(|e| format!("timeout: {e}"))?;
 
     let pre = net::read_preamble(&mut stream)?;
-    let mut reclamado = false;
+
+    // La credencial se PRUEBA sin mutar estado: el token se consume recién
+    // cuando el handshake autenticó. Reclamarlo antes permitía que un peer sin
+    // credencial lo dejara tomado 10 s y bloqueara el enrolamiento.
+    let es_token = pre.mode == MODE_TOKEN;
     let candidatos: Vec<[u8; 32]> = match pre.mode {
-        MODE_TOKEN => match shared.claim_token() {
-            Some(psk) => {
-                reclamado = true;
-                vec![psk]
-            }
-            None => return Err("token ya consumido".to_string()),
-        },
+        MODE_TOKEN => shared.token_psk().into_iter().collect(),
         MODE_RESUME => shared.tickets.lock().unwrap().candidates(&pre.client_id),
         otro => return Err(format!("modo de credencial desconocido: {otro}")),
     };
     if candidatos.is_empty() {
-        return Err("ticket desconocido".to_string());
+        // Mensaje genérico: a un peer sin credencial no se le confirma si el
+        // token existe, ya se usó, o si el ticket es desconocido.
+        return Err("credencial rechazada".to_string());
     }
 
-    let transport = match net::handshake_responder(&mut stream, &pre, &candidatos) {
-        Ok(t) => t,
-        Err(e) => {
-            if reclamado {
-                shared.release_token();
-            }
-            return Err(e);
-        }
-    };
+    let _slot = shared.enter_handshake()?;
+    let transport = net::handshake_responder(&mut stream, &pre, &candidatos)?;
 
-    // La credencial se compromete recién cuando el WELCOME salió: si el canal
-    // se corta justo ahí, el token no se quema y el cliente puede reintentar.
-    let client_id = if reclamado {
+    if es_token && !shared.consume_token() {
+        // Otro handshake concurrente con el mismo token ganó el CAS.
+        return Err("credencial rechazada".to_string());
+    }
+
+    // Si el WELCOME no sale, la credencial no se comprometió: se devuelve el
+    // token (nunca se emitió ticket) para que el cliente pueda reintentar.
+    let client_id = if es_token {
         codec::random_16()?
     } else {
         pre.client_id
@@ -319,13 +372,12 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
     let mut chan = Channel::new(stream, transport);
     chan.set_read_timeout(POLL)?;
     if let Err(e) = chan.write(&Frame::Welcome { client_id, secret }) {
-        if reclamado {
-            shared.release_token();
+        if es_token {
+            shared.release_token(candidatos[0]);
         }
         return Err(e);
     }
-    if reclamado {
-        shared.consume_token();
+    if es_token {
         shared.tickets.lock().unwrap().create(client_id, secret);
     } else if shared
         .tickets
@@ -334,12 +386,12 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
         .rotate(&client_id, secret)
         .is_none()
     {
-        return Err("ticket desconocido al rotar".to_string());
+        return Err("credencial rechazada".to_string());
     }
 
     let src = peer.to_string();
     let client = codec::hex_encode(&client_id);
-    let modo = if reclamado { "token" } else { "ticket" };
+    let modo = if es_token { "token" } else { "ticket" };
     shared.enrolled.store(true, Ordering::SeqCst);
     shared.touch();
     shared
@@ -401,7 +453,7 @@ fn run_command(
         .event(src, client, "start", &format!("cmd=\"{}\"", sanear(cmd)));
     let inicio = Instant::now();
 
-    let mut child = match shared.landlock.spawn(cmd, client) {
+    let mut child = match shared.landlock.spawn(cmd, client, &shared.env) {
         Ok(c) => c,
         Err(e) => {
             let _ = chan.write(&Frame::Error(e.clone()));
@@ -415,17 +467,21 @@ fn run_command(
         }
     };
 
-    let (tx_out, rx_out) = mpsc::channel::<Salida>();
+    // Canales ACOTADOS: si el cliente deja de leer, los lectores se bloquean al
+    // llenarse la cola y el hijo se frena por contrapresión (presión real sobre
+    // el pipe), en vez de acumular la salida en RAM sin techo.
+    let (tx_out, rx_out) = mpsc::sync_channel::<Salida>(OUT_QUEUE);
     // Los lectores no se unen: se los deja terminar con el cierre de los pipes
     // (el drenaje de abajo espera el cierre del canal, que ocurre cuando ambos
     // salen). Unirse a ciegas colgaría el hilo si un nieto retiene la salida.
     pump_reader(child.stdout.take(), false, tx_out.clone());
     pump_reader(child.stderr.take(), true, tx_out);
-    let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>();
+    let (tx_in, rx_in) = mpsc::sync_channel::<Vec<u8>>(IN_QUEUE);
     let h_in = pump_stdin(child.stdin.take(), rx_in);
     let mut stdin_tx = Some(tx_in);
 
-    let mut status: Option<ExitStatus> = None;
+    let pid = child.id() as i32;
+    let mut exit = false;
     let mut falla: Option<String> = None;
 
     'cmd: loop {
@@ -449,7 +505,8 @@ fn run_command(
             }
         }
 
-        // 2) tramas del cliente -> stdin del hijo
+        // 2) tramas del cliente -> stdin del hijo. El envío es bloqueante: si el
+        // comando no lee, la contrapresión llega al cliente en vez de llenar RAM.
         match chan.try_read() {
             Ok(Some(Frame::Stdin(d))) => {
                 if let Some(tx) = &stdin_tx {
@@ -460,8 +517,11 @@ fn run_command(
             }
             Ok(Some(Frame::StdinEof)) => stdin_tx = None,
             Ok(Some(Frame::Exec(_))) => {
-                falla = Some("llegó un EXEC con otro comando en curso".to_string());
-                break;
+                // Un EXEC con otro comando en curso: se informa y se sigue, no
+                // se cae la sesión (antes mataba el grupo y cerraba el canal).
+                let _ = chan.write(&Frame::Error(
+                    "comando en curso: esperá el EXIT antes del próximo EXEC".to_string(),
+                ));
             }
             Ok(Some(_)) => {}
             Ok(None) => {}
@@ -475,18 +535,18 @@ fn run_command(
             }
         }
 
-        // 3) estado del hijo
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(s) => status = s,
-                Err(e) => {
-                    falla = Some(format!("wait: {e}"));
-                    break;
-                }
+        // 3) estado del hijo, sin recolectarlo (el zombi conserva el PID y así
+        // el PGID no puede reciclarse antes del kill del grupo).
+        match exec::child_exited(pid) {
+            Ok(true) => {
+                exit = true;
+                break;
             }
-        }
-        if status.is_some() {
-            break;
+            Ok(false) => {}
+            Err(e) => {
+                falla = Some(e);
+                break;
+            }
         }
         if STOP.load(Ordering::SeqCst) {
             falla = Some("interrumpido".to_string());
@@ -496,8 +556,9 @@ fn run_command(
 
     drop(stdin_tx);
     // Se cierra el grupo del comando: nada de lo que lanzó debe sobrevivir ni
-    // retener los pipes (si retiene la salida, los lectores nunca ven EOF).
-    exec::kill_group(&mut child);
+    // retener los pipes. El líder sigue siendo un zombi (o está vivo), así que
+    // su PGID está reservado y el kill no puede alcanzar un grupo ajeno.
+    exec::kill_group(&child);
     let _ = h_in.join();
 
     // Drena lo que produjeron los lectores hasta que cierren el canal. Un
@@ -537,9 +598,14 @@ fn run_command(
         return Err(msg);
     }
 
-    let st = match status {
-        Some(s) => s,
-        None => child.wait().map_err(|e| format!("wait: {e}"))?,
+    let st = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            if exit {
+                return Err(format!("wait: {e}"));
+            }
+            return Err(format!("wait: {e}"));
+        }
     };
     let code = exec::exit_code(st);
     let _ = chan.write(&Frame::Exit(code));
@@ -562,7 +628,11 @@ fn run_command(
 /// Lector de la salida del hijo. Se lanza como hilo **desprendido**: nadie lo
 /// une, termina solo cuando se cierra el pipe (el padre lo garantiza matando el
 /// grupo del comando al terminar).
-fn pump_reader<R: Read + Send + 'static>(reader: Option<R>, es_stderr: bool, tx: Sender<Salida>) {
+fn pump_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+    es_stderr: bool,
+    tx: SyncSender<Salida>,
+) {
     thread::spawn(move || {
         let mut reader = match reader {
             Some(r) => r,

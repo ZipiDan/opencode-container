@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,15 @@ use sha2::Sha256;
 use crate::codec::{hex_decode, hex_encode};
 
 /// Ventana en la que el secreto anterior de un ticket sigue siendo válido.
-/// Cubre reconexiones en paralelo y el caso "se rotó pero no se guardó".
-pub const GRACE: Duration = Duration::from_secs(60);
+/// Cubre reconexiones en paralelo y el caso "se rotó pero no se guardó". Corta
+/// a propósito: cada segundo de gracia es un segundo en que una copia robada
+/// del ticket sigue entrando.
+pub const GRACE: Duration = Duration::from_secs(10);
+
+/// Vida absoluta por defecto de un ticket (1 h). La rotación no es revocación:
+/// el ticket es un secreto *portador*, y quien tenga una copia entra mientras
+/// el server viva. El lifetime acota esa ventana; `None` = sin límite.
+pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
 
 const RESUME_INFO: &[u8] = b"rosh_tunnel/resume/v1";
 
@@ -30,16 +37,33 @@ struct Entry {
     current: [u8; 32],
     previous: Option<[u8; 32]>,
     previous_expires: Instant,
+    created: Instant,
 }
 
-#[derive(Default)]
 pub struct TicketStore {
     entries: HashMap<[u8; 16], Entry>,
+    lifetime: Option<Duration>,
+}
+
+impl Default for TicketStore {
+    fn default() -> Self {
+        TicketStore::new(Some(DEFAULT_LIFETIME))
+    }
 }
 
 impl TicketStore {
-    pub fn new() -> TicketStore {
-        TicketStore::default()
+    pub fn new(lifetime: Option<Duration>) -> TicketStore {
+        TicketStore {
+            entries: HashMap::new(),
+            lifetime,
+        }
+    }
+
+    fn vencido(&self, entry: &Entry) -> bool {
+        match self.lifetime {
+            Some(vida) => entry.created.elapsed() >= vida,
+            None => false,
+        }
     }
 
     /// Crea una identidad nueva y devuelve (id, secreto).
@@ -50,6 +74,7 @@ impl TicketStore {
                 current: secret,
                 previous: None,
                 previous_expires: Instant::now(),
+                created: Instant::now(),
             },
         );
     }
@@ -62,6 +87,11 @@ impl TicketStore {
             Some(e) => e,
             None => return Vec::new(),
         };
+        if self.lifetime.is_some() && entry.created.elapsed() >= self.lifetime.unwrap() {
+            // Ticket vencido: se descarta y el cliente tiene que re-enrolarse.
+            self.entries.remove(client_id);
+            return Vec::new();
+        }
         let mut out = vec![derive_resume_psk(&entry.current, client_id)];
         if let Some(prev) = entry.previous {
             if now <= entry.previous_expires {
@@ -75,6 +105,11 @@ impl TicketStore {
 
     /// Rota el secreto y devuelve el nuevo. El anterior queda válido `GRACE`.
     pub fn rotate(&mut self, client_id: &[u8; 16], new_secret: [u8; 32]) -> Option<[u8; 32]> {
+        let vencido = self.entries.get(client_id).map(|e| self.vencido(e))?;
+        if vencido {
+            self.entries.remove(client_id);
+            return None;
+        }
         let entry = self.entries.get_mut(client_id)?;
         let old = entry.current;
         entry.current = new_secret;
@@ -135,13 +170,20 @@ impl ClientTicket {
     /// nunca queda un ticket truncado.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            // 0700: el ticket es una credencial; el directorio no se comparte.
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let tmp = path.with_extension("tmp");
+        // Temporal con nombre aleatorio y O_EXCL: un nombre predecible permitía
+        // que un symlink plantado ahí se siguiera y se truncara el destino.
+        let sufijo = crate::codec::hex_encode(&crate::codec::random_bytes(8)?);
+        let tmp = path.with_extension(format!("{}.{sufijo}.tmp", std::process::id()));
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
@@ -155,11 +197,14 @@ impl ClientTicket {
 }
 
 /// Ruta por defecto del ticket: $XDG_STATE_HOME/rosh_tunnel/<endpoint>.ticket
-pub fn state_path(endpoint: &str) -> PathBuf {
+pub fn state_path(endpoint: &str) -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .ok_or_else(|| {
+            "sin XDG_STATE_HOME ni HOME: pasá --state <ruta> (no escribo credenciales en /tmp)"
+                .to_string()
+        })?;
     let safe: String = endpoint
         .chars()
         .map(|c| match c {
@@ -167,7 +212,7 @@ pub fn state_path(endpoint: &str) -> PathBuf {
             _ => '_',
         })
         .collect();
-    base.join("rosh_tunnel").join(format!("{safe}.ticket"))
+    Ok(base.join("rosh_tunnel").join(format!("{safe}.ticket")))
 }
 
 #[cfg(test)]
@@ -185,7 +230,7 @@ mod tests {
 
     #[test]
     fn rotacion_conserva_el_anterior_en_gracia() {
-        let mut store = TicketStore::new();
+        let mut store = TicketStore::new(None);
         let id = [5u8; 16];
         store.create(id, [1u8; 32]);
         assert_eq!(
@@ -207,8 +252,19 @@ mod tests {
     }
 
     #[test]
+    fn ticket_vencido_no_tiene_candidatos() {
+        // Con lifetime de 0 s el ticket nace vencido: la rotación no es
+        // revocación, así que el lifetime absoluto es el único corte real.
+        let mut store = TicketStore::new(Some(Duration::from_secs(0)));
+        let id = [6u8; 16];
+        store.create(id, [1u8; 32]);
+        assert!(store.candidates(&id).is_empty());
+        assert!(store.rotate(&id, [2u8; 32]).is_none());
+    }
+
+    #[test]
     fn id_desconocido_no_tiene_candidatos() {
-        let mut store = TicketStore::new();
+        let mut store = TicketStore::new(None);
         assert!(store.candidates(&[1u8; 16]).is_empty());
         assert!(store.rotate(&[1u8; 16], [0u8; 32]).is_none());
     }

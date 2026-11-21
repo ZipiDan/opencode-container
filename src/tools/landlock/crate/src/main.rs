@@ -34,6 +34,9 @@
 //! fallocate destructivo siguen bloqueados por seccomp: el filtro no puede mirar
 //! paths, así que liberarlo abriría chmod/setcap en TODO el sistema. Ver
 //! DEVELOPMENT.md.
+//!
+//! v1.11.0: cuando el comando lo lanza un launcher propio (LANDLOCK_CLIENT_ID) en
+//! vez de sshd (SSH_CONNECTION), la traza anota `client=<id>`.
 
 mod audit;
 mod bwrap;
@@ -49,7 +52,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-const VERSION: &str = "1.10.0";
+const VERSION: &str = "1.11.0";
 
 // --- Paths writable POR DEFECTO (editar aquí si cambian las necesidades) ---
 // Directorios donde write/mkdir/rm están permitidos:

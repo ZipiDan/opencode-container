@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # =============================================================================
-# Suite de regresión landlock_rosh v1.10.0
+# Suite de regresión landlock_rosh
 # =============================================================================
 # Uso:  bash tests/regresion.sh
 # Requiere: root, binario compilado (./build_static.sh), logrotate y bubblewrap instalados.
@@ -75,6 +75,14 @@ sim_stop() {
 
 require_root() { [ "$(id -u)" = "0" ] || { echo "ERROR: requiere root"; exit 1; }; }
 
+# Versión esperada: Cargo.toml es la única fuente de verdad. Un bump no debe
+# obligar a editar esta suite (y un grep con cadena vacía daría verde falso).
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$CRATE/Cargo.toml" | head -1)"
+if [ -z "$VERSION" ]; then
+  echo "  [FAIL] no pude leer 'version' de $CRATE/Cargo.toml"
+  exit 1
+fi
+
 # =============================================================================
 # GATE ESTÁTICO
 # =============================================================================
@@ -99,7 +107,7 @@ t "cargo fmt --check" [ $? -eq 0 ]
 # INSTALACIÓN (backend archivo; el contenedor no tiene journald)
 # =============================================================================
 echo "== Instalación backend archivo =="
-t "--version imprime 1.10.0" bash -c "'$BIN' --version | grep -q 1.10.0"
+t "--version imprime $VERSION" bash -c "'$BIN' --version | grep -qF '$VERSION'"
 t "--help muestra uso y flags" bash -c "'$BIN' --help | grep -q 'FLAGS ADMINISTRATIVAS'"
 t "-h también muestra ayuda" bash -c "'$BIN' -h | grep -q 'FLAGS DE USO'"
 t "--install-log como root" "$BIN" --install-log
@@ -384,7 +392,7 @@ t "wrapper instalado y ejecutable" test -x "$WRAPPER"
 t "wrapper contiene exec + --no-log" bash -c "grep -q 'exec $BIN_INST --no-log \"\\\$@\"' '$WRAPPER'"
 t "/etc/shells registra AMBAS rutas" bash -c "grep -qx '$BIN_INST' '$SHELLS' && grep -qx '$WRAPPER' '$SHELLS'"
 t "salida reporta distro y arch" bash -c "'$BIN' --install-shell | grep -Eq 'distro .+ arch [a-z0-9_]+'"
-t "wrapper pasa --version al launcher" bash -c "'$WRAPPER' --version | grep -q 1.10.0"
+t "wrapper pasa --version al launcher" bash -c "'$WRAPPER' --version | grep -qF '$VERSION'"
 
 # idempotencia: re-instalar no duplica entradas en /etc/shells
 "$BIN" --install-shell >/dev/null 2>&1

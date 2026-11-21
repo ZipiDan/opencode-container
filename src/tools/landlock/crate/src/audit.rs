@@ -33,6 +33,13 @@ pub const PROTECTED_PATHS: &[&str] = &[LOG_DIR, LOGROTATE_CONF, LOG_FILE, JOURNA
 const ROSH_FD: i32 = 9;
 /// Límite por entrada (protege datagramas de journald y líneas gigantes).
 const MAX_CMD_LEN: usize = 8192;
+/// Variables de entorno del cliente: SSH la exporta sshd; LANDLOCK_CLIENT_ID la
+/// fija un launcher propio (rosh_tunnel) antes de invocar `-c`.
+const ENV_SSH_CONNECTION: &str = "SSH_CONNECTION";
+const ENV_CLIENT_ID: &str = "LANDLOCK_CLIENT_ID";
+/// Un id de cliente es hex (16 bytes → 32 chars); el tope deja aire sin permitir
+/// basura larga en la línea de log.
+const MAX_CLIENT_LEN: usize = 64;
 
 pub const LOGROTATE_CONTENT: &str = "\
 # Generado por landlock_rosh --install-log. NO editar a mano: se regenera con --install-log.
@@ -65,6 +72,8 @@ pub struct SessionMeta {
     pub host: String,
     pub src: String,
     pub mode: String,
+    /// Id del cliente cuando no hay SSH (launcher propio). None si no hay: se omite el campo.
+    pub client: Option<String>,
     /// Excepciones de escritura (--rwdir/--rwfile). None si no hay: se omite el campo.
     pub rw: Option<String>,
 }
@@ -251,15 +260,19 @@ fn is_socket(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Recolecta user/uid/host/src una vez por invocación.
+/// Recolecta user/uid/host/src/client una vez por invocación.
 fn collect_meta(mode: &str) -> SessionMeta {
     let uid = unsafe { libc::getuid() };
+    let ssh = std::env::var(ENV_SSH_CONNECTION).ok();
+    let client = std::env::var(ENV_CLIENT_ID).ok();
+    let (src, client) = source_and_client(ssh.as_deref(), client.as_deref());
     SessionMeta {
         user: username(uid),
         uid,
         host: hostname(),
-        src: ssh_source(),
+        src,
         mode: mode.to_string(),
+        client,
         rw: None,
     }
 }
@@ -293,18 +306,37 @@ fn hostname() -> String {
     "desconocido".to_string()
 }
 
-/// IP:puerto del cliente SSH (sshd exporta SSH_CONNECTION); "local" en TTY/console.
-fn ssh_source() -> String {
-    match std::env::var("SSH_CONNECTION") {
-        Ok(c) => {
-            let parts: Vec<&str> = c.split_whitespace().collect();
-            if parts.len() >= 2 {
-                format!("{}:{}", parts[0], parts[1])
-            } else {
-                "local".to_string()
-            }
-        }
-        Err(_) => "local".to_string(),
+/// Decide `src` y el id de cliente a partir del entorno crudo (puro: se testea
+/// sin tocar variables de entorno, que son estado global y corren entre tests).
+///
+/// - `src` sale de `SSH_CONNECTION` ("IP:puerto"); "local" en TTY/consola.
+/// - `client` sólo existe sin SSH: es el launcher propio (rosh_tunnel) quien
+///   identifica al cliente. Con SSH el `src` ya identifica el origen y la línea
+///   queda byte-idéntica a la de versiones anteriores (sin `client=`).
+fn source_and_client(ssh: Option<&str>, client: Option<&str>) -> (String, Option<String>) {
+    if let Some(c) = ssh {
+        let parts: Vec<&str> = c.split_whitespace().collect();
+        let src = if parts.len() >= 2 {
+            format!("{}:{}", parts[0], parts[1])
+        } else {
+            "local".to_string()
+        };
+        return (src, None);
+    }
+    ("local".to_string(), client.and_then(valid_client_id))
+}
+
+/// Id de cliente aceptable: sólo hex (el túnel emite 16 bytes en hex). Cualquier
+/// otro valor se descarta: un id es dato, no puede forjar campos con `|`,
+/// espacios o newlines en la línea de auditoría.
+fn valid_client_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    let is_valid =
+        !id.is_empty() && id.len() <= MAX_CLIENT_LEN && id.chars().all(|c| c.is_ascii_hexdigit());
+    if is_valid {
+        Some(id.to_string())
+    } else {
+        None
     }
 }
 
@@ -365,14 +397,19 @@ fn sanitize(s: &str) -> String {
 /// Línea de texto plano para el backend archivo.
 fn build_line(meta: &SessionMeta, event: &str, cmd: Option<&str>, exit: Option<i32>) -> String {
     let mut line = format!(
-        "{} | {} | {}({}) | src={} | mode={}",
+        "{} | {} | {}({}) | src={}",
         now_local(),
         meta.host,
         meta.user,
         meta.uid,
-        meta.src,
-        meta.mode
+        meta.src
     );
+    // client= acompaña a src=: dice qué cliente del túnel originó el comando
+    // cuando no hay sesión SSH (sin SSH el src siempre sería "local").
+    if let Some(client) = &meta.client {
+        line.push_str(&format!(" | client={client}"));
+    }
+    line.push_str(&format!(" | mode={}", meta.mode));
     // rw= va después de mode= para no romper los greps existentes por `mode=...`.
     // Entrecomillado: una ruta puede llevar '|' y forjar campos en el log.
     if let Some(rw) = &meta.rw {
@@ -396,14 +433,18 @@ fn journal_payload(
     exit: Option<i32>,
 ) -> String {
     let mut p = format!(
-        "MESSAGE={}\nSYSLOG_IDENTIFIER=landlock_rosh\nPRIORITY=6\nLANDLOCK_HOST={}\nLANDLOCK_USER={}\nLANDLOCK_UID={}\nLANDLOCK_SRC={}\nLANDLOCK_MODE={}\n",
+        "MESSAGE={}\nSYSLOG_IDENTIFIER=landlock_rosh\nPRIORITY=6\nLANDLOCK_HOST={}\nLANDLOCK_USER={}\nLANDLOCK_UID={}\nLANDLOCK_SRC={}\n",
         build_line(meta, event, cmd, exit),
         meta.host,
         meta.user,
         meta.uid,
-        meta.src,
-        meta.mode
+        meta.src
     );
+    // Campo propio para que `journalctl LANDLOCK_CLIENT=...` filtre sin parsear MESSAGE.
+    if let Some(client) = &meta.client {
+        p.push_str(&format!("LANDLOCK_CLIENT={client}\n"));
+    }
+    p.push_str(&format!("LANDLOCK_MODE={}\n", meta.mode));
     if let Some(rw) = &meta.rw {
         p.push_str(&format!("LANDLOCK_RW={}\n", sanitize(rw)));
     }
@@ -618,6 +659,7 @@ mod tests {
             host: "h".into(),
             src: "local".into(),
             mode: mode.into(),
+            client: None,
             rw: None,
         }
     }
@@ -683,5 +725,74 @@ mod tests {
     #[test]
     fn detect_sin_artefactos_es_disabled_con_no_log() {
         assert!(matches!(detect_backend(true), Backend::Disabled));
+    }
+
+    #[test]
+    fn ssh_gana_y_no_agrega_client() {
+        // Con SSH el src ya identifica el origen: el campo client= no aparece.
+        let (src, client) = source_and_client(Some("10.1.0.5 52234 10.0.0.1 22"), Some("aabbccdd"));
+        assert_eq!(src, "10.1.0.5:52234");
+        assert_eq!(client, None);
+    }
+
+    #[test]
+    fn ssh_incompleto_queda_local() {
+        let (src, client) = source_and_client(Some("10.1.0.5"), Some("aabbccdd"));
+        assert_eq!(src, "local");
+        assert_eq!(client, None);
+    }
+
+    #[test]
+    fn sin_ssh_el_id_de_cliente_es_el_origen() {
+        let (src, client) = source_and_client(None, Some("00112233aabbccdd"));
+        assert_eq!(src, "local");
+        assert_eq!(client.as_deref(), Some("00112233aabbccdd"));
+    }
+
+    #[test]
+    fn sin_ssh_sin_id_no_hay_client() {
+        assert_eq!(source_and_client(None, None).1, None);
+        assert_eq!(source_and_client(None, Some("   ")).1, None);
+    }
+
+    #[test]
+    fn id_de_cliente_no_permite_forjar_campos() {
+        // Un id con '|' o espacios no es hex: se descarta en vez de entrar al log.
+        assert_eq!(source_and_client(None, Some("aa|exit=0|fake")).1, None);
+        assert_eq!(source_and_client(None, Some("aa bb")).1, None);
+        assert_eq!(source_and_client(None, Some(&"a".repeat(65))).1, None);
+    }
+
+    #[test]
+    fn linea_incluye_client_cuando_no_hay_ssh() {
+        let mut m = meta("landlock-abi6");
+        m.client = Some("00112233aabbccdd".into());
+        let l = build_line(&m, "end", Some("id"), Some(0));
+        assert!(
+            l.contains("src=local | client=00112233aabbccdd | mode=landlock-abi6 | end | cmd=\"id\" | exit=0"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn payload_journal_incluye_client() {
+        let mut m = meta("landlock-abi6");
+        m.client = Some("00112233aabbccdd".into());
+        let p = journal_payload(&m, "start", Some("id"), None);
+        assert!(p.contains("LANDLOCK_CLIENT=00112233aabbccdd\n"), "{p}");
+        // El MESSAGE refleja la misma traza legible que el backend archivo.
+        assert!(p.contains("client=00112233aabbccdd"), "{p}");
+    }
+
+    #[test]
+    fn sin_client_la_traza_no_cambia() {
+        let m = meta("landlock-abi6");
+        let l = build_line(&m, "start", None, None);
+        let p = journal_payload(&m, "start", None, None);
+        assert!(l.contains("src=local | mode=landlock-abi6 | start"), "{l}");
+        assert!(
+            !l.contains("client=") && !p.contains("LANDLOCK_CLIENT="),
+            "{p}"
+        );
     }
 }

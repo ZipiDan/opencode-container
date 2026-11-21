@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# Landlock read-only shell — `landlock_rosh` 1.10.0
+# Landlock read-only shell — `landlock_rosh` 1.11.0
 
 Launcher que ejecuta una shell o un comando **dentro de una jaula read-only
 impuesta por el kernel** (Landlock + seccomp). Es un binario estático
@@ -167,7 +167,19 @@ Formato del backend archivo:
 2026-08-24 14:03:22-03:00 | host | user(uid) | src=10.1.0.5:52234 | mode=landlock-abi6 | end | cmd="gluster volume status" | exit=0
 ```
 
+Cuando el comando lo lanza un túnel propio en vez de `sshd`, la línea agrega el
+campo `client=` **inmediatamente después** de `src=`:
+
+```
+2026-11-21 09:12:04-03:00 | host | user(uid) | src=local | client=00112233aabbccdd | mode=landlock-abi6 | end | cmd="systemctl status nginx" | exit=0
+```
+
 - `src=` sale de `SSH_CONNECTION`; `src=local` en TTY/consola.
+- `client=` sale de `LANDLOCK_CLIENT_ID` (hex de 16 bytes que fija el launcher
+  del túnel, p. ej. `rosh_tunnel`). Sólo se anota **sin** `SSH_CONNECTION`:
+  con SSH el `src` ya identifica el origen y la línea queda igual que siempre.
+  Un valor con otro formato (espacios, `|`, no hex) se descarta en vez de
+  entrar al log.
 - Los comandos se sanitizan (newlines escapadas) y se recortan a 8 KB.
 - El fd del log se abre **antes** del sandbox; el usuario encerrado solo puede
   hacer append. `truncate(2)`/`ftruncate(2)` están bloqueados por seccomp.

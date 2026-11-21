@@ -13,6 +13,88 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.11.0] — 2026-11-21 · `rosh_tunnel`: canal autenticado por token
+
+> **Actualización recomendada.** No exige rebuild: los binarios viajan en la imagen.
+> En hosts con opencode legado entran con **`./src/agents_update.sh`** (skills) y
+> `--install-tools`. `rosh_tunnel` no se instala con `--install-tools` (el script
+> sólo copia archivos de la raíz de `src/tools/`): se copia a mano o con
+> `--landlock-path`/ruta explícita.
+
+### Added
+
+- **`rosh_tunnel` 0.1.0** (`src/tools/rosh_tunnel/`): canal punto a punto para
+  ejecutar comandos bajo `landlock_rosh` **sin configurar SSH ni VPN**. Un solo
+  binario estático (`--server` / `--client`, static-pie musl, ~830 KB, sin
+  dependencias en el target).
+  - **Autenticación por token de un solo uso**: 32 bytes (base32 Crockford, 52
+    símbolos en grupos de 4), impreso en pantalla y opcionalmente en archivo
+    (`--token-out`, `create_new` + `0600`). Se consume con un estado atómico
+    (`available` → `claimed` → `consumed`): dos handshakes concurrentes no ganan
+    los dos, y si el canal se corta antes del `WELCOME` el token no se quema.
+  - **Handshake Noise `NNpsk0_25519_ChaChaPoly_SHA256`** (`snow`, sin `std`):
+    identidad por PSK, DH efímero para forward secrecy, autenticación mutua antes
+    de cualquier dato de aplicación y el token nunca viaja por el cable. El
+    preámbulo (modo + id de cliente) va en el `prologue`, así que el handshake lo
+    autentica.
+  - **Tickets de sesión**: `client_id` 16 bytes + secreto 32 bytes, emitidos dentro
+    del canal, **sólo en memoria** del server, con **rotación en cada uso** y
+    ventana de gracia de 60 s para el secreto anterior. Del lado cliente se
+    guardan 0600 en `$XDG_STATE_HOME/rosh_tunnel/` con escritura atómica.
+  - **La jaula no vive en el túnel**: cada `EXEC` hace `fork`+`exec` de
+    `landlock_rosh -c <comando>` (proceso nuevo, jaula nueva, sin estado). Un bug
+    del protocolo no puede desactivar el sandbox, y el binario de landlock sigue
+    siendo el único lugar donde vive la política.
+  - **`--bind <ip|red>` declara el origen autorizado** (no la dirección local): la
+    escucha se deriva de la tabla de ruteo (default gateway incluido), el filtro
+    de peer se aplica tras `accept()` y una red sin IP local falla cerrado.
+  - Ciclo de vida en primer plano: ventana de enrollment (`--enroll-timeout`, 300 s;
+    si nadie conecta sale con error), `--idle-timeout`, `--max-connections` (10),
+    `--show-commands`, `--quiet`/`--log`, Ctrl+C que mata el grupo de procesos del
+    comando en curso.
+  - **Pass-through sin espejar el catálogo**: `--lrosh-<flag>[=valor]` y `--`
+    reenvían flags a `landlock_rosh`; `--lrosh-c` se rechaza; un flag desconocido
+    devuelve el error propio de landlock. Pre-flight `-c true` antes de entregar el
+    token, con ruta y `sha256` del binario impresas.
+  - Cliente: devuelve el exit code remoto, separa stdout/stderr, `--stdin`,
+    `--forget`, y prefiere el ticket con el token como respaldo.
+- **Atribución de cliente en la auditoría** (ver `landlock_rosh` 1.11.0 abajo):
+  el túnel exporta `LANDLOCK_CLIENT_ID` al hijo, así cada comando queda atribuido
+  en el log de landlock aunque no haya sesión SSH.
+- **`LICENSES/BSD-3-Clause.txt`** y entrada en `THIRD-PARTY.md`: el binario enlaza
+  `curve25519-dalek` y `subtle` (BSD-3-Clause) además de las crates MIT/Apache
+  (`snow`, RustCrypto). En las dobles se elige MIT.
+- **Tests**: 44 unitarios (`cargo test`) y `crate/tests/e2e.sh` (22 comprobaciones
+  con un stub de landlock: token, ticket, token reusado, corte de cliente,
+  pass-through, `--bind` fail-closed, ventana vencida, `--forget`).
+
+### Changed
+
+- **`landlock_rosh` 1.11.0** (`src/tools/landlock_rosh`): la auditoría agrega el
+  campo **`client=<id>`** cuando el comando lo lanza un launcher propio
+  (`LANDLOCK_CLIENT_ID`) y **no** hay `SSH_CONNECTION`; el campo se emite después
+  de `src=` en el backend archivo y como `LANDLOCK_CLIENT=` en journald
+  (filtrable con `journalctl LANDLOCK_CLIENT=...`). El id se valida como hex
+  (≤64 chars): un valor con `|`, espacios o no hex se descarta para que no pueda
+  forjar campos en la línea. Con SSH la traza queda **byte-idéntica** a 1.10.0.
+- **`crate/tests/regresion.sh`**: los asserts de `--version` leen la versión de
+  `Cargo.toml` en vez de hardcodearla (con guarda: si la lectura falla, aborta en
+  lugar de dar un verde falso); el título del script ya no lleva versión.
+- **`AGENTS.md`**: nuevo add-on `rosh_tunnel` con su modelo de dos capas y sus
+  límites; el add-on `calisto-landlock` documenta el campo `client=`.
+
+### Notes
+
+- **Pendiente el gate de `cyberseguridad`** sobre protocolo, cripto y listener
+  antes de usarlo fuera de pruebas. `rosh_tunnel` es cripto y protocolo de red
+  propios: no es un flag más.
+- Sin shell interactiva, sin scp/sftp/port-forward y sin modo daemon: para eso
+  está SSH. Un comando por conexión a la vez (concurrencia por conexiones).
+- Un descendiente que se desprenda con `setsid` sobrevive al cierre del comando:
+  el server deja de esperar a los 2 s y no se cuelga, pero el proceso sigue vivo.
+- `landlock_rosh` sigue siendo `libc`-only y ~590 KB; el único crate que arrastra
+  cripto es `rosh_tunnel`, en su propio árbol.
+
 ## [4.10.0] — 2026-11-21 · `landlock_rosh` 1.10.0: excepciones de escritura
 
 > **Actualización recomendada.** No exige rebuild: el binario viaja en la imagen, pero

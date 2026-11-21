@@ -9,11 +9,33 @@ direct file changes, not against every way of changing a system.
 ## Blocked (filesystem)
 
 - `open` for write, `creat`, `mkdir`, `mknod`, `symlink`, `rename`, `unlink`,
-  `truncate` by path, outside `/tmp`, `/var/tmp` and the device nodes.
-- `chmod`, `chown`, `setxattr`, `truncate(2)`/`ftruncate(2)` via seccomp.
+  `truncate` by path, outside `/tmp`, `/var/tmp`, the device nodes and the
+  explicit exceptions (`--rwdir`/`--rwfile`, v1.10.0+).
+- `chmod`, `chown`, `setxattr`, `truncate(2)`/`ftruncate(2)` via seccomp —
+  **also inside a `--rwdir`/`--rwfile` exception**: seccomp cannot filter by
+  path, so those syscalls stay blocked for the whole session. Since 1.10.0 the
+  denylist also covers `fchmodat2` (452) and destructive `fallocate` flags
+  (`PUNCH_HOLE`/`COLLAPSE`/`INSERT`/`ZERO_RANGE`); plain preallocation still
+  works.
+- **Syscalls from another ABI**: the filter checks `seccomp_data.arch` and kills
+  the process (`KILL_PROCESS`) unless it is `AUDIT_ARCH_X86_64`, and also kills
+  x32 numbers (`0x40000000`). `int $0x80` from a 64-bit process used to enter via
+  the i386 path with 32-bit numbers and bypass the whole denylist.
+  **Expected side effect:** a 32-bit binary dies with `SIGSYS` inside the jail.
+  Do not report that as a sandbox bug; it is the ABI check working.
 - Writes to `procfs`/`sysfs`.
 - `ioctl` on block/char devices on ABI >= 5: `smartctl`, `storcli`, `nvme` may
   fail even for read-only queries.
+
+## Write exceptions (`--rwdir` / `--rwfile`)
+
+They grant **content** writes: create, write, append, delete, rename, mkdir,
+symlink/fifo/socket (directory) or rewrite an existing file (file). They do
+**not** grant `chmod`/`chown`/`setcap`/`truncate`, so inside the exception:
+`echo >`, `>>`, `cp` (no `-p`), `mv`, `rm`, `mkdir`, `sed -i` and `vim` work;
+`rsync -a`, `cp -a`, `tar -p`, `install -m`, SQLite, `dd` and a fresh
+`./script.sh` (needs `chmod +x`) do not. A missing path aborts the whole command
+(`exit 1`), by design.
 
 ## Not blocked
 
@@ -25,6 +47,7 @@ direct file changes, not against every way of changing a system.
 | `ip`, `iptables`, `nft` | Netlink is not filesystem | Do not use on a read-only host. |
 | `touch -m` | `utime` is not covered | Mention if timestamps matter. |
 | `/tmp`, `/var/tmp` | Writable by design | Never store secrets or persistent state. |
+| `--rwdir`/`--rwfile` paths | Writable by the user's decision | Keep them the narrowest possible; report them in memory. |
 | `--log-only` | No sandbox | Treat as audit only; never as protection. |
 
 ## Agent guardrails
@@ -35,7 +58,9 @@ direct file changes, not against every way of changing a system.
    decision or another host.
 2. If a task fails with `EACCES`/`EPERM`, stop and report: the exact command,
    what it needs, and the options. Do not rephrase the command to evade the
-   jail.
+   jail. **A write exception is never the agent's call**: propose the exact path
+   and let the user decide; never widen it, never point it at `/etc`,
+   `/root/.ssh`, `/etc/sudoers` or a parent of them.
 3. Do not run `landlock_rosh` locally in the container. It is a remote payload.
 4. Do not use `--no-log` unless the user explicitly asks to disable auditing.
 5. Do not claim "the system cannot be altered". Say "filesystem writes are

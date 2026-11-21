@@ -93,14 +93,22 @@ BIN=$(command -v landlock_rosh)
 # ro
 "$BIN" --print-ssh-line --pubkey ~/.ssh/id_ed25519.pub
 
+# ro with write exceptions (v1.10.0+; only if the user asked for them)
+"$BIN" --print-ssh-line --rwdir /srv/datos --pubkey ~/.ssh/id_ed25519.pub
+
 # log (audit only)
 "$BIN" --print-ssh-line --mode log --pubkey ~/.ssh/id_ed25519.pub
 ```
+
+`--print-ssh-line` does **not** check that the path exists (it may run on the
+controller). The target aborts at login if the path is missing, which shows up as
+a failed connection: validate the path on the target before pinning.
 
 Show the line to the user. It looks like:
 
 ```
 restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command="/usr/local/bin/landlock_rosh" ssh-ed25519 AAAA... user@host
+restrict,...,command="/usr/local/bin/landlock_rosh --rwdir '/srv/datos'" ssh-ed25519 AAAA... user@host
 ```
 
 ## 5. Pin the key (last)

@@ -51,6 +51,11 @@ normal sysadmin workflow. It is one more option, not an obligation.
 7. **Do not claim "the system cannot be altered".** Landlock protects the
    filesystem; daemons, signals, netlink and `utime` stay possible. Read
    `references/limits.md`.
+8. **Never grant a write exception by yourself.** `--rwdir`/`--rwfile` are the
+   user's decision: propose the exact path and wait for approval. Never widen a
+   path (`/srv` when `/srv/datos` was asked), never add `/etc`, `/root/.ssh`,
+   `/etc/sudoers`, `authorized_keys` or a parent of those, and never re-invoke
+   the launcher with new flags from inside the jail.
 
 ## Workflow
 
@@ -62,6 +67,9 @@ normal sysadmin workflow. It is one more option, not an obligation.
    version. On kernels < 5.13, `bwrap` is required.
 3. **Choose the mode** with the user:
    - `ro`: hard filesystem read-only (recommended for `readonly.md` hosts).
+   - `ro` + write exceptions (`--rwdir`/`--rwfile`): read-only except the paths
+     the user names. From v1.10.0. **Only on the user's explicit decision**; see
+     the rule below.
    - `log`: writes allowed, audit only.
 4. **Present the plan** and ask for approval: copy path, log backend, exact
    line, rollback. `references/deploy.md` has the runbook.
@@ -87,6 +95,7 @@ normal sysadmin workflow. It is one more option, not an obligation.
 | Mode | `command=` value | Protection | `scp`/`sftp` |
 |---|---|---|---|
 | `ro` | `/usr/local/bin/landlock_rosh` | Filesystem read-only (kernel) | No |
+| `ro` + exceptions | `/usr/local/bin/landlock_rosh --rwdir '/srv/datos'` | Read-only except those paths, and only content (no `chmod`) | No |
 | `log` | `/usr/local/bin/landlock_rosh --log-only` | None; audit only | No (SFTP subsystem replaced) |
 
 For non-root logins that need privileged reads, use a dedicated UID 0 user whose

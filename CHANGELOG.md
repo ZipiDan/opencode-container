@@ -13,6 +13,78 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.10.0] — 2026-11-21 · `landlock_rosh` 1.10.0: excepciones de escritura
+
+> **Actualización recomendada.** No exige rebuild: el binario viaja en la imagen, pero
+> la skill y el payload nuevo entran con **`./src/agents_update.sh`** (stage de skills)
+> y con `--install-tools` en hosts con opencode legado. Al desplegar en un servidor,
+> copiar el binario 1.10.0 antes de fijar claves nuevas.
+
+### Added
+- **`landlock_rosh` 1.10.0** (`src/tools/landlock_rosh`): `--rwdir RUTA` y
+  `--rwfile RUTA` (repetibles) abren **escritura de contenido** en rutas
+  explícitas, aditivas a `/tmp` y `/var/tmp`. Validación **fail-closed**: ruta
+  inexistente, tipo equivocado, relativa, `/`, pseudofs (`/dev`, `/proc`, `/sys`),
+  artefacto de auditoría o el propio binario → `exit 1` con el motivo, antes de
+  armar el sandbox. Dedupe por inodo canónico y symlinks resueltos.
+  - **Landlock**: regla `path_beneath` con `WRITE_FILE|TRUNCATE|MAKE_REG|MAKE_DIR|REMOVE_*|REFER`
+    más `MAKE_SYM|MAKE_FIFO|MAKE_SOCK` en directorios (sin ellos un rwdir no sirve
+    ni para un socket UNIX); en archivos sólo `WRITE_FILE|TRUNCATE`, porque el
+    kernel rechaza `MAKE_*`/`REMOVE_*` con `EINVAL`.
+  - **bwrap**: `--bind` R/W emitido al final del armado, para que un rwdir bajo
+    `/tmp` o `/var/tmp` vincule el directorio real del host y no quede tapado por
+    el tmpfs; si el bind falla, bwrap aborta (no hay degradación silenciosa).
+  - `--print-ssh-line` acepta `--rwdir`/`--rwfile` y los agrega a la línea
+    (comillas simples; sólo valida sintaxis porque la ruta vive en el target).
+  - Auditoría: campo `rw="..."` en el log de archivo y `LANDLOCK_RW=` en journald;
+    el campo `mode=` no cambia. Prompt interactivo `(rosh+rw)`.
+- **`rwpaths.rs`**: módulo de validación compartido por los tres caminos de
+  ejecución y por `--print-ssh-line`.
+
+### Fixed
+- **`int $0x80` (ABI i386) atravesaba el filtro completo**: el programa BPF no
+  validaba `seccomp_data.arch`, así que cualquier proceso x86_64 podía entrar por
+  el path de compatibilidad con los **números i386** (`chmod`=15, `setxattr`=226,
+  `fallocate`=324) y ejecutar `chmod`/`chown` donde el número x86_64 estaba
+  bloqueado. Ahora se carga `arch` primero y, si no es `AUDIT_ARCH_X86_64`, el
+  proceso muere con `KILL_PROCESS` (SIGSYS). El bit x32 (`0x40000000`, misma
+  `arch` pero otra tabla) también mata.
+- **`fchmodat2` (syscall 452) fuera del denylist de seccomp**: en kernels ≥ 6.6 un
+  `syscall(452, ...)` cambiaba el modo de **cualquier** path aunque `chmod(1)`
+  fallara (268 sí está bloqueada). Era el único `chmod` no cubierto.
+- **`fallocate` destructivo**: `PUNCH_HOLE`/`COLLAPSE_RANGE`/`INSERT_RANGE`/
+  `ZERO_RANGE` vaciaban el contenido de un fd abierto antes del sandbox (misma
+  clase de agujero de integridad del log que la 1.6.1 cerró para `truncate`).
+  El filtro ahora mira `args[1]` (BPF `JSET`): la preasignación normal sigue
+  permitida, incluso dentro de un rwdir.
+- **Validación de raíz léxica** en `--print-ssh-line`: `//`, `/./`, `/..` y
+  `/tmp/..` resolvían a `/` y generaban una línea que el runtime rechazaba
+  (autolockout). También se canonicalizan los artefactos de auditoría antes de
+  compararlos, por si algún componente del path es un symlink.
+
+### Changed
+- **Skill `calisto-landlock`**: modo **M3-rw** ("read-only salvo estas rutas"),
+  regla de gobierno nueva (el agente **nunca** agrega una excepción de escritura
+  por su cuenta ni la ensancha), `--print-ssh-line` con excepciones, y la
+  verificación exige comprobar que `chmod` sigue fallando dentro del rwdir.
+- **`AGENTS.md`**: el add-on declara las excepciones explícitas y su regla de
+  decisión.
+- **Vecindad**: `README.md`, `DEVELOPMENT.md` (contrato CLI, invariante 1 con su
+  excepción, matriz de tests y deuda con la evidencia medida) y `PROVENANCE.md`.
+
+### Notes
+- **Sólo contenido**: `chmod`, `chown`, `setxattr`, `truncate(2)`, `ftruncate(2)`
+  y `fallocate` destructivo siguen bloqueados en **todo** el sistema, también
+  dentro del rwdir. En la práctica: `echo >`, `>>`, `cp` (sin `-p`), `mv`, `rm`,
+  `mkdir`, `sed -i` y `vim` funcionan; `rsync -a`, `cp -a`, `tar -p`, SQLite, `dd`
+  y un `./script.sh` recién creado (`chmod +x`) no. Está documentado con la tabla
+  de qué funciona y qué no.
+- Landlock confina **paths, no inodos**: un hardlink preexistente dentro del
+  rwdir escribe el inodo aunque su gemelo viva fuera. El agente no puede crear
+  ese link (necesita `REFER` en ambos lados).
+- `LANDLOCK_WRITABLE_PATHS` sigue siendo la puerta ancha (no valida nada y no
+  aparece en la traza); la vía recomendada son los flags nuevos.
+
 ## [4.9.0] — 2026-11-18 · consola de Proxmox como último recurso
 
 > **Actualización recomendada.** La skill se instala con **`./src/agents_update.sh`** y no

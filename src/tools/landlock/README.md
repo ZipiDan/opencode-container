@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# Landlock read-only shell — `landlock_rosh` 1.9.0
+# Landlock read-only shell — `landlock_rosh` 1.10.0
 
 Launcher que ejecuta una shell o un comando **dentro de una jaula read-only
 impuesta por el kernel** (Landlock + seccomp). Es un binario estático
@@ -59,9 +59,14 @@ landlock_rosh --log-only -c "systemctl restart nginx"
 
 # Deshabilitar auditoría en esta invocación
 landlock_rosh --no-log -c "uptime"
+
+# Excepciones de ESCRITURA (read-only en todo, salvo estas rutas)
+landlock_rosh --rwdir /srv/datos --rwdir /srv/salida -c "tar czf /srv/salida/bk.tgz /srv/datos"
+landlock_rosh --rwfile /var/log/miapp/estado.log -c "echo listo >> /var/log/miapp/estado.log"
 ```
 
-`--log-only` y `--no-log` son incompatibles.
+`--log-only` y `--no-log` son incompatibles. `--rwdir`/`--rwfile` se explican en
+[Excepciones de escritura](#excepciones-de-escritura-rwdir--rwfile).
 
 ### `-c` vs `SSH_ORIGINAL_COMMAND`
 
@@ -206,6 +211,89 @@ propia línea:
 command="LANDLOCK_WRITABLE_PATHS=/srv/tmp /usr/local/bin/landlock_rosh" ...
 ```
 
+> Ojo: `LANDLOCK_WRITABLE_PATHS` **reemplaza** la lista de defaults (si la fijás,
+> `/tmp` deja de ser escribible). Para sumar excepciones sin perder los defaults,
+> usá `--rwdir`/`--rwfile`, que son **aditivos**.
+
+---
+
+## Excepciones de escritura (`--rwdir` / `--rwfile`)
+
+La jaula es read-only; estos flags abren escritura **sólo** en las rutas indicadas,
+de forma explícita y auditable. Son **repetibles** y **aditivos** (se suman a
+`/tmp`, `/var/tmp` y los nodos de dispositivo).
+
+```bash
+# Un directorio (y su subárbol)
+landlock_rosh --rwdir /srv/datos -c "..."
+# Varios directorios
+landlock_rosh --rwdir /srv/datos --rwdir /srv/tmp -c "..."
+# Un archivo existente (mínimo privilegio: no puede crear ni borrar vecinos)
+landlock_rosh --rwfile /var/log/miapp/estado.log -c "..."
+# Fijar la excepción en una clave SSH
+landlock_rosh --print-ssh-line --rwdir /srv/datos --pubkey agente.pub
+# → command="/usr/local/bin/landlock_rosh --rwdir '/srv/datos'"
+```
+
+### Validación (fail-closed)
+
+Si una ruta no existe o no es del tipo correcto, **el comando no se ejecuta**:
+`exit 1` con el motivo en stderr. No hay degradación silenciosa — se pidió ese
+path a propósito.
+
+| Caso | Mensaje |
+|---|---|
+| no existe | `--rwdir /srv/x: no existe (No such file or directory (os error 2))` |
+| tipo equivocado | `--rwdir /srv/x: es un archivo; usá --rwfile` |
+| `/` | `--rwdir /: rechazado, habilitaría escritura total (usá un subdirectorio o --log-only)` (también `//`, `/./`, `/..`, `/tmp/..`) |
+| relativa | `--rwdir datos: debe ser una ruta absoluta` |
+| sin valor | `--rwdir requiere una ruta` |
+| pseudofs | `--rwdir /dev: /dev es pseudofs o nodos de dispositivo, no almacenamiento` (también `/proc`, `/sys`, en bwrap un bind R/W ahí pisa el `--dev` y los discos RO) |
+| auditoría | `--rwdir /var/log: es (o contiene) un artefacto del propio sandbox (...)` |
+| binario | `--rwdir /usr/local/bin: es (o contiene) el binario en ejecución (...)` (se rechaza cualquier ancestro suyo, p. ej. `/usr`: conservador a propósito) |
+| comilla | `--rwdir /srv/it's: contiene una comilla ('), no se puede expresar en authorized_keys` (simple o doble) |
+| caracteres de control | `--rwdir /srv/a…: contiene caracteres de control` (romperían la línea de log) |
+
+Se dedupean por inodo canónico (`/srv/x` y `/srv/x/` son la misma regla) y se
+resuelven los symlinks antes de aplicar la regla (el `AVISO` y el `rw=` del log
+muestran el path canónico, no el que escribiste).
+
+> **Alcance real:** Landlock confina **paths**, no inodos. Un *hardlink*
+> preexistente dentro del rwdir (creado antes del sandbox, p. ej. por root)
+> apunta al mismo inodo que su gemelo de fuera, y el contenido se escribe por la
+> ruta permitida. El agente no puede fabricarlo desde adentro (crear el link
+> exige `REFER` en los dos lados), pero es una razón para no dar un rwdir sobre
+> directorios con hardlinks raros.
+
+### Qué funciona y qué no dentro de un rwdir
+
+`--rwdir` habilita **escritura de contenido**. Las operaciones de metadatos
+siguen bloqueadas por seccomp en **todo el sistema** (el filtro no puede mirar
+paths; liberarlo abriría `chmod`/`setcap` sobre `/etc`):
+
+| Operación | `--rwdir` | `--rwfile` |
+|---|---|---|
+| `echo > f`, `>>`, `cat >`, `tee` | ✅ | ✅ |
+| `cp` (sin `-p`), `mv`, `rm`, `mkdir` | ✅ | ❌ (necesita el directorio) |
+| `ln -s`, `mkfifo`, socket UNIX | ✅ | ❌ |
+| `truncate -s 0` | ❌ (`truncate(2)` bloqueada) | ❌ |
+| `chmod`, `chown`, `setcap`, `install -m` | ❌ | ❌ |
+| `rsync -a`, `cp -a`, `tar -p` (preservan modo) | ❌ (`chmod`) | ❌ |
+| `sed -i`, `vim :w` (temp + rename) | ✅ | ❌ |
+| SQLite, `dd`, `rsync --sparse` (`ftruncate`) | ❌ | ❌ |
+
+Workarounds: para crear un ejecutable usá `os.open(ruta, O_CREAT|O_WRONLY, 0o755)`
+o `cp` desde un archivo que ya tenga el modo; para copiar árboles, `cp -r` /
+`rsync -rlt` / `tar --no-same-permissions` en vez de las variantes `-a`.
+
+### bwrap (kernel < 5.13)
+
+En el fallback se traduce a `--bind <ruta> <ruta>` (R/W), emitido **después** de
+`--ro-bind / /`, `--dev`, `--proc` y los `--tmpfs /tmp`, `/var/tmp`. Consecuencia
+a tener en cuenta: un `--rwdir` bajo `/tmp` vincula el `/tmp` **real** del host
+sobre el tmpfs efímero del sandbox (comportamiento distinto al de Landlock, donde
+`/tmp` y el rwdir conviven). Si el bind falla, bwrap aborta.
+
 ---
 
 ## Límites y modelo de amenaza
@@ -215,9 +303,21 @@ Landlock es un LSM de **filesystem**. Lo que **sí** bloquea (probado en kernel
 
 - `open` para escritura, `creat`, `mkdir`, `mknod`, `symlink`, `rename`,
   `unlink`, `truncate` por path, fuera de los paths permitidos.
-- `chmod`, `fchmod`, `fchmodat`, `chown`, `fchown`, `lchown`, `fchownat`,
-  `setxattr`, `lsetxattr`, `fsetxattr` (seccomp, porque Landlock no los cubre).
-- `truncate(2)`/`ftruncate(2)` (seccomp; también dentro de `/tmp`).
+- `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `fchown`, `lchown`,
+  `fchownat`, `setxattr`, `lsetxattr`, `fsetxattr` (seccomp, porque Landlock no
+  los cubre). `fchmodat2` (452) está en el denylist desde 1.10.0: sin él, un
+  `syscall(452, ...)` cambiaba el modo de cualquier path en kernels ≥ 6.6.
+- `truncate(2)`/`ftruncate(2)` (seccomp; también dentro de `/tmp`) y
+  `fallocate(2)` con flags destructivos (`PUNCH_HOLE`, `COLLAPSE_RANGE`,
+  `INSERT_RANGE`, `ZERO_RANGE`), que vaciaban el contenido por un fd abierto
+  antes del sandbox. La preasignación normal (`mode=0`, `KEEP_SIZE`,
+  `UNSHARE_RANGE`) sigue permitida, incluso dentro de un `--rwdir`.
+- **Cualquier syscall de otra ABI**: el filtro valida `seccomp_data.arch` antes
+  de mirar el número y mata el proceso (`KILL_PROCESS`) si no es
+  `AUDIT_ARCH_X86_64`, y también si el número lleva el bit x32 (`0x40000000`,
+  misma `arch` pero otra tabla). Sin eso, `int $0x80` entraba por el path i386
+  con los números de 32 bits y atravesaba el denylist completo. Consecuencia
+  esperada: un **binario de 32 bits** muere con `SIGSYS` dentro de la jaula.
 - Escrituras en `procfs`/`sysfs` (Landlock las media como filesystem).
 - `ioctl` sobre dispositivos de bloque/carácter en ABI ≥ 5 (por eso
   `smartctl`, `storcli`, `nvme` pueden fallar; es intencional).
@@ -231,12 +331,14 @@ Lo que **no** bloquea:
 | `ip`, `iptables`, `nft` | Netlink no es filesystem | Cambios de red/firewall |
 | `touch -m` | `utime` no está en seccomp y Landlock no lo cubre | Cambio de mtime |
 | `/tmp`, `/var/tmp` | Escribibles por diseño | Estado efímero, no persistente |
+| `--rwdir`, `--rwfile` | Escritura de contenido habilitada a pedido | Todo lo que se escriba ahí (por eso son explícitos y quedan en el log como `rw=`) |
 | `--log-only` | Sin sandbox | Cualquier cambio; log tamperable |
 
 **Conclusión:** usar `landlock_rosh` cuando el objetivo es que el agente **no
 escriba archivos** ni edite configuración. No alcanza para impedir que un
 agente deliberado reinicie un servicio o toque la red. Para eso hace falta una
-allowlist de comandos o un modo write-guarded (no incluido en 1.9.0).
+allowlist de comandos, o un modo write-guarded completo (no incluido: v1.10.0
+sólo agrega excepciones de contenido con `--rwdir`/`--rwfile`).
 
 ---
 
@@ -252,6 +354,7 @@ Si Landlock no existe (ENOSYS), el binario usa `bwrap` con mounts read-only:
 | `/sys` | read-only |
 | `/proc` | procfs |
 | `/tmp`, `/var/tmp` | tmpfs writable efímero |
+| `--rwdir` / `--rwfile` | `--bind` R/W de la ruta real del host (pisa los tmpfs) |
 
 Namespaces: `--unshare-user --unshare-ipc`. No se aísla pid, net ni uts.
 `LANDLOCK_FORCE_BWRAP=1` fuerza el modo para testing.
@@ -286,15 +389,15 @@ Prerequisitos: Rust estable + `rustup target add x86_64-unknown-linux-musl` +
 
 ```bash
 cd crate
-cargo test          # unitarios (20)
+cargo test            # unitarios (46)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 bash tests/regresion.sh   # requiere root, logrotate y bubblewrap
 ```
 
 La suite cubre modo comando, `-c`, `--log-only`, `--print-ssh-line`, sandbox,
-inyección de log, bwrap, interactivo y `--install-shell`/`--install-ssh`.
-Checksum del binario:
+`--rwdir`/`--rwfile` (validación, Landlock, bwrap y prompt), inyección de log,
+bwrap, interactivo y `--install-shell`/`--install-ssh`. Checksum del binario:
 
 ```bash
 cd src/tools/landlock && sha256sum -c SHA256SUMS

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "rosh_tunnel"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Canal autenticado por token de un solo uso para ejecutar comandos bajo landlock_rosh"
+
+[dependencies]
+libc = "0.2"
+# Sólo los primitivos que usamos (ChaChaPoly + SHA256 + curve25519): sin
+# AES-GCM ni BLAKE2, que snow trae por default y acá no hacen falta. Menos
+# código en el binario y menos superficie de licencias.
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-curve25519",
+    "use-getrandom",
+] }
+sha2 = "0.10"
+hkdf = "0.12"
+
+[profile.release]
+lto = true
+opt-level = "z"
+strip = true

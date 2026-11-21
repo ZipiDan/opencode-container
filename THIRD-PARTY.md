@@ -26,6 +26,7 @@ reemplaza esos textos: los referencia.
 | ADR de Nygard | Michael Nygard | Solo patrón conceptual (sin texto verbatim) | `src/agents/arquitecto/skills/architecture-decisions/references/adr-nygard.md` | N/A |
 | ddd-crew | ddd-crew | CC BY-SA 4.0 | `src/agents/arquitecto/skills/module-decomposition/references/canvas-modulo.md`, `vocabulario-relaciones.md` | Sí: campos y vocabulario reformulados |
 | Debian | Debian Project y mantenedores de cada paquete | Diversas (GPL, LGPL, Apache, BSD, MIT…) | imagen base del contenedor | No |
+| Cripto de `rosh_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel/rosh_tunnel` | No |
 
 ## OpenCode
 
@@ -121,6 +122,28 @@ fuente. El fuente de todo lo MPL-2.0 de este proyecto (incluido el binario
 `landlock_rosh` que viaja en la imagen) está en el repositorio del proyecto,
 desde el que se construyó la imagen. La ruta exacta de cada pieza está en la
 tabla de arriba.
+
+## Cripto de `rosh_tunnel`
+
+`src/tools/rosh_tunnel/rosh_tunnel` es un binario estático que enlaza crates de
+terceros. No se modifica su código; se declaran acá porque el binario viaja en el
+repo y en la imagen.
+
+- **Noise Protocol Framework** — Trevor Perrin. Especificación pública; la
+  implementación usada es la crate `snow` (Apache-2.0 OR MIT).
+- **RustCrypto** — `chacha20poly1305`, `chacha20`, `poly1305`, `aead`, `cipher`,
+  `universal-hash`, `inout`, `sha2`, `hkdf`, `hmac`, `digest`, `block-buffer`,
+  `crypto-common`, `generic-array`, `cfg-if`, `cpufeatures`, `typenum`, `zeroize`,
+  `opaque-debug`, `getrandom` — MIT OR Apache-2.0.
+- **dalek-cryptography** — `curve25519-dalek` y `subtle` — **BSD-3-Clause**;
+  texto completo en `LICENSES/BSD-3-Clause.txt`.
+- **libc** — MIT OR Apache-2.0.
+- **Decisión de licencia:** en las crates con doble licencia se elige **MIT**
+  (`LICENSES/MIT.txt`), que evita las obligaciones adicionales de Apache-2.0
+  (NOTICE) sin cambiar el código distribuido.
+- Las crates de build (proc-macros `syn`, `quote`, `proc-macro2`, `unicode-ident`)
+  se ejecutan al compilar y **no** forman parte del binario.
+- Detalle de versiones y roles en `src/tools/rosh_tunnel/PROVENANCE.md`.
 
 ## Agradecimientos
 

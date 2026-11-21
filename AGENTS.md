@@ -212,9 +212,30 @@ For agents it scans recursively, skips README files, and rejects duplicate agent
 
 `src/agents/sysadmin/` vendoriza el ruleset de [`wintermeyer/heinzel`](https://github.com/wintermeyer/heinzel): el agente `sysadmin.md` (cerebro adaptado a opencode, memoria 100% por proyecto en `<proyecto>/documents/memory/`), sus 5 skills heinzel en `skills/` y la biblioteca de reglas `skills/heinzel-rules/references/`. Además lleva el add-on **`calisto-landlock`** (de Calisto, no de heinzel) para el acceso read-only por kernel con `landlock_rosh`. **No hay flag `--download`**: la actualización desde upstream sigue el procedimiento guiado `src/agents/sysadmin/upgrade-heinzel.md` (fetch → diff → re-vendorizar con mapa de reescrituras Claude-Code→opencode → plegar cambios a `sysadmin.md` y bumpear `version:` → validación → deploy con `agents_update.sh`). El add-on se declara en `src/agents/sysadmin/ADDONS.md` y **no se borra ni se sobrescribe** en el re-vendorizado (Paso 3b del procedimiento).
 
+### Add-on `rosh_tunnel`
+
+`src/tools/rosh_tunnel/` es el canal para ejecutar comandos bajo `landlock_rosh`
+sin configurar SSH ni VPN: un binario estático con `--server`/`--client`,
+autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con
+tickets de sesión que rotan y viven sólo en memoria. Es un proceso en primer
+plano, no un servicio: imprime el token, espera la conexión dentro de una ventana
+(`--enroll-timeout`, 300 s) y se corta con Ctrl+C; si nadie se conecta, sale con
+error. **No aplica la jaula**: hace `fork`+`exec` de `landlock_rosh` con el
+comando como `-c`, así que un bug del protocolo no puede desactivar el sandbox, y
+cada comando es un proceso nuevo (jaula nueva, sin estado). `--bind <ip|red>`
+declara el **origen autorizado** (no la dirección local): de ahí se deriva dónde
+escuchar y el filtro de peer se aplica tras `accept()`. `--lrosh-<flag>[=valor]`
+y `--` reenvían flags a `landlock_rosh` sin espejar su catálogo; `--lrosh-c` se
+rechaza. El cliente guarda el ticket en `$XDG_STATE_HOME/rosh_tunnel/` y devuelve
+el exit code remoto. `LANDLOCK_CLIENT_ID` es el puente con la auditoría de
+`landlock_rosh`. `landlock_rosh` sigue siendo `libc`-only y ~590 KB; `rosh_tunnel`
+es el único que arrastra cripto, en un crate separado (static-pie, ~830 KB). Sin
+shell interactiva y sin scp/sftp/port-forward: para eso está SSH. Tests:
+`cd src/tools/rosh_tunnel/crate && cargo test && bash tests/e2e.sh`.
+
 ### Add-on `calisto-landlock`
 
-`src/agents/sysadmin/skills/calisto-landlock/` es el procedimiento operativo para ofrecer, desplegar, verificar y respetar `landlock_rosh`: un binario estático Linux x86_64 que encierra una shell/comando en un filesystem read-only por Landlock + seccomp (también restringe root). Desde 1.10.0 admite excepciones de escritura **explícitas** (`--rwdir`/`--rwfile`): las decide el operador, el agente nunca las agrega por su cuenta. Es **opcional**: el agente lo ofrece cuando el usuario pide read-only o en un host crítico; no cambia el flujo normal ni se auto-despliega. Si el host ya está restringido, el agente debe respetarlo y no intentar bypass (otra clave, `sudo`, `--no-log`, etc.). `--log-only` es auditoría, no control. El binario vive en `src/tools/landlock_rosh` (payload en la imagen; `--install-tools` en host) y su documentación de desarrollo en `src/tools/landlock/` (`README.md`, `DEVELOPMENT.md`, `PROVENANCE.md`). La skill es solo runtime; si cambia el binario, no se duplica el modelo técnico en la skill.
+`src/agents/sysadmin/skills/calisto-landlock/` es el procedimiento operativo para ofrecer, desplegar, verificar y respetar `landlock_rosh`: un binario estático Linux x86_64 que encierra una shell/comando en un filesystem read-only por Landlock + seccomp (también restringe root). Desde 1.10.0 admite excepciones de escritura **explícitas** (`--rwdir`/`--rwfile`): las decide el operador, el agente nunca las agrega por su cuenta. Es **opcional**: el agente lo ofrece cuando el usuario pide read-only o en un host crítico; no cambia el flujo normal ni se auto-despliega. Si el host ya está restringido, el agente debe respetarlo y no intentar bypass (otra clave, `sudo`, `--no-log`, etc.). `--log-only` es auditoría, no control. El binario vive en `src/tools/landlock_rosh` (payload en la imagen; `--install-tools` en host) y su documentación de desarrollo en `src/tools/landlock/` (`README.md`, `DEVELOPMENT.md`, `PROVENANCE.md`). Desde 1.11.0 su auditoría agrega `client=<id>` cuando la invoca un launcher propio (`LANDLOCK_CLIENT_ID`); con SSH el `src=` sigue siendo el origen y la línea no cambia. La skill es solo runtime; si cambia el binario, no se duplica el modelo técnico en la skill.
 
 Custom commands are deployed to `~/.config/opencode/commands/` (e.g. the `/md2pdf` PDF converter) and custom tools to `~/.config/opencode/scripts/` (e.g. `md2pdf.py`). Because `~/.config/opencode/` is bind-mounted into every container (`opencode.sh` mounts it at `/home/opencode/.config/opencode/`), both commands and tools are available inside the container **and** on any host opencode install, keeping behavior consistent across environments.
 

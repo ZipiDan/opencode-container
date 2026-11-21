@@ -13,6 +13,42 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.11.3] — 2026-11-21 · rosh_tunnel 0.1.3: tercera vuelta del gate
+
+> **Actualización recomendada.** La tercera pasada del gate dio `REJECTED` por un
+> solo bloqueante (N-05) introducido al cerrar N-01. Cerrado, queda
+> `APPROVED-WITH-NOTES`.
+
+### Fixed
+
+- **N-05 (Medio)** — `h_in.join()` sin tope y antes del `wait()`: un comando que
+  desprendía un descendiente con `setsid` reteniendo stdin dejaba el hilo de la
+  conexión clavado, el líder **zombi**, el cupo tomado y el cliente sin
+  `EXIT`/`ERROR` — con `--max-connections` comandos así, el túnel quedaba muerto
+  hasta reiniciar. Ahora el hijo se recolecta **antes** de cualquier espera y el
+  escritor de stdin es un hilo desprendido (mismo criterio que los lectores de
+  salida).
+- **N-06 (Bajo)** — `SIGTERM`/`SIGINT` con un comando en curso lo dejaba huérfano
+  (carrera con el `exit` del proceso). El apagado espera hasta 3 s a que los
+  hilos de conexión maten sus comandos.
+- **N-07 (Bajo)** — tres afirmaciones del README que el código no sostenía:
+  «el hilo nunca se bloquea» (falso con el caso N-05), «no puede bloquear al
+  cliente legítimo» (desde la misma IP puede demorar hasta 10 s) y una referencia
+  de versión obsoleta. Se agregó además el límite del *half-close* del cliente.
+- Observaciones atendidas: `probe()` y `--version` ya no heredan el entorno
+  completo (O-15/O-07), el log re-aplica 0600 sobre un archivo preexistente
+  (O-09), `which()` sólo acepta directorios absolutos y no escribibles por grupo
+  ni por otros (O-16), y se corrigió «128 KiB por flujo» a «por conexión y por
+  flujo» (O-11).
+
+### Notes
+
+- Un descendiente desprendido que retiene los pipes deja hasta 3 hilos
+  desprendidos hasta que muera: el server no se cuelga, pero el proceso sigue
+  vivo (documentado). `O-13`: el tope de 15 s mide «no se pudo encolar», no
+  «no hay progreso»; `O-12`: el `ERROR` del stall no llega a un cliente bloqueado
+  escribiendo.
+
 ## [4.11.2] — 2026-11-21 · rosh_tunnel 0.1.2: segunda vuelta del gate
 
 > **Actualización recomendada.** Corrige tres regresiones de disponibilidad que

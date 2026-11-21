@@ -13,6 +13,41 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.11.2] — 2026-11-21 · rosh_tunnel 0.1.2: segunda vuelta del gate
+
+> **Actualización recomendada.** Corrige tres regresiones de disponibilidad que
+> introdujo la remediación de 4.11.1 (re-auditoría del mismo gate, veredicto
+> `REJECTED` por esos tres defectos). Los hallazgos del gate original siguen
+> cerrados.
+
+### Fixed
+
+- **N-01 (Medio)** — el `send` bloqueante al stdin del hijo dejaba el hilo de la
+  conexión clavado para siempre (cliente muerto, comando vivo, sin vuelta). Ahora
+  la trama de stdin queda pendiente y el hilo sigue mirando la conexión; si el
+  comando no consume stdin durante **15 s**, se corta con `ERROR`, con
+  `kill` del grupo y `wait()`.
+- **N-02 (Medio)** — el cupo de handshakes se liberaba al cerrar la conexión: una
+  sesión legítima más tres peers sin credencial dejaban el túnel muerto hasta
+  reiniciarlo. El cupo ahora se libera **al terminar el handshake**, y se agregó
+  un tope de **2 handshakes por IP**.
+- **N-03 (Medio)** — el camino de error no recolectaba al hijo: un zombi por
+  comando abortado. `wait()` corre ahora en todos los caminos.
+- **N-04 (Bajo)** — `std::env::vars()` entra en pánico con una variable no-UTF8 y
+  no se ejecutaba ningún comando: se usa `vars_os()` y se descartan los nombres
+  que no son UTF-8.
+- **O-01** — `--env-all` no avisaba nada; ahora grita en pantalla antes de
+  arrancar.
+- `landlock_rosh` resuelto se reporta con su **`--version`** en el banner (un
+  `/usr/local/bin` viejo se detecta de un vistazo) y `which()` descarta
+  directorios escribibles por grupo/otros.
+
+### Notes
+
+- Un peer que muere con datos en vuelo deja el FIN detrás de su buffer
+  (`FIN-WAIT-1`): el cierre no es observable mientras el server no lea, así que
+  el corte del comando lo garantiza el tope de 15 s, no una sonda de socket.
+
 ## [4.11.1] — 2026-11-21 · rosh_tunnel 0.1.1: remediación del gate de cyberseguridad
 
 > **Actualización recomendada si vas a usar `rosh_tunnel`.** Es la primera

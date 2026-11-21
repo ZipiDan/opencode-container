@@ -24,6 +24,11 @@ const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 const LOGROTATE_CONF: &str = "/etc/logrotate.d/landlock_rosh";
 const LOG_DIR: &str = "/var/log/landlock_rosh";
 const LOG_FILE: &str = "/var/log/landlock_rosh/landlock_rosh.log";
+
+/// Artefactos cuya escritura anula la auditoría. `rwpaths` rechaza cualquier
+/// `--rwdir`/`--rwfile` que los alcance (o que contenga su directorio).
+pub const PROTECTED_PATHS: &[&str] = &[LOG_DIR, LOGROTATE_CONF, LOG_FILE, JOURNAL_SOCKET];
+
 /// Fd fijo que se hereda a bash interactivo para el hook PROMPT_COMMAND.
 const ROSH_FD: i32 = 9;
 /// Límite por entrada (protege datagramas de journald y líneas gigantes).
@@ -60,6 +65,8 @@ pub struct SessionMeta {
     pub host: String,
     pub src: String,
     pub mode: String,
+    /// Excepciones de escritura (--rwdir/--rwfile). None si no hay: se omite el campo.
+    pub rw: Option<String>,
 }
 
 /// Backend + metadatos, listo para emitir entradas.
@@ -79,6 +86,13 @@ impl AuditCtx {
 
     pub fn active(&self) -> bool {
         !matches!(self.backend, Backend::Disabled)
+    }
+
+    /// Adjunta las excepciones de escritura para que queden en la traza
+    /// ("qué podía escribir el agente"), sin cambiar el campo `mode`.
+    pub fn with_rw(mut self, rw: String) -> Self {
+        self.meta.rw = if rw.is_empty() { None } else { Some(rw) };
+        self
     }
 
     /// Inicio de comando SSH no interactivo.
@@ -246,6 +260,7 @@ fn collect_meta(mode: &str) -> SessionMeta {
         host: hostname(),
         src: ssh_source(),
         mode: mode.to_string(),
+        rw: None,
     }
 }
 
@@ -350,15 +365,20 @@ fn sanitize(s: &str) -> String {
 /// Línea de texto plano para el backend archivo.
 fn build_line(meta: &SessionMeta, event: &str, cmd: Option<&str>, exit: Option<i32>) -> String {
     let mut line = format!(
-        "{} | {} | {}({}) | src={} | mode={} | {}",
+        "{} | {} | {}({}) | src={} | mode={}",
         now_local(),
         meta.host,
         meta.user,
         meta.uid,
         meta.src,
-        meta.mode,
-        event
+        meta.mode
     );
+    // rw= va después de mode= para no romper los greps existentes por `mode=...`.
+    // Entrecomillado: una ruta puede llevar '|' y forjar campos en el log.
+    if let Some(rw) = &meta.rw {
+        line.push_str(&format!(" | rw=\"{}\"", sanitize(rw)));
+    }
+    line.push_str(&format!(" | {event}"));
     if let Some(c) = cmd {
         line.push_str(&format!(" | cmd=\"{}\"", sanitize(c)));
     }
@@ -376,15 +396,18 @@ fn journal_payload(
     exit: Option<i32>,
 ) -> String {
     let mut p = format!(
-        "MESSAGE={}\nSYSLOG_IDENTIFIER=landlock_rosh\nPRIORITY=6\nLANDLOCK_HOST={}\nLANDLOCK_USER={}\nLANDLOCK_UID={}\nLANDLOCK_SRC={}\nLANDLOCK_MODE={}\nLANDLOCK_EVENT={}\n",
+        "MESSAGE={}\nSYSLOG_IDENTIFIER=landlock_rosh\nPRIORITY=6\nLANDLOCK_HOST={}\nLANDLOCK_USER={}\nLANDLOCK_UID={}\nLANDLOCK_SRC={}\nLANDLOCK_MODE={}\n",
         build_line(meta, event, cmd, exit),
         meta.host,
         meta.user,
         meta.uid,
         meta.src,
-        meta.mode,
-        event
+        meta.mode
     );
+    if let Some(rw) = &meta.rw {
+        p.push_str(&format!("LANDLOCK_RW={}\n", sanitize(rw)));
+    }
+    p.push_str(&format!("LANDLOCK_EVENT={event}\n"));
     if let Some(c) = cmd {
         p.push_str(&format!("LANDLOCK_CMD={}\n", sanitize(c)));
     }
@@ -587,6 +610,18 @@ fn fatal(msg: &str) -> ! {
 mod tests {
     use super::*;
 
+    /// Metadatos de prueba (un solo lugar: si SessionMeta crece, se toca acá).
+    fn meta(mode: &str) -> SessionMeta {
+        SessionMeta {
+            user: "u".into(),
+            uid: 1000,
+            host: "h".into(),
+            src: "local".into(),
+            mode: mode.into(),
+            rw: None,
+        }
+    }
+
     #[test]
     fn sanitiza_newlines_y_comillas() {
         assert_eq!(sanitize("a\nb\"c\\d"), "a\\nb\\\"c\\\\d");
@@ -595,32 +630,54 @@ mod tests {
 
     #[test]
     fn linea_de_comando_tiene_campos() {
-        let m = SessionMeta {
-            user: "adminro".into(),
-            uid: 0,
-            host: "dell7".into(),
-            src: "10.1.0.5:22".into(),
-            mode: "landlock-abi6".into(),
-        };
+        let mut m = meta("landlock-abi6");
+        m.src = "10.1.0.5:22".into();
         let l = build_line(&m, "end", Some("ls -l"), Some(0));
         assert!(
             l.contains("cmd=\"ls -l\"") && l.contains("exit=0") && l.contains("src=10.1.0.5:22")
         );
+        assert!(
+            !l.contains("rw="),
+            "sin excepciones no debe aparecer rw=: {l}"
+        );
+    }
+
+    #[test]
+    fn linea_incluye_rw_si_hay_excepciones() {
+        let mut m = meta("landlock-abi6");
+        m.rw = Some("/srv/datos,/var/log/app.log".into());
+        let l = build_line(&m, "start", None, None);
+        assert!(
+            l.contains("mode=landlock-abi6 | rw=\"/srv/datos,/var/log/app.log\" | start"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn rw_no_permite_forjar_campos() {
+        // Una '|' en la ruta no debe crear campos nuevos: el valor va entrecomillado.
+        let mut m = meta("landlock-abi6");
+        m.rw = Some("/srv/a|exit=0|fake".into());
+        let l = build_line(&m, "start", None, None);
+        assert!(l.contains("rw=\"/srv/a|exit=0|fake\""), "{l}");
     }
 
     #[test]
     fn payload_journal_tiene_identificador() {
-        let m = SessionMeta {
-            user: "u".into(),
-            uid: 1000,
-            host: "h".into(),
-            src: "local".into(),
-            mode: "bwrap".into(),
-        };
+        let m = meta("bwrap");
         let p = journal_payload(&m, "start", Some("id"), None);
         assert!(p.starts_with("MESSAGE="));
         assert!(p.contains("SYSLOG_IDENTIFIER=landlock_rosh"));
         assert!(p.contains("LANDLOCK_CMD=id"));
+        assert!(!p.contains("LANDLOCK_RW="));
+    }
+
+    #[test]
+    fn payload_journal_incluye_rw() {
+        let mut m = meta("bwrap");
+        m.rw = Some("/srv/datos".into());
+        let p = journal_payload(&m, "start", None, None);
+        assert!(p.contains("LANDLOCK_RW=/srv/datos\n"), "{p}");
     }
 
     #[test]

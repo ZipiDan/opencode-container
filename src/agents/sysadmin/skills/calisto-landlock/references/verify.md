@@ -12,7 +12,7 @@ Use a throwaway path; do not test with a real config file.
 ssh USER@HOST 'command -v landlock_rosh && landlock_rosh --version'
 ```
 
-Expected: `/usr/local/bin/landlock_rosh` and `landlock_rosh 1.9.0` (or the
+Expected: `/usr/local/bin/landlock_rosh` and `landlock_rosh 1.10.0` (or the
 version the controller shipped). If the target has an older binary, replace it
 before pinning.
 
@@ -31,9 +31,20 @@ ssh USER@HOST 'echo ok > /tmp/.landlock_probe && echo tmp_ok'
 ssh USER@HOST 'chmod 777 /etc/hostname 2>&1; echo rc=$?'
 ssh USER@HOST 'truncate -s 0 /etc/hostname 2>&1; echo rc=$?'
 
+# ABI check: an i386 syscall (int $0x80) must kill the process (rc 159 = SIGSYS)
+ssh USER@HOST 'python3 -c "
+import ctypes, mmap
+m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC)
+m.write(bytes.fromhex(\"b814000000cd80c3\"))
+f = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(m)))
+print(f())" 2>&1; echo rc=$?'
+
 # Read: must succeed (root read-only)
 ssh USER@HOST 'head -1 /etc/hostname'
 ```
+
+The `int $0x80` probe is the one that proves the `arch` check is present: a
+binary from 1.9.0 or older answers instead of dying. It needs no compiler.
 
 Clean up `/tmp/.landlock_probe`.
 
@@ -45,7 +56,28 @@ Expected on a read-only host:
 | `echo > /tmp/...` | allowed |
 | `chmod` | denied |
 | `truncate` | denied |
+| `int $0x80` | process killed, `rc=159` |
 | `cat /etc/shadow` | allowed (if the login is root/UID 0) |
+
+## Write exceptions (`--rwdir` / `--rwfile`, M3-rw)
+
+Only when the operator decided them. Verify that the exception works **and** that
+the rest of the host is still read-only:
+
+```bash
+# Inside the exception: must succeed
+ssh USER@HOST 'echo ok > /srv/datos/.landlock_probe && echo rw_ok'
+# Outside it: must fail
+ssh USER@HOST 'touch /root/.landlock_probe 2>&1; echo rc=$?'
+# chmod inside the exception: must still fail (seccomp)
+ssh USER@HOST 'chmod 600 /srv/datos/.landlock_probe 2>&1; echo rc=$?'
+# The audit line must show the exception
+ssh USER@HOST 'journalctl -t landlock_rosh -n 2 --no-pager | grep rw='
+```
+
+Clean up `/srv/datos/.landlock_probe`. If `chmod` succeeds inside the exception,
+seccomp is not active: stop and report (the jail is weaker than expected). If
+`touch /root/...` succeeds, the exception is wider than agreed.
 
 ## Unrestricted key must not work
 
@@ -110,8 +142,9 @@ must contain `--log-only`.
 Record in `documents/memory/servers/<host>/memory.md`:
 
 ```
-- Landlock: ro | log | none
-- Landlock version: 1.9.0
+- Landlock: ro | ro+rw | log | none
+- Landlock write exceptions: /srv/datos (from 1.10.0, if any)
+- Landlock version: 1.10.0
 - Log backend: journald | file | disabled
 - Verified: YYYY-MM-DD (write denied, /tmp allowed, log present)
 ```

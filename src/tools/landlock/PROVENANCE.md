@@ -28,6 +28,7 @@ de Python y distribuir un binario estático.
 | 1.7.0 | `--install-shell` / `--uninstall-shell`, wrapper `-nolog`, `/etc/shells` |
 | 1.8.0 | `--install-ssh` / `--uninstall-ssh`, placeholder en `authorized_keys` |
 | 1.9.0 | `-c`, `--log-only`, `--print-ssh-line`; docs consolidadas; prototipo Python eliminado |
+| 1.10.0 | `--rwdir` / `--rwfile`: excepciones explícitas de escritura de contenido (Landlock y bwrap), validación fail-closed, `rw=` en auditoría, prompt `(rosh+rw)`; seccomp valida `arch`/x32 y cierra `fchmodat2` (452) y `fallocate` destructivo |
 
 ## Build
 

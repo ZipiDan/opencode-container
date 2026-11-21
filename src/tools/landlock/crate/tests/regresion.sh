@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # =============================================================================
-# Suite de regresión landlock_rosh v1.9.0
+# Suite de regresión landlock_rosh v1.10.0
 # =============================================================================
 # Uso:  bash tests/regresion.sh
 # Requiere: root, binario compilado (./build_static.sh), logrotate y bubblewrap instalados.
 # Cubre: funcionalidad v1.6/v1.6.1 + shells v1.7.0 + SSH v1.8.0 +
-#        -c/--log-only/--print-ssh-line de v1.9.0.
+#        -c/--log-only/--print-ssh-line de v1.9.0 + --rwdir/--rwfile de v1.10.0.
 # Al final deja el entorno instalado (log + shells) y el log de pruebas limpio.
 # =============================================================================
 
@@ -83,7 +83,7 @@ echo "== GATE estático =="
   cd "$CRATE"
   cargo test --quiet >/dev/null 2>&1
 )
-t "cargo test (20 unit)" [ $? -eq 0 ]
+t "cargo test (unit)" [ $? -eq 0 ]
 (
   cd "$CRATE"
   cargo clippy --all-targets -- -D warnings >/dev/null 2>&1
@@ -99,7 +99,7 @@ t "cargo fmt --check" [ $? -eq 0 ]
 # INSTALACIÓN (backend archivo; el contenedor no tiene journald)
 # =============================================================================
 echo "== Instalación backend archivo =="
-t "--version imprime 1.9.0" bash -c "'$BIN' --version | grep -q 1.9.0"
+t "--version imprime 1.10.0" bash -c "'$BIN' --version | grep -q 1.10.0"
 t "--help muestra uso y flags" bash -c "'$BIN' --help | grep -q 'FLAGS ADMINISTRATIVAS'"
 t "-h también muestra ayuda" bash -c "'$BIN' -h | grep -q 'FLAGS DE USO'"
 t "--install-log como root" "$BIN" --install-log
@@ -178,6 +178,125 @@ SSH_ORIGINAL_COMMAND='cat /etc/shadow >/dev/null' "$BIN" >/dev/null 2>&1
 t "lectura /etc/shadow permitida (root read-only)" [ $? -eq 0 ]
 SSH_ORIGINAL_COMMAND='echo x >/tmp/rosh-write && echo y >/var/tmp/rosh-write2' "$BIN" >/dev/null 2>&1
 t "escritura en /tmp y /var/tmp permitida" [ $? -eq 0 ]
+
+# =============================================================================
+# EXCEPCIONES DE ESCRITURA (--rwdir / --rwfile, v1.10.0)
+# =============================================================================
+echo "== Excepciones de escritura (--rwdir/--rwfile) =="
+# Fuera de /tmp y /var/tmp A PROPÓSITO: ahí ya se escribe por defecto, así que un
+# test en /tmp no probaría nada.
+RW_DIR=/var/lib/rosh-rw-dir
+RW_DIR2=/var/lib/rosh-rw-dir2
+RW_FILE=/var/lib/rosh-rw-file.txt
+RW_ERR=/var/lib/rosh-rw-err.log
+RW_PTY=/var/lib/rosh-rw-pty.out
+RW_PTY2=/var/lib/rosh-rw-pty2.out
+rm -rf "$RW_DIR" "$RW_DIR2" "$RW_FILE"
+mkdir -p "$RW_DIR" "$RW_DIR2"
+: > "$RW_FILE"
+
+t "--rwdir: escribe dentro del directorio" bash -c "'$BIN' --rwdir $RW_DIR -c 'echo ok > $RW_DIR/a.txt'"
+t "--rwdir: mkdir/symlink/fifo permitidos" bash -c "'$BIN' --rwdir $RW_DIR -c 'mkdir -p $RW_DIR/sub && ln -s a.txt $RW_DIR/l && mkfifo $RW_DIR/f'"
+t "--rwdir: hermano y /etc siguen denegados" bash -c "! '$BIN' --rwdir $RW_DIR -c 'touch $RW_DIR2/x /etc/ROSH-RW-TEST'"
+t "--rwdir: chmod sigue denegado (seccomp intacto)" bash -c "! '$BIN' --rwdir $RW_DIR -c 'chmod 600 $RW_DIR/a.txt'"
+
+# Gaps cerrados en 1.10.0: fchmodat2 (452) y fallocate destructivo. El probe vive
+# fuera de los paths escribibles para que no se pueda manipular.
+PROBE=/var/lib/rosh-probe.py
+cat > "$PROBE" <<'PYEOF'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+que = sys.argv[1]
+if que == "fchmodat2":
+    r = libc.syscall(452, -100, sys.argv[2].encode(), 0o666, 0)
+elif que == "punch":
+    r = libc.fallocate(int(sys.argv[2]), 0x01 | 0x02, 0, 4096)  # KEEP_SIZE|PUNCH_HOLE
+elif que == "prealloc":
+    fd = os.open(sys.argv[2], os.O_CREAT | os.O_WRONLY, 0o644)
+    os.posix_fallocate(fd, 0, 4096)
+    sys.exit(0 if os.fstat(fd).st_size == 4096 else 1)
+elif que == "int80":
+    import mmap
+    mm = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    mm.write(bytes.fromhex("b814000000cd80c3"))  # mov eax,20 (i386 getpid); int 0x80; ret
+    fn = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(mm)))
+    print("i386 getpid:", fn())
+    sys.exit(0)
+sys.exit(0 if r == -1 else 1)
+PYEOF
+PUNCH_FILE=/var/lib/rosh-punch
+printf 'AAAA-BBBB-CCCC-DDDD\n' > "$PUNCH_FILE"
+
+t "fchmodat2 (452) bloqueada por seccomp" bash -c "'$BIN' -c 'python3 $PROBE fchmodat2 $RW_FILE'"
+t "fchmodat2 bloqueada también dentro del rwdir" bash -c "'$BIN' --rwdir $RW_DIR -c 'python3 $PROBE fchmodat2 $RW_FILE'"
+t "fallocate PUNCH_HOLE bloqueado (fd heredado)" bash -c "exec 8<>$PUNCH_FILE; '$BIN' -c 'python3 $PROBE punch 8'"
+t "fallocate PUNCH_HOLE no borró el contenido" grep -q 'AAAA' "$PUNCH_FILE"
+t "fallocate de preasignación permitido" bash -c "'$BIN' --rwdir $RW_DIR -c 'python3 $PROBE prealloc $RW_DIR/pre'"
+
+# ABI i386 por int $0x80: sin el chequeo de arch, el denylist entero se atraviesa.
+t "control: int 0x80 responde fuera del sandbox" bash -c "python3 $PROBE int80 >/dev/null"
+"$BIN" -c "python3 $PROBE int80" >/dev/null 2>&1
+t "int 0x80 (ABI i386) mata el proceso (SIGSYS)" [ $? -eq 159 ]
+t "int 0x80 también muere dentro de un rwdir" bash -c "! '$BIN' --rwdir $RW_DIR -c 'python3 $PROBE int80'"
+t "--rwfile: escribe el contenido" bash -c "'$BIN' --rwfile $RW_FILE -c 'echo hola > $RW_FILE'"
+t "--rwfile: no crea archivos vecinos" bash -c "! '$BIN' --rwfile $RW_FILE -c 'touch $RW_DIR/vecino'"
+t "--rwfile: sed -i no puede (necesita el directorio)" bash -c "! '$BIN' --rwfile $RW_FILE -c 'sed -i s/hola/chau/ $RW_FILE'"
+t "múltiples --rwdir + --rwfile" bash -c "'$BIN' --rwdir $RW_DIR --rwdir $RW_DIR2 --rwfile $RW_FILE -c 'echo 1 > $RW_DIR/b && echo 2 > $RW_DIR2/c && echo 3 >> $RW_FILE'"
+t "duplicados (mismo inodo canónico) no rompen" bash -c "'$BIN' --rwdir $RW_DIR --rwdir $RW_DIR/ -c 'true'"
+
+"$BIN" --rwdir /noexiste-rosh -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir inexistente: rc 1" [ $? -eq 1 ]
+t "--rwdir inexistente: explica el motivo" grep -q "no existe" "$RW_ERR"
+"$BIN" --rwdir /dev -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir /dev rechazado (pseudofs)" [ $? -eq 1 ]
+"$BIN" --rwdir /proc -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir /proc rechazado (pseudofs)" [ $? -eq 1 ]
+"$BIN" --rwdir /var/log/landlock_rosh -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir sobre la auditoría rechazado" [ $? -eq 1 ]
+t "--rwdir sobre la auditoría: explica el motivo" grep -q "artefacto" "$RW_ERR"
+"$BIN" --rwdir "/tmp/rosh-rw\"test" -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir con comilla doble rechazado" [ $? -eq 1 ]
+"$BIN" --rwfile "$RW_DIR" -c 'true' >"$RW_ERR" 2>&1
+t "--rwfile sobre un directorio: rc 1" [ $? -eq 1 ]
+t "--rwfile sobre un directorio: sugiere --rwdir" grep -q "usá --rwdir" "$RW_ERR"
+"$BIN" --rwdir "$RW_FILE" -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir sobre un archivo: rc 1" [ $? -eq 1 ]
+t "--rwdir sobre un archivo: sugiere --rwfile" grep -q "usá --rwfile" "$RW_ERR"
+"$BIN" --rwdir / -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir / rechazado (escritura total)" [ $? -eq 1 ]
+"$BIN" --rwdir ruta-relativa -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir relativa rechazada" [ $? -eq 1 ]
+"$BIN" --rwdir -c 'true' >"$RW_ERR" 2>&1
+t "--rwdir sin valor: rc 1 (no ejecuta nada)" [ $? -eq 1 ]
+
+t "--log-only + --rwdir avisa que es redundante" bash -c "'$BIN' --log-only --rwdir $RW_DIR -c 'true' 2>&1 | grep -q 'sin efecto'"
+: > "$LOG"
+"$BIN" --rwdir "$RW_DIR" -c 'true' >/dev/null 2>&1
+t "auditoría: campo rw= entrecomillado" bash -c "grep -q 'rw=\"$RW_DIR\"' '$LOG'"
+: > "$LOG"
+"$BIN" -c 'true' >/dev/null 2>&1
+t "auditoría: sin excepciones no aparece rw=" bash -c "! grep -q ' rw=' '$LOG'"
+
+"$BIN" --print-ssh-line --rwdir /srv/datos --rwfile /var/log/app.log >"$RW_ERR" 2>&1
+t "--print-ssh-line no exige que la ruta exista" test -s "$RW_ERR"
+t "--print-ssh-line agrega --rwdir" grep -qF -- "--rwdir '/srv/datos'" "$RW_ERR"
+t "--print-ssh-line agrega --rwfile" grep -qF -- "--rwfile '/var/log/app.log'" "$RW_ERR"
+t "--print-ssh-line rechaza --rwdir /" bash -c "! '$BIN' --print-ssh-line --rwdir /"
+t "--print-ssh-line rechaza /tmp/.. (resuelve a raíz)" bash -c "! '$BIN' --print-ssh-line --rwdir /tmp/.."
+t "--print-ssh-line --mode log + rw rechazado" bash -c "! '$BIN' --print-ssh-line --mode log --rwdir /srv/x"
+
+printf 'exit\n' | script -qec "$BIN --rwdir $RW_DIR" /dev/null >"$RW_PTY" 2>&1
+t "prompt interactivo marca (rosh+rw)" grep -q "(rosh+rw)" "$RW_PTY"
+printf 'exit\n' | script -qec "$BIN" /dev/null >"$RW_PTY2" 2>&1
+t "prompt sin excepciones sigue (rosh)" bash -c "grep -q '(rosh)' '$RW_PTY2' && ! grep -q '(rosh+rw)' '$RW_PTY2'"
+
+if command -v bwrap >/dev/null 2>&1; then
+  t "bwrap --rwdir: escribe dentro" bash -c "LANDLOCK_FORCE_BWRAP=1 '$BIN' --rwdir $RW_DIR -c 'echo bw > $RW_DIR/bwrap.txt'"
+  t "bwrap --rwdir: /etc sigue denegado" bash -c "! LANDLOCK_FORCE_BWRAP=1 '$BIN' --rwdir $RW_DIR -c 'touch /etc/ROSH-RW-TEST'"
+  t "bwrap --rwdir: hermana no escribible" bash -c "! LANDLOCK_FORCE_BWRAP=1 '$BIN' --rwdir $RW_DIR -c 'touch $RW_DIR2/x'"
+else
+  echo "  [SKIP] bwrap no instalado (apt-get install -y bubblewrap)"
+fi
 
 # =============================================================================
 # INYECCIÓN DE LOG (funcionalidad original)
@@ -265,7 +384,7 @@ t "wrapper instalado y ejecutable" test -x "$WRAPPER"
 t "wrapper contiene exec + --no-log" bash -c "grep -q 'exec $BIN_INST --no-log \"\\\$@\"' '$WRAPPER'"
 t "/etc/shells registra AMBAS rutas" bash -c "grep -qx '$BIN_INST' '$SHELLS' && grep -qx '$WRAPPER' '$SHELLS'"
 t "salida reporta distro y arch" bash -c "'$BIN' --install-shell | grep -Eq 'distro .+ arch [a-z0-9_]+'"
-t "wrapper pasa --version al launcher" bash -c "'$WRAPPER' --version | grep -q 1.9.0"
+t "wrapper pasa --version al launcher" bash -c "'$WRAPPER' --version | grep -q 1.10.0"
 
 # idempotencia: re-instalar no duplica entradas en /etc/shells
 "$BIN" --install-shell >/dev/null 2>&1
@@ -320,6 +439,8 @@ t "estado final: ambas rutas en /etc/shells" bash -c "grep -qx '$BIN_INST' '$SHE
 # =============================================================================
 : > "$LOG"
 rm -f /tmp/rosh-write /tmp/rosh-write2 /tmp/rosh-trunc-probe "$SIM_IN" /tmp/rosh-sim1.out /tmp/rosh-test.log
+rm -rf "$RW_DIR" "$RW_DIR2" "$RW_FILE" "$RW_ERR" "$RW_PTY" "$RW_PTY2"
+rm -f "$PROBE" "$PUNCH_FILE"
 rm -f /run/systemd/journal/socket
 
 echo ""

@@ -13,11 +13,13 @@
 //! - /sys → read-only (necesario para lsblk/smartctl identificar discos)
 //! - /proc → procfs
 //! - /tmp, /var/tmp → tmpfs writable (requisito)
+//! - --rwdir/--rwfile → bind R/W al final, para pisar los tmpfs si la ruta cae ahí
 //!
 //! Namespaces: --unshare-user --unshare-ipc (aisla identidad/IPC).
 //! NO se unshare: pid (ps aux ve el host), net (gluster necesita red), uts (hostname real
 //! para el prompt \h).
 
+use crate::rwpaths::RwPaths;
 use std::process::Command;
 
 /// Devuelve el comando de instalación de bubblewrap según la distro detectada
@@ -31,7 +33,7 @@ pub fn install_hint() -> Option<String> {
 /// empíricamente en bwrap 0.11), así que el fd del log hereda sin flags extra.
 /// En bwaps viejos que sí los cierren, el hook interactivo falla en silencio
 /// (solo se audita inicio de sesión): degradación aceptable y documentada.
-pub fn build_bwrap_cmd(inner: &str) -> Command {
+pub fn build_bwrap_cmd(inner: &str, rw: &RwPaths) -> Command {
     let mut cmd = Command::new("bwrap");
     // Base: / read-only, /dev propio (null/zero writable), /sys RO, /proc, tmpfs writable.
     cmd.args([
@@ -57,6 +59,13 @@ pub fn build_bwrap_cmd(inner: &str) -> Command {
     // Discos reales bindeados read-only (device nodes que existan en el host).
     for d in host_block_devices() {
         cmd.arg("--ro-bind").arg(&d).arg(&d);
+    }
+    // Excepciones de escritura: bind R/W AL FINAL, después de --dev/--proc/--tmpfs.
+    // Así un --rwdir bajo /tmp o /var/tmp vincula el directorio REAL del host y no
+    // queda tapado por el tmpfs efímero. bwrap crea el punto de montaje si falta;
+    // si el bind falla, bwrap aborta (no hay degradación silenciosa).
+    for ruta in rw.dirs.iter().chain(rw.files.iter()) {
+        cmd.arg("--bind").arg(ruta).arg(ruta);
     }
     cmd.arg("--").arg("/bin/bash").arg("-c").arg(inner);
     cmd

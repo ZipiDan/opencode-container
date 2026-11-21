@@ -17,6 +17,8 @@
 //!   --no-log               → deshabilita auditoría de comandos aunque esté instalada
 //!   --log-only             → ejecuta SIN sandbox; solo deja traza en el log
 //!   -c "comando"           → ejecuta ese comando (gana sobre SSH_ORIGINAL_COMMAND)
+//!   --rwdir RUTA           → excepción de ESCRITURA sobre un directorio (repetible)
+//!   --rwfile RUTA          → excepción de ESCRITURA sobre un archivo existente (repetible)
 //!   --version, -V          → muestra versión y sale
 //!   --help, -h             → muestra resumen de uso y sale
 //!   Landlock disponible   → ruleset Landlock + seccomp (read-only real por kernel)
@@ -26,20 +28,28 @@
 //!
 //! Auditoría v1.6: cada comando ejecutado se loguea por journald o archivo
 //! (/var/log/landlock_rosh) con timestamp, host, user, IP origen y exit code.
+//!
+//! v1.10.0: --rwdir/--rwfile habilitan ESCRITURA DE CONTENIDO en rutas explícitas
+//! (aditivas a /tmp y /var/tmp). chmod/chown/setxattr/truncate(2)/ftruncate(2) y
+//! fallocate destructivo siguen bloqueados por seccomp: el filtro no puede mirar
+//! paths, así que liberarlo abriría chmod/setcap en TODO el sistema. Ver
+//! DEVELOPMENT.md.
 
 mod audit;
 mod bwrap;
 mod landlock;
 mod osinfo;
+mod rwpaths;
 mod seccomp;
 mod shell;
 
 use audit::AuditCtx;
+use rwpaths::RwPaths;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-const VERSION: &str = "1.9.0";
+const VERSION: &str = "1.10.0";
 
 // --- Paths writable POR DEFECTO (editar aquí si cambian las necesidades) ---
 // Directorios donde write/mkdir/rm están permitidos:
@@ -60,8 +70,14 @@ const ROSH_RC_CONTENT: &str = r#"PS1='[\A]\[\033[1m\]\[\033[0m\]\[\033[38;5;6m\]
 "#;
 
 /// Contenido completo del rcfile: PS1 + hook de auditoría si hay backend activo.
-fn rosh_rc_content(audit: &AuditCtx) -> String {
-    let mut content = ROSH_RC_CONTENT.to_string();
+/// Con excepciones de escritura el prompt lo dice: es la única señal permanente
+/// dentro de la sesión (el aviso de stderr se pierde con el scroll).
+fn rosh_rc_content(audit: &AuditCtx, rw: &RwPaths) -> String {
+    let mut content = if rw.is_empty() {
+        ROSH_RC_CONTENT.to_string()
+    } else {
+        ROSH_RC_CONTENT.replace("(rosh)", "(rosh+rw)")
+    };
     if let Some(hook) = audit.rc_hook() {
         content.push_str(&hook);
     }
@@ -90,10 +106,19 @@ fn print_help() {
     println!("FLAGS DE USO:");
     println!("  --print-ssh-line   Imprime la línea sugerida para authorized_keys y sale");
     println!("                     Opciones: --mode ro|log  --pubkey ARCHIVO");
+    println!("                     --rwdir/--rwfile RUTA (se agregan a la línea)");
     println!("  --no-log           Deshabilita auditoría en esta invocación");
     println!("  --log-only         Sin sandbox: permite escritura y solo deja traza");
     println!("  --version, -V      Muestra versión y sale");
     println!("  --help, -h         Muestra esta ayuda y sale");
+    println!();
+    println!("EXCEPCIONES DE ESCRITURA (repetibles, se suman a /tmp y /var/tmp):");
+    println!("  --rwdir RUTA       Permite escribir el contenido de un directorio y su subárbol");
+    println!("  --rwfile RUTA      Permite escribir el contenido de un archivo ya existente");
+    println!("                     Si una RUTA no existe o no es del tipo correcto, el");
+    println!("                     comando NO se ejecuta (exit 1 con el motivo).");
+    println!("                     Sólo contenido: chmod/chown/setxattr/truncate(2)/ftruncate(2)");
+    println!("                     y fallocate destructivo siguen bloqueados por seccomp.");
     println!();
     println!("KERNEL < 5.13:");
     println!("  Fallback automático a bubblewrap (bwrap). Landlock no soportado.");
@@ -116,10 +141,15 @@ fn main() {
     }
 
     // --print-ssh-line: asistencia de instalación; no toca nada del sistema.
+    // Las rutas de --rwdir/--rwfile se validan sólo por sintaxis: viven en el
+    // target remoto, no en la máquina donde se genera la línea.
     if args.iter().any(|a| a == "--print-ssh-line") {
         let mode = option_value(&args, "--mode").unwrap_or_else(|| "ro".to_string());
         let pubkey = option_value(&args, "--pubkey");
-        shell::cli_print_ssh_line(&mode, pubkey.as_deref());
+        match cli_rwpaths(&args, false) {
+            Ok(rw) => shell::cli_print_ssh_line(&mode, pubkey.as_deref(), &rw),
+            Err(e) => fatal(&e),
+        }
     }
 
     // Flags administrativas de logging: corren SIN sandbox (necesitan tocar /etc).
@@ -144,6 +174,13 @@ fn main() {
     if args.iter().any(|a| a == "--uninstall-ssh") {
         shell::cli_uninstall_ssh();
     }
+
+    // Excepciones de escritura: validación estricta ANTES de armar cualquier
+    // sandbox (fail-closed: si un path no existe, el comando entero no corre).
+    let rw = match cli_rwpaths(&args, true) {
+        Ok(rw) => rw,
+        Err(e) => fatal(&e),
+    };
 
     // Modo de ejecución: comando (`-c`) o shell interactiva.
     // `-c` gana sobre SSH_ORIGINAL_COMMAND: es el contrato de login shell de sshd
@@ -170,16 +207,16 @@ fn main() {
         fatal("--log-only y --no-log son incompatibles: elegí uno");
     }
     if log_only {
-        run_log_only(&cmd_ssh);
+        run_log_only(&cmd_ssh, &rw);
     }
 
     match landlock::landlock_abi() {
-        Ok(abi) if abi >= 1 && !force_bwrap() => run_landlock(abi, &cmd_ssh, no_log),
+        Ok(abi) if abi >= 1 && !force_bwrap() => run_landlock(abi, &cmd_ssh, no_log, &rw),
         Ok(abi) if force_bwrap() => {
             eprintln!(
                 "[landlock] INFO: LANDLOCK_FORCE_BWRAP=1 activo (Landlock ABI {abi} disponible pero se fuerza bwrap)."
             );
-            run_bwrap_fallback(&cmd_ssh, no_log);
+            run_bwrap_fallback(&cmd_ssh, no_log, &rw);
         }
         Ok(abi) => {
             fatal(&format!(
@@ -192,7 +229,7 @@ fn main() {
                 "[landlock] INFO: Landlock no soportado por este kernel (ENOSYS, kernel {}).",
                 kernel_release()
             );
-            run_bwrap_fallback(&cmd_ssh, no_log);
+            run_bwrap_fallback(&cmd_ssh, no_log, &rw);
         }
         Err(e) => {
             fatal(&format!("Landlock no disponible: {e}"));
@@ -215,29 +252,96 @@ fn command_from_args(args: &[String]) -> Option<String> {
     }
 }
 
+/// Flags que consumen el argumento siguiente. Sirven para no confundir el VALOR
+/// de un flag (p. ej. `-c --rwdir`) con un flag repetible.
+const VALUE_FLAGS: &[&str] = &["-c", "--mode", "--pubkey", "--rwdir", "--rwfile"];
+
+/// Recolecta todos los valores de un flag repetible (`--rwdir`, `--rwfile`).
+fn collect_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            if arg == name {
+                match args.get(i + 1) {
+                    Some(v) if !v.starts_with('-') => out.push(v.clone()),
+                    // Un path absoluto nunca empieza con '-': es el flag sin su ruta.
+                    Some(v) => return Err(format!("{name} requiere una ruta (se recibió {v})")),
+                    None => return Err(format!("{name} requiere una ruta")),
+                }
+            }
+            i += 2; // el valor del flag nunca se interpreta como flag
+            continue;
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Excepciones de escritura pedidas por CLI.
+/// `contra_fs` valida existencia y tipo (modos de ejecución); en `false` sólo
+/// sintaxis (`--print-ssh-line`, que corre del lado del controlador).
+fn cli_rwpaths(args: &[String], contra_fs: bool) -> Result<RwPaths, String> {
+    let dirs = collect_values(args, "--rwdir")?;
+    let files = collect_values(args, "--rwfile")?;
+    if contra_fs {
+        RwPaths::parse(&dirs, &files)
+    } else {
+        RwPaths::parse_sin_fs(&dirs, &files)
+    }
+}
+
+/// Aviso obligatorio cuando se abre escritura: es un downgrade explícito,
+/// igual que `--log-only`, y el operador tiene que verlo.
+fn avisar_rw(rw: &RwPaths) {
+    if rw.is_empty() {
+        return;
+    }
+    eprintln!(
+        "[landlock] AVISO: escritura habilitada en {} (chmod/chown/setxattr/truncate/ftruncate y fallocate destructivo siguen bloqueados por seccomp)",
+        rw.summary()
+    );
+}
+
+/// Sufijo para la línea de estado: "" o " rw=/a,/b".
+fn rw_suffix(rw: &RwPaths) -> String {
+    if rw.is_empty() {
+        String::new()
+    } else {
+        format!(" rw={}", rw.summary())
+    }
+}
+
 /// Modo solo auditoría: sin Landlock/seccomp. Permite escritura y deja traza.
 /// NO es una barrera de seguridad: únicamente registra lo ejecutado.
-fn run_log_only(cmd_ssh: &str) -> ! {
+fn run_log_only(cmd_ssh: &str, rw: &RwPaths) -> ! {
     eprintln!("[landlock] AVISO: --log-only desactiva el sandbox; solo se registra el comando");
-    let mut audit_ctx = AuditCtx::open(false, "log-only");
+    if !rw.is_empty() {
+        eprintln!(
+            "[landlock] INFO: --rwdir/--rwfile sin efecto en --log-only (ya permite escritura)"
+        );
+    }
+    let mut audit_ctx = AuditCtx::open(false, "log-only").with_rw(rw.summary());
     if !cmd_ssh.is_empty() {
         audit_ctx.log_cmd_start(cmd_ssh);
     } else {
         audit_ctx.log_session_start();
     }
-    finish(&mut audit_ctx, cmd_ssh);
+    finish(&mut audit_ctx, cmd_ssh, rw);
 }
 
 /// Modo Landlock: ruleset read-only por kernel + seccomp (gap chmod/chown/setxattr).
-fn run_landlock(abi: i64, cmd_ssh: &str, no_log: bool) -> ! {
+fn run_landlock(abi: i64, cmd_ssh: &str, no_log: bool, rw: &RwPaths) -> ! {
     // Auditoría: abrir recurso ANTES de sellar (el fd abierto sobrevive al sandbox).
     let mode = format!("landlock-abi{abi}");
-    let mut audit_ctx = AuditCtx::open(no_log, &mode);
+    let mut audit_ctx = AuditCtx::open(no_log, &mode).with_rw(rw.summary());
     if !cmd_ssh.is_empty() {
         audit_ctx.log_cmd_start(cmd_ssh);
     } else {
         audit_ctx.log_session_start();
     }
+    avisar_rw(rw);
 
     let handled = compute_handled();
     let handled = adjust_handled_for_abi(handled, abi);
@@ -273,6 +377,20 @@ fn run_landlock(abi: i64, cmd_ssh: &str, no_log: bool) -> ! {
         }
     }
 
+    // Excepciones explícitas (--rwdir/--rwfile): ADITIVAS a los defaults y
+    // fail-closed (si pediste el path, degradar en silencio sería peor).
+    // MAKE_SYM/FIFO/SOCK hacen que un directorio escribible sea usable de verdad.
+    let write_dir =
+        (write_full | landlock::MAKE_SYM | landlock::MAKE_FIFO | landlock::MAKE_SOCK) & handled;
+    // Sobre un archivo el kernel sólo acepta write/truncate (MAKE_*/REMOVE_* → EINVAL).
+    let write_one_file = (landlock::WRITE_FILE | landlock::TRUNCATE) & handled;
+    for dir in &rw.dirs {
+        add_rule_or_fatal(fd, write_dir, dir, &format!("--rwdir {dir}"));
+    }
+    for file in &rw.files {
+        add_rule_or_fatal(fd, write_one_file, file, &format!("--rwfile {file}"));
+    }
+
     // Sellar: NO_NEW_PRIVS + restrict_self (irreversible).
     if let Err(e) = landlock::no_new_privs() {
         fatal(&format!("prctl NO_NEW_PRIVS: {e}"));
@@ -285,14 +403,17 @@ fn run_landlock(abi: i64, cmd_ssh: &str, no_log: bool) -> ! {
     // seccomp: bloquear chmod/chown/setxattr (gap de Landlock).
     let seccomp_estado = install_seccomp_or_degrade();
 
-    eprintln!("[landlock] ABI={abi} seccomp={seccomp_estado}");
-    finish(&mut audit_ctx, cmd_ssh);
+    eprintln!(
+        "[landlock] ABI={abi} seccomp={seccomp_estado}{}",
+        rw_suffix(rw)
+    );
+    finish(&mut audit_ctx, cmd_ssh, rw);
 }
 
 /// Ejecuta el comando SSH (spawn+wait con log de exit) o lanza shell interactiva.
 /// En modo comando NO usamos exec(): el launcher espera al hijo para auditar
 /// el código de salida y propagarlo al cliente SSH (equivalente: sin job control).
-fn finish(audit_ctx: &mut AuditCtx, cmd_ssh: &str) -> ! {
+fn finish(audit_ctx: &mut AuditCtx, cmd_ssh: &str, rw: &RwPaths) -> ! {
     if !cmd_ssh.is_empty() {
         eprintln!("[landlock] modo comando SSH: {}", truncate(cmd_ssh, 120));
         let status = Command::new("/bin/bash").arg("-c").arg(cmd_ssh).status();
@@ -301,7 +422,7 @@ fn finish(audit_ctx: &mut AuditCtx, cmd_ssh: &str) -> ! {
         std::process::exit(code);
     }
     eprintln!("[landlock] modo interactivo (shell)");
-    exec_interactive_shell(audit_ctx);
+    exec_interactive_shell(audit_ctx, rw);
 }
 
 /// Código de salida propagable: exit del hijo, o 128+señal si murió por señal.
@@ -322,8 +443,8 @@ fn exit_code_of(status: std::io::Result<std::process::ExitStatus>) -> i32 {
 /// Shell interactiva con el prompt del driver (PS1 con "(rosh)" tras el host).
 /// Si hay auditoría activa, hereda el fd del log (fd 9) y exporta las variables
 /// que usa el hook PROMPT_COMMAND generado dentro del rcfile.
-fn exec_interactive_shell(audit_ctx: &AuditCtx) -> ! {
-    let content = rosh_rc_content(audit_ctx);
+fn exec_interactive_shell(audit_ctx: &AuditCtx, rw: &RwPaths) -> ! {
+    let content = rosh_rc_content(audit_ctx, rw);
     match std::fs::write(ROSH_RC_PATH, &content) {
         Ok(()) => {
             let _ = std::fs::set_permissions(ROSH_RC_PATH, std::fs::Permissions::from_mode(0o600));
@@ -350,9 +471,9 @@ fn apply_audit_env(audit_ctx: &AuditCtx, cmd: &mut Command) {
 }
 
 /// Modo bubblewrap: fallback para kernels < 5.13. Mount ns read-only por VFS.
-fn run_bwrap_fallback(cmd_ssh: &str, no_log: bool) -> ! {
+fn run_bwrap_fallback(cmd_ssh: &str, no_log: bool, rw: &RwPaths) -> ! {
     // Auditoría: abrir antes de lanzar bwrap (el launcher NO está sandboxeado aquí).
-    let mut audit_ctx = AuditCtx::open(no_log, "bwrap");
+    let mut audit_ctx = AuditCtx::open(no_log, "bwrap").with_rw(rw.summary());
     if !cmd_ssh.is_empty() {
         audit_ctx.log_cmd_start(cmd_ssh);
     } else {
@@ -374,13 +495,14 @@ fn run_bwrap_fallback(cmd_ssh: &str, no_log: bool) -> ! {
     }
 
     eprintln!("[landlock] INFO: realizando fallback a bubblewrap (bwrap) — modo read-only por mount namespace.");
+    avisar_rw(rw);
 
     // seccomp (auto-degradable): aporta bloqueo de chmod/chown/setxattr dentro del sandbox.
     let _seccomp_estado = install_seccomp_or_degrade();
 
     if !cmd_ssh.is_empty() {
         eprintln!("[landlock] modo comando SSH: {}", truncate(cmd_ssh, 120));
-        let mut child_cmd = bwrap::build_bwrap_cmd(cmd_ssh);
+        let mut child_cmd = bwrap::build_bwrap_cmd(cmd_ssh, rw);
         let status = child_cmd.status();
         let code = exit_code_of(status);
         audit_ctx.log_cmd_end(cmd_ssh, code);
@@ -390,18 +512,18 @@ fn run_bwrap_fallback(cmd_ssh: &str, no_log: bool) -> ! {
         let inner = format!(
             "printf '%s' \"$ROSH_RC\" > {ROSH_RC_PATH} && exec /bin/bash --noprofile --rcfile {ROSH_RC_PATH} -i"
         );
-        exec_bwrap_interactive(&mut audit_ctx, &inner);
+        exec_bwrap_interactive(&mut audit_ctx, &inner, rw);
     }
 }
 
 /// Lanza bash interactivo dentro del sandbox bwrap, filtrando los mensajes de arranque
 /// de bash (job control) para reemplazarlos por el aviso corto del launcher.
-fn exec_bwrap_interactive(audit_ctx: &mut AuditCtx, inner: &str) -> ! {
+fn exec_bwrap_interactive(audit_ctx: &mut AuditCtx, inner: &str, rw: &RwPaths) -> ! {
     use std::io::BufRead;
     use std::process::Stdio;
 
-    let mut cmd = bwrap::build_bwrap_cmd(inner);
-    cmd.env("ROSH_RC", rosh_rc_content(audit_ctx));
+    let mut cmd = bwrap::build_bwrap_cmd(inner, rw);
+    cmd.env("ROSH_RC", rosh_rc_content(audit_ctx, rw));
     apply_audit_env(audit_ctx, &mut cmd);
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());

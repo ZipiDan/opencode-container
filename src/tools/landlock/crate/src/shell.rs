@@ -22,6 +22,7 @@
 //! con uname(2) solo para el reporte: el binario es estático, si corre ya es
 //! compatible por definición.
 
+use crate::rwpaths::RwPaths;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,18 +42,29 @@ const WRAPPER_CONTENT: &str = "#!/bin/sh\nexec /usr/local/bin/landlock_rosh --no
 const BIN_MODE: u32 = 0o755;
 
 /// Comando forzado según el modo: `ro` (sandbox) o `log` (solo auditoría).
-fn forced_command(mode: &str) -> String {
-    match mode {
+/// Las excepciones de escritura se agregan al final, entrecomilladas con comillas
+/// simples (la ruta ya está validada sin comillas simples, así que es seguro).
+fn forced_command(mode: &str, rw: &RwPaths) -> String {
+    let mut out = match mode {
         "log" => format!("{BIN_PATH} --log-only"),
         _ => BIN_PATH.to_string(),
+    };
+    for (flag, ruta) in rw
+        .dirs
+        .iter()
+        .map(|d| ("--rwdir", d))
+        .chain(rw.files.iter().map(|f| ("--rwfile", f)))
+    {
+        out.push_str(&format!(" {flag} '{ruta}'"));
     }
+    out
 }
 
 /// Línea de authorized_keys que fuerza landlock_rosh para una clave dada.
-fn authorized_key_line(mode: &str, pubkey: &str) -> String {
+fn authorized_key_line(mode: &str, pubkey: &str, rw: &RwPaths) -> String {
     format!(
         "{SSH_FORCED_OPTS},command=\"{}\" {}",
-        forced_command(mode),
+        forced_command(mode, rw),
         pubkey.trim()
     )
 }
@@ -61,7 +73,11 @@ fn authorized_key_line(mode: &str, pubkey: &str) -> String {
 fn ssh_placeholder() -> String {
     format!(
         "# {}  # descomentar y reemplazar por la clave real del agente",
-        authorized_key_line("ro", "ssh-ed25519 AAAA...XXX agente@host")
+        authorized_key_line(
+            "ro",
+            "ssh-ed25519 AAAA...XXX agente@host",
+            &RwPaths::default()
+        )
     )
 }
 
@@ -79,11 +95,14 @@ fn read_pubkey(path: &str) -> String {
 }
 
 /// Imprime la línea de authorized_keys para el modo pedido y sale.
-pub fn cli_print_ssh_line(mode: &str, pubkey_path: Option<&str>) -> ! {
+pub fn cli_print_ssh_line(mode: &str, pubkey_path: Option<&str>, rw: &RwPaths) -> ! {
     let mode = match mode {
         "ro" | "log" => mode,
         _ => fatal("--print-ssh-line: --mode inválido (usá ro o log)"),
     };
+    if mode == "log" && !rw.is_empty() {
+        fatal("--print-ssh-line: --rwdir/--rwfile son incompatibles con --mode log (ya permite escritura)");
+    }
     let pubkey = match pubkey_path {
         Some(path) => read_pubkey(path),
         None => "ssh-ed25519 AAAA...XXX usuario@host".to_string(),
@@ -91,7 +110,7 @@ pub fn cli_print_ssh_line(mode: &str, pubkey_path: Option<&str>) -> ! {
     if pubkey.is_empty() {
         fatal("--print-ssh-line: la clave pública está vacía");
     }
-    println!("{}", authorized_key_line(mode, &pubkey));
+    println!("{}", authorized_key_line(mode, &pubkey, rw));
     std::process::exit(0);
 }
 
@@ -695,7 +714,8 @@ mod tests {
 
     #[test]
     fn linea_ro_fuerza_sandbox() {
-        let linea = authorized_key_line("ro", "ssh-ed25519 AAAAB3 agente@host");
+        let linea =
+            authorized_key_line("ro", "ssh-ed25519 AAAAB3 agente@host", &RwPaths::default());
         assert!(linea.contains(&format!("command=\"{BIN_PATH}\"")));
         assert!(!linea.contains("--log-only"));
         assert!(is_active_landlock_line(&linea));
@@ -703,9 +723,34 @@ mod tests {
 
     #[test]
     fn linea_log_fuerza_log_only() {
-        let linea = authorized_key_line("log", "ssh-ed25519 AAAAB3 agente@host");
+        let linea =
+            authorized_key_line("log", "ssh-ed25519 AAAAB3 agente@host", &RwPaths::default());
         assert!(linea.contains(&format!("command=\"{BIN_PATH} --log-only\"")));
         assert!(is_active_landlock_line(&linea));
+    }
+
+    #[test]
+    fn linea_ro_con_excepciones_de_escritura() {
+        let rw = RwPaths::parse_sin_fs(
+            &["/srv/datos".to_string()],
+            &["/var/log/app.log".to_string()],
+        )
+        .unwrap();
+        let linea = authorized_key_line("ro", "ssh-ed25519 AAAAB3 agente@host", &rw);
+        assert!(linea.contains(&format!(
+            "command=\"{BIN_PATH} --rwdir '/srv/datos' --rwfile '/var/log/app.log'\""
+        )));
+        assert!(is_active_landlock_line(&linea));
+    }
+
+    #[test]
+    fn comando_forzado_sin_rw_queda_intacto() {
+        // Regresión: no debe aparecer ningún flag extra (rompería greps y despliegues).
+        assert_eq!(forced_command("ro", &RwPaths::default()), BIN_PATH);
+        assert_eq!(
+            forced_command("log", &RwPaths::default()),
+            format!("{BIN_PATH} --log-only")
+        );
     }
 
     #[test]

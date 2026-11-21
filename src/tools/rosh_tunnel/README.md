@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.1.2 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `rosh_tunnel` 0.1.3 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
 `rosh_tunnel` abre un canal punto a punto, **autenticado por un token de un solo
 uso**, para ejecutar comandos de shell en el otro extremo. Cada comando lo corre
@@ -244,15 +244,16 @@ se va a ejecutar.
 |---|---|
 | Cliente comprometido | Obtiene un shell **read-only** en el server, con la jaula que el operador haya decidido. Nada más: no hay escalada por el túnel |
 | Token filtrado | Da acceso mientras el server esté arriba. El token vive 5 minutos de ventana y se quema al primer uso |
-| Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.1.1 |
-| Salida del comando | Canales acotados (128 KiB por flujo): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
-| Stdin que nadie lee | Si el comando no consume stdin, el comando se corta a los **15 s** con `ERROR`; el hilo del server nunca se bloquea |
-| Handshakes sin credencial | Cupo global de 4 y **2 por IP**: un peer sin credencial no puede ocupar todos los lugares ni bloquear al cliente legítimo |
+| Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.1.3 |
+| Salida del comando | Canales acotados (128 KiB por conexión y por flujo): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
+| Stdin que nadie lee | Si el comando no consume stdin, se corta a los **15 s** y el hilo de la conexión queda libre. Un comando que desprenda un descendiente con `setsid` y retenga stdin deja un hilo escritor desprendido (y el `ERROR` puede no llegar a un cliente bloqueado escribiendo) |
+| Handshakes sin credencial | Cupo global de 4 y **2 por IP**: un peer sin credencial no puede ocupar todos los lugares. Detrás del mismo NAT, dos peers pueden demorar el handshake hasta 10 s |
 | Red | Landlock es filesystem: `systemctl`, `kill`, `ip`/`iptables` y escrituras en `/tmp` no están cubiertos (ver límites de `landlock_rosh`) |
 | Metadatos | El canal no oculta que hay una conexión TCP ni cuánto dura |
 | `--log-only` / `--rwdir` | Si el operador los pasa, el modelo de seguridad cambia. El túnel los avisa en pantalla, pero no los bloquea: son decisión del operador |
 | Persistencia | El server es un proceso en primer plano: al morir, tickets y tokens mueren con él |
-| Descendientes desprendidos | Al terminar un comando se mata su grupo de procesos. Un descendiente que se desprenda con `setsid` puede sobrevivir y retener la salida: el server deja de esperar a los 2 s (no se cuelga), pero ese proceso sigue vivo |
+| Descendientes desprendidos | Al terminar un comando se mata su grupo y se recolecta al líder **antes** de cualquier espera: no hay zombis ni cupo tomado. Un descendiente con `setsid` sobrevive y, si retiene los pipes, deja hasta 3 hilos desprendidos hasta que muera; el server no se cuelga, pero es un comando que "escapa" |
+| Half-close del cliente | Si el cliente cierra su lado de escritura pero sigue leyendo, el comando en curso se corta: el túnel interpreta el `FIN` como desconexión. El cliente del proyecto no lo hace |
 
 **Sin usuario dedicado:** el server corre con el usuario que lo lanza. Si lo
 lanzas como root, los comandos corren como root dentro de la jaula (lectura

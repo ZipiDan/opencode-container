@@ -130,10 +130,10 @@ impl Landlock {
 /// Pre-flight: corre `-c true` bajo la jaula real antes de entregar el token.
 /// Valida binario, argumentos, soporte de Landlock y backend de log de una vez.
 pub fn probe(ll: &Landlock) -> Result<(), String> {
-    let out = Command::new(&ll.path)
-        .args(&ll.args)
-        .arg("-c")
-        .arg("true")
+    let mut cmd = Command::new(&ll.path);
+    cmd.args(&ll.args).arg("-c").arg("true");
+    entorno_aux(&mut cmd);
+    let out = cmd
         .output()
         .map_err(|e| format!("{}: {e}", ll.path.display()))?;
     if out.status.success() {
@@ -201,6 +201,25 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(crate::codec::hex_encode(&hasher.finalize()))
 }
 
+/// Entorno para las invocaciones auxiliares (pre-flight y `--version`): mismo
+/// criterio que el comando, no se hereda todo.
+fn entorno_aux(cmd: &mut Command) {
+    cmd.env_clear();
+    let parent = parent_env();
+    let mut hay_path = false;
+    for (k, v) in parent {
+        if k == "PATH" {
+            hay_path = true;
+        }
+        if k == "PATH" || k.starts_with("LANDLOCK_") {
+            cmd.env(k, v);
+        }
+    }
+    if !hay_path {
+        cmd.env("PATH", DEFAULT_PATH);
+    }
+}
+
 /// Entorno del proceso, sin `panic` con variables no-UTF8 (los nombres no UTF-8
 /// se descartan y los valores se convierten con pérdida).
 fn parent_env() -> Vec<(String, String)> {
@@ -215,7 +234,10 @@ fn parent_env() -> Vec<(String, String)> {
 /// Versión que reporta el binario, para que el banner muestre qué se va a
 /// ejecutar (un `/usr/local/bin` viejo se detecta de un vistazo).
 pub fn version_string(ll: &Landlock) -> Option<String> {
-    let out = Command::new(&ll.path).arg("--version").output().ok()?;
+    let mut cmd = Command::new(&ll.path);
+    cmd.arg("--version");
+    entorno_aux(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -241,9 +263,9 @@ fn is_executable(path: &Path) -> bool {
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        // Un directorio escribible por grupo/otros permite plantar el binario
-        // (la ruta se resuelve una sola vez, pero se elige uno confiable).
-        if dir_is_writable_by_others(&dir) {
+        // Sólo rutas absolutas y no escribibles por grupo ni por otros: un
+        // directorio así permite plantar el binario que se va a ejecutar.
+        if !dir.is_absolute() || dir_escribible(&dir) {
             continue;
         }
         let candidate = dir.join(name);
@@ -254,7 +276,9 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn dir_is_writable_by_others(dir: &Path) -> bool {
+/// Rechaza `g+w` y `o+w` a propósito (no sólo "others"): cualquiera del grupo
+/// podría reemplazar el binario.
+fn dir_escribible(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(dir) {
         Ok(m) => m.permissions().mode() & 0o022 != 0,

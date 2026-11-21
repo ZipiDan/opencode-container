@@ -7,7 +7,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 /// Tope de un campo de texto libre en la línea (bytes, ya escapado).
@@ -72,6 +72,8 @@ impl Logger {
                 .open(path)
             {
                 Ok(mut f) => {
+                    // 0600 también si el archivo ya existía con otro modo.
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
                     let _ = writeln!(f, "{line}");
                 }
                 Err(e) => eprintln!(

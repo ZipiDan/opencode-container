@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.1.1 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `rosh_tunnel` 0.1.2 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
 `rosh_tunnel` abre un canal punto a punto, **autenticado por un token de un solo
 uso**, para ejecutar comandos de shell en el otro extremo. Cada comando lo corre
@@ -153,7 +153,7 @@ remoto). El tunnel no multiplexa dos comandos a la vez en la misma conexión.
 | `--show-commands` / `--no-show-commands` | Eco de los comandos pedidos (default: encendido) |
 | `--session-lifetime <seg>` | Vida absoluta de un ticket (default `3600`; `0` = sin límite) |
 | `--env <VAR[,VAR]>` | Variables del entorno del server que **sí** viajan al comando |
-| `--env-all` | Hereda todo el entorno (explícito y ruidoso: filtra credenciales) |
+| `--env-all` | Hereda todo el entorno (avisa en pantalla: filtra credenciales) |
 | `--quiet` | Silencia el log del túnel (no el de `landlock_rosh`) |
 | `--log <ruta>` | Además de stderr, escribe el log en un archivo |
 
@@ -246,6 +246,8 @@ se va a ejecutar.
 | Token filtrado | Da acceso mientras el server esté arriba. El token vive 5 minutos de ventana y se quema al primer uso |
 | Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.1.1 |
 | Salida del comando | Canales acotados (128 KiB por flujo): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
+| Stdin que nadie lee | Si el comando no consume stdin, el comando se corta a los **15 s** con `ERROR`; el hilo del server nunca se bloquea |
+| Handshakes sin credencial | Cupo global de 4 y **2 por IP**: un peer sin credencial no puede ocupar todos los lugares ni bloquear al cliente legítimo |
 | Red | Landlock es filesystem: `systemctl`, `kill`, `ip`/`iptables` y escrituras en `/tmp` no están cubiertos (ver límites de `landlock_rosh`) |
 | Metadatos | El canal no oculta que hay una conexión TCP ni cuánto dura |
 | `--log-only` / `--rwdir` | Si el operador los pasa, el modelo de seguridad cambia. El túnel los avisa en pantalla, pero no los bloquea: son decisión del operador |

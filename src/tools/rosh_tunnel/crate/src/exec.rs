@@ -117,7 +117,7 @@ impl Landlock {
         // + --env). Heredar todo filtraba credenciales del operador y el
         // SSH_AUTH_SOCK, que Landlock no media (es un socket, no un path).
         c.env_clear();
-        let parent: Vec<(String, String)> = std::env::vars().collect();
+        let parent = parent_env();
         for (k, v) in env.env_for(&parent, client_id) {
             c.env(k, v);
         }
@@ -201,6 +201,30 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(crate::codec::hex_encode(&hasher.finalize()))
 }
 
+/// Entorno del proceso, sin `panic` con variables no-UTF8 (los nombres no UTF-8
+/// se descartan y los valores se convierten con pérdida).
+fn parent_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k = k.into_string().ok()?;
+            Some((k, v.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+/// Versión que reporta el binario, para que el banner muestre qué se va a
+/// ejecutar (un `/usr/local/bin` viejo se detecta de un vistazo).
+pub fn version_string(ll: &Landlock) -> Option<String> {
+    let out = Command::new(&ll.path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|l| l.trim().to_string())
+}
+
 fn is_executable(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(m) => {
@@ -217,12 +241,25 @@ fn is_executable(path: &Path) -> bool {
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
+        // Un directorio escribible por grupo/otros permite plantar el binario
+        // (la ruta se resuelve una sola vez, pero se elige uno confiable).
+        if dir_is_writable_by_others(&dir) {
+            continue;
+        }
         let candidate = dir.join(name);
         if is_executable(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn dir_is_writable_by_others(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(dir) {
+        Ok(m) => m.permissions().mode() & 0o022 != 0,
+        Err(_) => true,
+    }
 }
 
 /// Escribe el token a un archivo nuevo, sólo lectura/escritura del dueño.

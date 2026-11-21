@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,11 +29,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// enrolamiento: un peer sin credencial no puede ocupar todos los slots de
 /// `--max-connections` ni bloquear al cliente legítimo.
 const MAX_HANDSHAKE_SLOTS: usize = 4;
+/// Y como máximo dos por IP: un solo peer no puede quedarse con todos.
+const MAX_HANDSHAKES_PER_IP: usize = 2;
 /// Bloques de 8 KiB en vuelo por conexión y por flujo. Acota la memoria a
 /// ~128 KiB por stream: si el cliente deja de leer, el comando se frena por
 /// contrapresión (antes un cliente que no leía llevaba el server a 11 GB).
 const OUT_QUEUE: usize = 16;
 const IN_QUEUE: usize = 4;
+/// Tope de espera con una trama de stdin que no se puede entregar: si el
+/// comando no consume stdin, se corta en vez de quedar pendiente para siempre.
+const STDIN_STALL: Duration = Duration::from_secs(15);
 /// Timeout de lectura del canal: es el "tick" del loop que multiplexa socket y
 /// salida del comando en un solo hilo (así el estado de Noise no se comparte).
 const POLL: Duration = Duration::from_millis(20);
@@ -74,6 +79,25 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// Cupo de handshakes: global y por IP, ambos liberados por RAII.
+struct HandshakeGuard<'a> {
+    shared: &'a Shared,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for HandshakeGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.handshakes.fetch_sub(1, Ordering::SeqCst);
+        let mut map = self.shared.handshake_ips.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// Estado del token. No hay estado intermedio "reclamado": el token se prueba
 /// sin mutar nada y se consume con un CAS **después** de que el handshake
 /// autenticó, así un peer sin credencial no puede dejarlo tomado.
@@ -87,6 +111,7 @@ struct Shared {
     tickets: Mutex<TicketStore>,
     active: AtomicUsize,
     handshakes: AtomicUsize,
+    handshake_ips: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
     env: crate::exec::EnvPolicy,
     enrolled: AtomicBool,
     last_activity: Mutex<Instant>,
@@ -124,14 +149,21 @@ impl Shared {
         }
     }
 
-    /// Reserva un slot de handshake concurrente; falla si ya hay demasiados.
-    fn enter_handshake(&self) -> Result<SlotGuard<'_>, String> {
-        let previos = self.handshakes.fetch_add(1, Ordering::SeqCst);
-        if previos >= MAX_HANDSHAKE_SLOTS {
+    /// Reserva un slot de handshake: cupo global y cupo por IP, para que un
+    /// solo peer sin credencial no ocupe todos los lugares.
+    fn enter_handshake(&self, ip: std::net::IpAddr) -> Result<HandshakeGuard<'_>, String> {
+        if self.handshakes.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKE_SLOTS {
             self.handshakes.fetch_sub(1, Ordering::SeqCst);
             return Err("demasiados handshakes en curso".to_string());
         }
-        Ok(SlotGuard::new(&self.handshakes))
+        let mut map = self.handshake_ips.lock().unwrap();
+        let de_esta_ip = map.entry(ip).or_insert(0);
+        if *de_esta_ip >= MAX_HANDSHAKES_PER_IP {
+            self.handshakes.fetch_sub(1, Ordering::SeqCst);
+            return Err("demasiados handshakes en curso".to_string());
+        }
+        *de_esta_ip += 1;
+        Ok(HandshakeGuard { shared: self, ip })
     }
 
     fn touch(&self) {
@@ -168,10 +200,19 @@ pub fn run(cfg: ServerConfig) -> i32 {
         landlock.path.display(),
         sha
     );
+    if let Some(v) = exec::version_string(&landlock) {
+        println!("  versión: {v}");
+    }
     if !landlock.args.is_empty() {
         println!("  args de landlock_rosh: {}", landlock.args.join(" "));
     }
     avisar_downgrades(&landlock);
+    if cfg.env_all {
+        eprintln!(
+            "[rosh_tunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
+             (credenciales y ssh-agent incluidos)."
+        );
+    }
 
     if cfg.probe {
         match exec::probe(&landlock) {
@@ -233,6 +274,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
         tickets: Mutex::new(TicketStore::new(cfg.session_lifetime)),
         active: AtomicUsize::new(0),
         handshakes: AtomicUsize::new(0),
+        handshake_ips: Mutex::new(std::collections::HashMap::new()),
         env: crate::exec::EnvPolicy {
             pass: cfg.env_pass.clone(),
             all: cfg.env_all,
@@ -352,8 +394,13 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
         return Err("credencial rechazada".to_string());
     }
 
-    let _slot = shared.enter_handshake()?;
-    let transport = net::handshake_responder(&mut stream, &pre, &candidatos)?;
+    // El cupo se libera apenas termina el handshake: si viviera toda la
+    // conexión, una sesión legítima más tres peers sin credencial dejarían al
+    // resto del mundo afuera.
+    let transport = {
+        let _slot = shared.enter_handshake(peer.ip())?;
+        net::handshake_responder(&mut stream, &pre, &candidatos)?
+    };
 
     if es_token && !shared.consume_token() {
         // Otro handshake concurrente con el mismo token ganó el CAS.
@@ -479,9 +526,13 @@ fn run_command(
     let (tx_in, rx_in) = mpsc::sync_channel::<Vec<u8>>(IN_QUEUE);
     let h_in = pump_stdin(child.stdin.take(), rx_in);
     let mut stdin_tx = Some(tx_in);
+    // Trama de stdin que no entró en la cola: se reintenta sin bloquear el hilo
+    // (si el comando no lee, dejamos de leer el socket, pero seguimos mirando
+    // su salida: bloquear acá colgaba el hilo para siempre).
+    let mut pendiente: Option<Vec<u8>> = None;
+    let mut pendiente_desde: Option<Instant> = None;
 
     let pid = child.id() as i32;
-    let mut exit = false;
     let mut falla: Option<String> = None;
 
     'cmd: loop {
@@ -505,43 +556,72 @@ fn run_command(
             }
         }
 
-        // 2) tramas del cliente -> stdin del hijo. El envío es bloqueante: si el
-        // comando no lee, la contrapresión llega al cliente en vez de llenar RAM.
-        match chan.try_read() {
-            Ok(Some(Frame::Stdin(d))) => {
-                if let Some(tx) = &stdin_tx {
-                    if tx.send(d).is_err() {
-                        stdin_tx = None;
-                    }
+        // 2) tramas del cliente -> stdin del hijo, sin bloquear.
+        if let Some(d) = pendiente.take() {
+            if let Some(tx) = &stdin_tx {
+                match tx.try_send(d) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(d)) => pendiente = Some(d),
+                    Err(TrySendError::Disconnected(_)) => stdin_tx = None,
                 }
             }
-            Ok(Some(Frame::StdinEof)) => stdin_tx = None,
-            Ok(Some(Frame::Exec(_))) => {
-                // Un EXEC con otro comando en curso: se informa y se sigue, no
-                // se cae la sesión (antes mataba el grupo y cerraba el canal).
-                let _ = chan.write(&Frame::Error(
-                    "comando en curso: esperá el EXIT antes del próximo EXEC".to_string(),
-                ));
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {}
-            Err(e) if e == net::CLOSED => {
+        }
+        if pendiente.is_some() {
+            // Cola llena: contrapresión al cliente (no leemos el socket), pero
+            // seguimos mirando que siga vivo y que el comando drene. Un `send`
+            // bloqueante acá dejaba el hilo clavado para siempre.
+            let desde = *pendiente_desde.get_or_insert_with(Instant::now);
+            if chan.peer_closed() {
                 falla = Some("el cliente se desconectó durante el comando".to_string());
                 break;
             }
-            Err(e) => {
-                falla = Some(e);
+            if desde.elapsed() >= STDIN_STALL {
+                falla = Some(format!(
+                    "el comando no consume stdin ({}s sin drenar)",
+                    STDIN_STALL.as_secs()
+                ));
                 break;
+            }
+            thread::sleep(POLL);
+        } else {
+            match chan.try_read() {
+                Ok(Some(Frame::Stdin(d))) => {
+                    if stdin_tx.is_some() {
+                        match stdin_tx.as_ref().map(|tx| tx.try_send(d)) {
+                            Some(Ok(())) => {}
+                            Some(Err(TrySendError::Full(d))) => {
+                                pendiente = Some(d);
+                                pendiente_desde = Some(Instant::now());
+                            }
+                            Some(Err(TrySendError::Disconnected(_))) | None => stdin_tx = None,
+                        }
+                    }
+                }
+                Ok(Some(Frame::StdinEof)) => stdin_tx = None,
+                Ok(Some(Frame::Exec(_))) => {
+                    // Un EXEC con otro comando en curso: se informa y se sigue, no
+                    // se cae la sesión (antes mataba el grupo y cerraba el canal).
+                    let _ = chan.write(&Frame::Error(
+                        "comando en curso: esperá el EXIT antes del próximo EXEC".to_string(),
+                    ));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {}
+                Err(e) if e == net::CLOSED => {
+                    falla = Some("el cliente se desconectó durante el comando".to_string());
+                    break;
+                }
+                Err(e) => {
+                    falla = Some(e);
+                    break;
+                }
             }
         }
 
         // 3) estado del hijo, sin recolectarlo (el zombi conserva el PID y así
         // el PGID no puede reciclarse antes del kill del grupo).
         match exec::child_exited(pid) {
-            Ok(true) => {
-                exit = true;
-                break;
-            }
+            Ok(true) => break,
             Ok(false) => {}
             Err(e) => {
                 falla = Some(e);
@@ -586,6 +666,9 @@ fn run_command(
         }
     }
 
+    // Recolecta siempre, también en el camino de error: sin wait() quedaba un
+    // zombi por comando abortado.
+    let st = child.wait().map_err(|e| format!("wait: {e}"))?;
     let dur = inicio.elapsed().as_millis();
     if let Some(msg) = falla {
         let _ = chan.write(&Frame::Error(msg.clone()));
@@ -598,15 +681,6 @@ fn run_command(
         return Err(msg);
     }
 
-    let st = match child.wait() {
-        Ok(s) => s,
-        Err(e) => {
-            if exit {
-                return Err(format!("wait: {e}"));
-            }
-            return Err(format!("wait: {e}"));
-        }
-    };
     let code = exec::exit_code(st);
     let _ = chan.write(&Frame::Exit(code));
     shared.log.event(

@@ -232,6 +232,23 @@ impl Channel {
         }
     }
 
+    /// ¿El peer cerró la conexión? Usa `poll(POLLRDHUP)`, que marca el cierre
+    /// del otro extremo **aunque queden datos sin leer** en el buffer (MSG_PEEK
+    /// no sirve para eso). No consume ni una trama.
+    pub fn peer_closed(&self) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc <= 0 {
+            return false;
+        }
+        pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
     pub fn set_read_timeout(&self, d: std::time::Duration) -> Result<(), String> {
         self.stream
             .set_read_timeout(Some(d))

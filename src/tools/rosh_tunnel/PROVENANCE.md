@@ -20,6 +20,7 @@ e implementación locales.
 | Versión | Cambio |
 |---|---|
 | 0.1.0 | Canal Noise `NNpsk0`, token de un solo uso, tickets con rotación, ejecución por `fork`+`exec` de `landlock_rosh`, filtro de origen por IP/red, log con atribución (`LANDLOCK_CLIENT_ID`), pre-flight de la jaula |
+| 0.1.2 | Segunda vuelta del gate (re-auditoría `REJECTED` por regresiones propias): handshake liberado al terminar (antes el cupo vivía toda la conexión y 4 conexiones clavadas mataban el túnel), stdin sin bloquear el hilo con contrapresión + tope de 15 s, `wait()` en el camino de error (zombis), `vars_os` sin pánico con variables no-UTF8, cupo de handshakes por IP (2), aviso de `--env-all` y versión del binario de landlock en el banner |
 | 0.1.1 | Remediación del gate de cyberseguridad (`documents/reports/cyberseguridad-2026-11-21-gate-rosh-tunnel.md`): canales acotados (OOM por cliente que no lee), entorno limpio del comando (`--env`/`--env-all`), token probado sin reclamar antes del handshake + cupo de handshakes, `SlotGuard` RAII, `sanear` sin pánico y con escape de `|`/`\`, gracia de ticket a 10 s + `--session-lifetime`, ticket en tmp aleatorio `O_EXCL`, kill del grupo sin reciclar PGID (`waitid WNOWAIT`), log 0600, `--port 0` real, `ERROR` en vez de cerrar ante un `EXEC` concurrente |
 
 ## Decisiones de diseño y por qué

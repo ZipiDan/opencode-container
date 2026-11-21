@@ -20,6 +20,7 @@ e implementación locales.
 | Versión | Cambio |
 |---|---|
 | 0.1.0 | Canal Noise `NNpsk0`, token de un solo uso, tickets con rotación, ejecución por `fork`+`exec` de `landlock_rosh`, filtro de origen por IP/red, log con atribución (`LANDLOCK_CLIENT_ID`), pre-flight de la jaula |
+| 0.1.1 | Remediación del gate de cyberseguridad (`documents/reports/cyberseguridad-2026-11-21-gate-rosh-tunnel.md`): canales acotados (OOM por cliente que no lee), entorno limpio del comando (`--env`/`--env-all`), token probado sin reclamar antes del handshake + cupo de handshakes, `SlotGuard` RAII, `sanear` sin pánico y con escape de `|`/`\`, gracia de ticket a 10 s + `--session-lifetime`, ticket en tmp aleatorio `O_EXCL`, kill del grupo sin reciclar PGID (`waitid WNOWAIT`), log 0600, `--port 0` real, `ERROR` en vez de cerrar ante un `EXEC` concurrente |
 
 ## Decisiones de diseño y por qué
 
@@ -33,6 +34,8 @@ e implementación locales.
 | `--lrosh-<flag>[=valor]` en vez de espejar flags | Un flag nuevo de `landlock_rosh` funciona sin tocar el túnel; no se adivina si lleva valor |
 | Sin shell interactiva | Para TTY está SSH; el objetivo es acceso rápido a comandos concretos |
 | Token de 32 bytes (no un PIN corto) | Permite PSK simple sin PAKE: no hay diccionario offline que atacar |
+| Entorno limpio por defecto (`--env` para lo puntual) | Heredar el entorno del server filtraba credenciales y el `SSH_AUTH_SOCK` del operador, que Landlock no media |
+| Canales acotados (16 bloques de 8 KiB) | Contrapresión real: un cliente que no lee frena el comando en vez de hacer OOM al server |
 | Estado del token en tres fases | Dos handshakes concurrentes con el mismo token no pueden ganar los dos |
 
 ## Dependencias y licencias

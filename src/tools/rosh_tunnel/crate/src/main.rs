@@ -19,7 +19,7 @@ mod server;
 mod ticket;
 mod wire;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -66,6 +66,11 @@ fn print_help() {
     println!("  --token-out <ruta>       Guarda el token en un archivo nuevo (0600)");
     println!("  --landlock-path <ruta>   Binario de landlock_rosh (default: PATH, /usr/local/bin)");
     println!("  --no-probe               No ejecutar el pre-flight (-c true) antes del token");
+    println!(
+        "  --session-lifetime <seg> Vida absoluta de un ticket (default 3600; 0 = sin límite)"
+    );
+    println!("  --env <VAR[,VAR]>        Variable del entorno del server que SÍ viaja al comando");
+    println!("  --env-all                Hereda todo el entorno (peligroso: filtra credenciales)");
     println!("  --show-commands          Eco de los comandos pedidos (default: encendido)");
     println!("  --no-show-commands       Silencia el eco");
     println!("  --quiet                  Silencia el log del túnel (no el de landlock_rosh)");
@@ -85,4 +90,8 @@ fn print_help() {
     println!();
     println!("El comando lo ejecuta landlock_rosh en el servidor: si no hay jaula,");
     println!("no hay comando. El túnel no ejecuta nada por sí mismo.");
+    println!();
+    println!("El comando NO hereda el entorno del server: recibe sólo PATH, HOME, USER,");
+    println!("LOGNAME, SHELL, TERM, LANG, TZ, LC_*, los ajustes LANDLOCK_* y lo que pidas");
+    println!("con --env. Heredar todo filtraba credenciales y el ssh-agent del operador.");
 }

@@ -130,6 +130,35 @@ else
     ok "el comando murió con el cliente"
 fi
 
+echo "== el comando NO hereda el entorno del server (H-02) =="
+parar_server
+rm -f "$TMP/token.txt"
+ROSH_TEST_SECRETO="no-deberia-verse-$$" \
+"$OBJETIVO" --server --bind 127.0.0.1 --port "$PUERTO" --enroll-timeout 60 \
+    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token.txt" \
+    --log "$TMP/server.log" --no-probe > "$TMP/s_env.out" 2> "$TMP/s_env.err" &
+SRV_PID=$!
+for _ in $(seq 1 100); do [ -s "$TMP/token.txt" ] && break; sleep 0.05; done
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_env.ticket" \
+    --token-file "$TMP/token.txt" -- 'env' 2>/dev/null)"
+comprobar "un secreto del server no aparece en el comando remoto" \
+    bash -c "! grep -q ROSH_TEST_SECRETO <<<'$salida'"
+comprobar "el hijo recibe PATH y LANDLOCK_CLIENT_ID" \
+    bash -c "grep -q '^PATH=' <<<'$salida' && grep -q '^LANDLOCK_CLIENT_ID=' <<<'$salida'"
+parar_server
+
+# con --env explícito sí viaja
+rm -f "$TMP/token_env.txt"
+ROSH_TEST_SECRETO="si-viaja-$$" \
+"$OBJETIVO" --server --bind 127.0.0.1 --port "$PUERTO" --enroll-timeout 60 \
+    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token_env.txt" \
+    --env ROSH_TEST_SECRETO --no-probe > /dev/null 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 100); do [ -s "$TMP/token_env.txt" ] && break; sleep 0.05; done
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_env2.ticket" \
+    --token-file "$TMP/token_env.txt" -- 'env' 2>/dev/null)"
+comprobar "--env <VAR> sí la propaga" bash -c "grep -q 'ROSH_TEST_SECRETO=si-viaja' <<<'$salida'"
+
 echo "== pass-through de argumentos a landlock =="
 parar_server
 rm -f "$TMP/token.txt"
@@ -143,15 +172,15 @@ echo "== --bind con red sin IP local falla cerrado =="
 parar_server
 rm -f "$TMP/token.txt"
 "$OBJETIVO" --server --bind 10.99.0.0/24 --port "$PUERTO" --enroll-timeout 3 \
-    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token2.txt" \
+    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token_fail.txt" \
     --no-probe > "$TMP/s2.out" 2> "$TMP/s2.err"
 codigo=$?
 comprobar "una red sin IP local no arranca" test "$codigo" -ne 0
 comprobar "explica por qué" grep -q 'ninguna IP local pertenece' "$TMP/s2.err"
-comprobar "no entregó token" test ! -e "$TMP/token2.txt"
+comprobar "no entregó token" test ! -e "$TMP/token_fail.txt"
 
 echo "== --bind 0.0.0.0 (wildcard explícito) acepta loopback =="
-rm -f "$TMP/token2.txt"
+rm -f "$TMP/token.txt"
 arrancar_server --bind 0.0.0.0 || exit 1
 salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c5.ticket" \
     --token-file "$TMP/token.txt" -- 'echo wildcard-ok' 2>/dev/null)"

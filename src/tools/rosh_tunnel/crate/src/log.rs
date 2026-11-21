@@ -7,7 +7,11 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+
+/// Tope de un campo de texto libre en la línea (bytes, ya escapado).
+const MAX_CAMPO: usize = 4096;
 
 pub struct Logger {
     enabled: bool,
@@ -59,7 +63,14 @@ impl Logger {
             eprintln!("{line}");
         }
         if let Some(path) = &self.file {
-            match OpenOptions::new().append(true).create(true).open(path) {
+            // 0600: la línea puede traer credenciales dentro del comando
+            // (p. ej. `mysql -p…`), y el archivo heredaba el modo del umask.
+            match OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(path)
+            {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{line}");
                 }
@@ -125,20 +136,28 @@ fn username(uid: u32) -> String {
     format!("uid{uid}")
 }
 
-/// Sanitiza texto libre (comando, mensaje de error) para que no rompa la línea.
+/// Sanitiza texto libre (comando, mensaje de error) para que no rompa la línea
+/// ni pueda forjar campos.
+///
+/// Se escapan `\` (primero, para que el escape sea reversible), `|` (separador
+/// de campo), `"` (cierre de `cmd="..."`) y los saltos. El recorte es por
+/// caracteres completos: `String::truncate` sobre bytes entra en pánico si corta
+/// un carácter multibyte.
 pub fn sanear(texto: &str) -> String {
-    let mut out = String::with_capacity(texto.len());
+    let mut out = String::with_capacity(texto.len().min(MAX_CAMPO));
     for c in texto.chars() {
+        if out.len() >= MAX_CAMPO {
+            out.push('…');
+            break;
+        }
         match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '"' => out.push_str("\\\""),
             c => out.push(c),
         }
-    }
-    if out.len() > 4096 {
-        out.truncate(4096);
-        out.push('…');
     }
     out
 }
@@ -153,7 +172,27 @@ mod tests {
     }
 
     #[test]
-    fn sanear_trunca_textos_largos() {
-        assert!(sanear(&"x".repeat(9000)).chars().count() <= 4097);
+    fn sanear_neutraliza_el_separador_de_campos() {
+        // Un comando no puede inventar campos: `|` queda escapado.
+        let l = sanear("echo hola | src=10.9.9.9 | client=0000000000000000");
+        assert!(!l.contains(" | "), "{l}");
+        assert!(l.contains("\\|"), "{l}");
+    }
+
+    #[test]
+    fn sanear_escapa_la_barra_inversa_final() {
+        // Sin escapar, un comando terminado en `\` escaparía la comilla de cierre.
+        assert_eq!(sanear("echo x\\"), "echo x\\\\");
+    }
+
+    #[test]
+    fn sanear_trunca_sin_panico_con_multibyte() {
+        // El caso que hacía panickear a String::truncate: el corte cae dentro
+        // de un carácter multibyte. Debe cortar por caracteres completos.
+        let l = sanear(&format!("{}€", "a".repeat(4095)));
+        assert!(l.len() >= 4095 && l.len() <= MAX_CAMPO + 4, "{}", l.len());
+        let largo = sanear(&"á".repeat(4000));
+        assert!(largo.len() <= MAX_CAMPO + 4);
+        assert!(largo.ends_with('…'));
     }
 }

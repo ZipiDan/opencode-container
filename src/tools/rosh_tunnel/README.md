@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.1.0 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `rosh_tunnel` 0.1.1 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
 `rosh_tunnel` abre un canal punto a punto, **autenticado por un token de un solo
 uso**, para ejecutar comandos de shell en el otro extremo. Cada comando lo corre
@@ -123,8 +123,12 @@ remoto). El tunnel no multiplexa dos comandos a la vez en la misma conexión.
 - `client_id` 16 bytes + `secret` 32 bytes, emitidos dentro del canal.
 - Viven **sólo en memoria** del server: reiniciar el server invalida todos.
 - **Rotan en cada uso**: al reanudar, el server manda un secreto nuevo y el
-  anterior queda válido `60 s` (ventana de gracia para reintentos y reconexiones
-  en paralelo). Un ticket robado no sirve dos veces.
+  anterior queda válido `10 s` (gracia para reintentos y reconexiones en
+  paralelo).
+- **El ticket es un secreto portador, no un factor poseído**: quien tenga una
+  copia entra mientras el server viva, y como cada reanudación emite uno nuevo,
+  alternando copia y dueño la cadena no se corta sola. `--session-lifetime`
+  (default 1 h) pone el corte absoluto; la revocación real es cortar el server.
 - Del lado cliente se guardan en `$XDG_STATE_HOME/rosh_tunnel/<endpoint>.ticket`
   con modo `0600` y escritura atómica (`tmp` + `rename`). Sin archivo no habría
   reanudación, porque cada comando es un proceso nuevo.
@@ -147,6 +151,9 @@ remoto). El tunnel no multiplexa dos comandos a la vez en la misma conexión.
 | `--landlock-path <ruta>` | Binario a ejecutar (default: `PATH` y `/usr/local/bin/landlock_rosh`) |
 | `--no-probe` | Omite el pre-flight |
 | `--show-commands` / `--no-show-commands` | Eco de los comandos pedidos (default: encendido) |
+| `--session-lifetime <seg>` | Vida absoluta de un ticket (default `3600`; `0` = sin límite) |
+| `--env <VAR[,VAR]>` | Variables del entorno del server que **sí** viajan al comando |
+| `--env-all` | Hereda todo el entorno (explícito y ruidoso: filtra credenciales) |
 | `--quiet` | Silencia el log del túnel (no el de `landlock_rosh`) |
 | `--log <ruta>` | Además de stderr, escribe el log en un archivo |
 
@@ -178,6 +185,20 @@ real (en TCP no se puede falsear sin completar el handshake).
 Si hay ticket **y** token, el cliente intenta primero el ticket y cae al token si
 el ticket ya no vale (por ejemplo, el server se reinició).
 
+### Entorno del comando
+
+El comando remoto **no hereda** el entorno del server. Se limpia y se pasa sólo:
+
+- `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `TZ` y `LC_*`.
+- Los ajustes `LANDLOCK_*` del operador (`LANDLOCK_NO_LOG`, `LANDLOCK_WRITABLE_PATHS`, …).
+- `LANDLOCK_CLIENT_ID` (atribución; se fija siempre).
+- Lo que pidas con `--env VAR` (repetible, acepta comas).
+
+Heredar todo el entorno era una escalada real, no higiene: exponía `AWS_*`,
+`GITHUB_TOKEN`, `VAULT_TOKEN`… y el `SSH_AUTH_SOCK` del operador, que Landlock no
+media (es un socket Unix, no un path) y permitía firmar como el operador. Si
+necesitás algo puntual, `--env`; `--env-all` existe pero grita en pantalla.
+
 ### Pasar flags a `landlock_rosh`
 
 Dos formas, sin espejar el catálogo de `landlock_rosh`:
@@ -208,8 +229,10 @@ se va a ejecutar.
 - Sólo quien tenga el token (una vez) o un ticket derivado puede pedir comandos.
 - Autenticación mutua: un server impostor no puede completar el handshake sin el
   secreto, y no aprende el token de un handshake fallido.
-- Confidencialidad e integridad del canal (ChaCha20-Poly1305) con forward secrecy
-  entre sesiones.
+- Confidencialidad e integridad del canal (ChaCha20-Poly1305). El DH efímero da
+  forward secrecy frente a la caída de las claves de sesión; **no** frente a la
+  del PSK: quien obtenga un ticket después puede descifrar el tráfico grabado de
+  las sesiones de ese ticket.
 - El token no se puede reusar: se consume con un estado atómico (`available` →
   `claimed` → `consumed`), así que dos handshakes concurrentes no ganan los dos.
 - Los comandos corren en la jaula de `landlock_rosh`, con su propia superficie de
@@ -221,6 +244,8 @@ se va a ejecutar.
 |---|---|
 | Cliente comprometido | Obtiene un shell **read-only** en el server, con la jaula que el operador haya decidido. Nada más: no hay escalada por el túnel |
 | Token filtrado | Da acceso mientras el server esté arriba. El token vive 5 minutos de ventana y se quema al primer uso |
+| Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.1.1 |
+| Salida del comando | Canales acotados (128 KiB por flujo): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
 | Red | Landlock es filesystem: `systemctl`, `kill`, `ip`/`iptables` y escrituras en `/tmp` no están cubiertos (ver límites de `landlock_rosh`) |
 | Metadatos | El canal no oculta que hay una conexión TCP ni cuánto dura |
 | `--log-only` / `--rwdir` | Si el operador los pasa, el modelo de seguridad cambia. El túnel los avisa en pantalla, pero no los bloquea: son decisión del operador |
@@ -282,7 +307,7 @@ versión de la libc ni el kernel moderno.
 ```bash
 cd src/tools/rosh_tunnel/crate
 ./build_static.sh            # -> src/tools/rosh_tunnel/rosh_tunnel (static-pie, ~830 KB)
-cargo test                   # 44 tests unitarios
+cargo test                   # 49 tests unitarios
 bash tests/e2e.sh            # extremo a extremo con un stub de landlock_rosh
 ```
 
@@ -302,5 +327,8 @@ host. Para la prueba con la jaula real, apuntá `--landlock-path` al binario de
 - **No es un servicio.** No hay unidad systemd, ni `--daemon`, ni persistencia:
   se levanta, se usa, se corta.
 - **No multiplexa dos comandos simultáneos en una conexión** (usa conexiones
-  paralelas, hasta `--max-connections`).
+  paralelas, hasta `--max-connections`); un segundo `EXEC` recibe `ERROR` y la
+  sesión sigue viva.
+- **No valida la procedencia de un ticket vencido ni revoca uno individual**:
+  cortá el server.
 - **No escribe ni valida los flags de `landlock_rosh`**: los reenvía.

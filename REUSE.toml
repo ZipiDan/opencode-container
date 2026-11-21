@@ -41,6 +41,9 @@ path = [
   "src/tools/landlock_rosh",
   "src/tools/landlock/SHA256SUMS",
   "src/tools/landlock/crate/Cargo.lock",
+  "src/tools/rosh_tunnel/rosh_tunnel",
+  "src/tools/rosh_tunnel/SHA256SUMS",
+  "src/tools/rosh_tunnel/crate/Cargo.lock",
   "documents/reports/arquitecto-flujo-2026-09-08/backup-drift/*.instalado-predeploy",
 ]
 precedence = "closest"

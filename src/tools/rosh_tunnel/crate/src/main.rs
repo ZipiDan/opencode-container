@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+// SPDX-License-Identifier: MPL-2.0
+
+//! `rosh_tunnel` — canal autenticado por token de un solo uso para ejecutar
+//! comandos bajo `landlock_rosh`, sin configurar SSH ni VPN.
+//!
+//! El túnel es un sobre: autentica, cifra y transporta; la política de
+//! filesystem sigue siendo de `landlock_rosh`, que se ejecuta como proceso
+//! nuevo en cada comando (`fork` + `exec`), nunca embebido.
+
+mod bindaddr;
+mod cli;
+mod client;
+mod codec;
+mod exec;
+mod log;
+mod net;
+mod server;
+mod ticket;
+mod wire;
+
+pub const VERSION: &str = "0.1.0";
+
+fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+    let code = match cli::parse(&args) {
+        Ok(cli::Action::Help) => {
+            print_help();
+            0
+        }
+        Ok(cli::Action::Version) => {
+            println!("rosh_tunnel {VERSION}");
+            0
+        }
+        Ok(cli::Action::Server(cfg)) => server::run(cfg),
+        Ok(cli::Action::Client(cfg)) => client::run(cfg),
+        Err(e) => {
+            eprintln!("[rosh_tunnel] {e}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print_help() {
+    println!(
+        "rosh_tunnel {VERSION} — ejecutar comandos bajo landlock_rosh por un canal autenticado"
+    );
+    println!();
+    println!("USO:");
+    println!("  rosh_tunnel --server [opciones] [-- <args de landlock_rosh>]");
+    println!("  rosh_tunnel --client --endpoint host:puerto [opciones] -- \"comando\"");
+    println!("  rosh_tunnel --client --endpoint host:puerto --forget");
+    println!();
+    println!("SERVER:");
+    println!("  --bind <ip|red>          Origen autorizado: una IP del otro extremo o una red");
+    println!("                           (a.b.c.d/nn). Default 127.0.0.1. Alias: --allow");
+    println!("  --port <n>               Puerto de escucha (default 4599)");
+    println!("  --enroll-timeout <seg>   Ventana para el handshake inicial (default 300)");
+    println!("  --idle-timeout <seg>     Cierra tras N segundos sin actividad (0 = nunca)");
+    println!("  --max-connections <n>    Conexiones simultáneas (default 10)");
+    println!("  --token-out <ruta>       Guarda el token en un archivo nuevo (0600)");
+    println!("  --landlock-path <ruta>   Binario de landlock_rosh (default: PATH, /usr/local/bin)");
+    println!("  --no-probe               No ejecutar el pre-flight (-c true) antes del token");
+    println!("  --show-commands          Eco de los comandos pedidos (default: encendido)");
+    println!("  --no-show-commands       Silencia el eco");
+    println!("  --quiet                  Silencia el log del túnel (no el de landlock_rosh)");
+    println!("  --log <ruta>             Además de stderr, escribe el log en un archivo");
+    println!();
+    println!("  --lrosh-<flag>[=valor]   Se reenvía a landlock_rosh como --<flag> [valor]");
+    println!("                           (--lrosh-no-log, --lrosh-rwdir=/srv, ...)");
+    println!("  --                       El resto se pasa verbatim a landlock_rosh");
+    println!();
+    println!("CLIENT:");
+    println!("  --endpoint <h:p>         Servidor (default de puerto: 4599)");
+    println!("  --token <txt>            Token base32 (32 bytes)");
+    println!("  --token-file <ruta>      Token leído de un archivo");
+    println!("  --state <ruta>           Ticket de sesión (default $XDG_STATE_HOME/rosh_tunnel)");
+    println!("  --stdin                  Enviar stdin local al comando remoto");
+    println!("  --forget                 Borra el ticket guardado y sale");
+    println!();
+    println!("El comando lo ejecuta landlock_rosh en el servidor: si no hay jaula,");
+    println!("no hay comando. El túnel no ejecuta nada por sí mismo.");
+}

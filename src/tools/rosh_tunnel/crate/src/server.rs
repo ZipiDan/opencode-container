@@ -12,7 +12,7 @@ use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bindaddr;
@@ -299,6 +299,12 @@ fn accept_loop(
     loop {
         if STOP.load(Ordering::SeqCst) {
             println!("\n[rosh_tunnel] interrumpido");
+            // Espera acotada a que los hilos de conexión maten sus comandos:
+            // salir de golpe los dejaba huérfanos (carrera con el exit).
+            let limite = Instant::now() + Duration::from_secs(3);
+            while shared.active.load(Ordering::SeqCst) > 0 && Instant::now() < limite {
+                thread::sleep(POLL);
+            }
             return 130;
         }
 
@@ -524,7 +530,7 @@ fn run_command(
     pump_reader(child.stdout.take(), false, tx_out.clone());
     pump_reader(child.stderr.take(), true, tx_out);
     let (tx_in, rx_in) = mpsc::sync_channel::<Vec<u8>>(IN_QUEUE);
-    let h_in = pump_stdin(child.stdin.take(), rx_in);
+    pump_stdin(child.stdin.take(), rx_in);
     let mut stdin_tx = Some(tx_in);
     // Trama de stdin que no entró en la cola: se reintenta sin bloquear el hilo
     // (si el comando no lee, dejamos de leer el socket, pero seguimos mirando
@@ -639,7 +645,12 @@ fn run_command(
     // retener los pipes. El líder sigue siendo un zombi (o está vivo), así que
     // su PGID está reservado y el kill no puede alcanzar un grupo ajeno.
     exec::kill_group(&child);
-    let _ = h_in.join();
+    // Recolecta ANTES de cualquier join: el hijo puede haber desprendido con
+    // setsid un descendiente que retiene stdin y bloquea al hilo escritor para
+    // siempre; si se esperara ese join primero, quedaría un zombi por comando y
+    // el cupo de conexiones tomado. El hilo de stdin es desprendido (igual que
+    // los lectores): muere cuando muera el proceso que retiene el pipe.
+    let st = child.wait().map_err(|e| format!("wait: {e}"))?;
 
     // Drena lo que produjeron los lectores hasta que cierren el canal. Un
     // descendiente desprendido con setsid puede retener el pipe: se corta a los
@@ -666,9 +677,6 @@ fn run_command(
         }
     }
 
-    // Recolecta siempre, también en el camino de error: sin wait() quedaba un
-    // zombi por comando abortado.
-    let st = child.wait().map_err(|e| format!("wait: {e}"))?;
     let dur = inicio.elapsed().as_millis();
     if let Some(msg) = falla {
         let _ = chan.write(&Frame::Error(msg.clone()));
@@ -734,7 +742,10 @@ fn pump_reader<R: Read + Send + 'static>(
     });
 }
 
-fn pump_stdin(stdin: Option<ChildStdin>, rx: Receiver<Vec<u8>>) -> JoinHandle<()> {
+/// Escritor de stdin del hijo. Se lanza **desprendido**: si el comando (o un
+/// descendiente suyo que retiene el pipe) no lee, este hilo puede quedar
+/// bloqueado; unirlo colgaría el hilo de la conexión y dejaría un zombi.
+fn pump_stdin(stdin: Option<ChildStdin>, rx: Receiver<Vec<u8>>) {
     thread::spawn(move || {
         let mut stdin = match stdin {
             Some(s) => s,
@@ -746,7 +757,7 @@ fn pump_stdin(stdin: Option<ChildStdin>, rx: Receiver<Vec<u8>>) -> JoinHandle<()
             }
         }
         // Al salir se cierra stdin: el comando ve EOF.
-    })
+    });
 }
 
 /// `--log-only` y `--rwdir/--rwfile` cambian el modelo de seguridad: son

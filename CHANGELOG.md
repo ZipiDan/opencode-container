@@ -13,6 +13,71 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.11.1] — 2026-11-21 · rosh_tunnel 0.1.1: remediación del gate de cyberseguridad
+
+> **Actualización recomendada si vas a usar `rosh_tunnel`.** Es la primera
+> versión con el gate de `cyberseguridad` aplicado
+> (`documents/reports/cyberseguridad-2026-11-21-gate-rosh-tunnel.md`, veredicto
+> `APPROVED-WITH-NOTES`). No exige rebuild de imagen; el binario va en `src/`.
+
+### Security
+
+- **H-01 (Alto) — OOM del server y del host.** La salida del hijo iba por un
+  canal **sin cota** hacia el socket: un cliente que dejaba de leer llevaba el
+  proceso root de 3 MB a **11,3 GB en 5 s**. Ahora los canales de stdout, stderr
+  y stdin son acotados (16 y 4 bloques de 8 KiB): al llenarse, los lectores se
+  bloquean y el comando se frena por contrapresión. Verificado con el PoC
+  original: RSS estable en **3 MB**.
+- **H-02 (Alto) — el comando heredaba el entorno del server.** Exponía `AWS_*`,
+  `GITHUB_TOKEN`, `VAULT_TOKEN` y el `SSH_AUTH_SOCK` del operador (socket Unix que
+  Landlock no media: permitía firmar como el operador). Ahora se usa `env_clear()`
+  y una allow-list mínima (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
+  `LANG`, `TZ`, `LC_*`, `LANDLOCK_*`), con `--env VAR` para lo puntual y
+  `--env-all` como escape explícito. Test e2e nuevo: un secreto del server ya no
+  aparece en `env` del comando remoto.
+- **M-01 (Medio) — DoS de enrolamiento no autenticado.** El token se reclamaba
+  **antes** del handshake: un peer sin credencial lo dejaba tomado 10 s y el
+  cliente legítimo recibía "token ya consumido". Ahora se prueba sin mutar estado
+  y se consume con un CAS después de autenticar, con cupo de 4 handshakes
+  concurrentes y mensaje genérico de rechazo. Verificado: el cliente legítimo
+  entra con un atacante reteniendo el handshake.
+- **M-02 (Medio) — pánico en `sanear()`.** `String::truncate(4096)` entraba en
+  pánico con un carácter multibyte en el borde (un comando de 4 KiB tumbaba el
+  cliente y el hilo del server). Ahora corta por caracteres; el contador de
+  conexiones activas usa un guard RAII (`SlotGuard`), así ningún pánico filtra
+  slots.
+- **M-03 (Medio) — inyección de campos en el log.** `sanear` no escapaba `|` ni
+  `\`: un comando podía inventar `client=` o `exit=`. Ahora se escapan `\\`,
+  `|`, `"` y los saltos (verificado: el log queda `cmd="echo \| src=…"`).
+- **M-04 (Medio) — ticket robado reutilizable.** La gracia de 60 s permitía el
+  ping-pong indefinido. Gracia a **10 s** y nueva `--session-lifetime` (default
+  1 h) como corte absoluto; el README ahora dice la verdad: el ticket es un
+  secreto **portador**, la rotación no es revocación.
+- **B-01 (Bajo)** — temporal del ticket con nombre aleatorio y `O_EXCL`, directorio
+  `0700`, y **sin fallback a `/tmp`**: sin `XDG_STATE_HOME`/`HOME` se pide
+  `--state`.
+- **B-02 (Bajo)** — el kill del grupo ya no puede alcanzar un PGID reciclado: se
+  detecta la salida con `waitid(WNOWAIT)` (el líder sigue siendo zombi, así el
+  PGID está reservado) y se recolecta después.
+- Observaciones del informe aplicadas: log del túnel a **0600** (podía llevar
+  credenciales en el comando), resolución del binario con `/usr/local/bin` primero
+  y rechazo de ejecutables escribibles por grupo/otros, `--port 0` informa el
+  puerto real, un `EXEC` concurrente devuelve `ERROR` sin cerrar la sesión, y el
+  README corrige la afirmación sobre forward secrecy (el PSK estático no la da
+  frente a la filtración del ticket).
+
+### Changed
+
+- `rosh_tunnel` **0.1.1**: `--env`, `--env-all`, `--session-lifetime`; 49 tests
+  unitarios y 27 comprobaciones e2e.
+
+### Notes
+
+- Riesgos residuales aceptados y documentados: el ticket es portador (no hay
+  revocación individual), la rotación no da forward secrecy frente al PSK, el
+  sha256 del binario se imprime pero no se fija, y no hay `zeroize` de secretos en
+  memoria.
+
 ## [4.11.0] — 2026-11-21 · `rosh_tunnel`: canal autenticado por token
 
 > **Actualización recomendada.** No exige rebuild: los binarios viajan en la imagen.

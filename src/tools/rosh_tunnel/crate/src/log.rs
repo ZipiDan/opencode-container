@@ -72,8 +72,15 @@ impl Logger {
                 .open(path)
             {
                 Ok(mut f) => {
-                    // 0600 también si el archivo ya existía con otro modo.
-                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                    // 0600 también si el archivo ya existía con otro modo, pero
+                    // sin seguirlo si es un symlink (no se cambia el modo del
+                    // destino de un enlace plantado).
+                    let es_symlink = std::fs::symlink_metadata(path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !es_symlink {
+                        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                    }
                     let _ = writeln!(f, "{line}");
                 }
                 Err(e) => eprintln!(

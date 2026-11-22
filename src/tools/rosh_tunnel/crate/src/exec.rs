@@ -211,7 +211,9 @@ fn entorno_aux(cmd: &mut Command) {
         if k == "PATH" {
             hay_path = true;
         }
-        if k == "PATH" || k.starts_with("LANDLOCK_") {
+        // LANDLOCK_CLIENT_ID se excluye: si el server se lanzó desde otro
+        // túnel, el pre-flight aparecería atribuido a ese cliente.
+        if (k == "PATH" || k.starts_with("LANDLOCK_")) && k != "LANDLOCK_CLIENT_ID" {
             cmd.env(k, v);
         }
     }

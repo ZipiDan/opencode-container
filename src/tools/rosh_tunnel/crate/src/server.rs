@@ -305,6 +305,15 @@ fn accept_loop(
             while shared.active.load(Ordering::SeqCst) > 0 && Instant::now() < limite {
                 thread::sleep(POLL);
             }
+            let en_curso = shared.active.load(Ordering::SeqCst);
+            if en_curso > 0 {
+                shared.log.event(
+                    "local",
+                    "",
+                    "apagado-forzado",
+                    &format!("conexiones_sin_cerrar={en_curso}"),
+                );
+            }
             return 130;
         }
 

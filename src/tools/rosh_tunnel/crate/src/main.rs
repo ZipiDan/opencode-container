@@ -19,7 +19,7 @@ mod server;
 mod ticket;
 mod wire;
 
-pub const VERSION: &str = "0.1.3";
+pub const VERSION: &str = "0.1.4";
 
 fn main() {
     let args: Vec<String> = std::env::args_os()

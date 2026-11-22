@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.1.3 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `rosh_tunnel` 0.1.4 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
 `rosh_tunnel` abre un canal punto a punto, **autenticado por un token de un solo
 uso**, para ejecutar comandos de shell en el otro extremo. Cada comando lo corre
@@ -47,7 +47,7 @@ rosh_tunnel --server --bind 10.1.2.14
 ```
 
 ```
-rosh_tunnel 0.1.0 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
+rosh_tunnel 0.1.4 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
   pre-flight: OK (jaula operativa)
 
 escuchando en 10.1.2.14:4599   origen permitido: 10.1.2.14   max=10

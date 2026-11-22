@@ -13,6 +13,33 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [4.11.4] — 2026-11-22 · rosh_tunnel 0.1.4: notas del gate cerradas
+
+> **Gate de `cyberseguridad` cerrado**: cuarta pasada con veredicto
+> `APPROVED-WITH-NOTES`. Esta release sólo cierra las cuatro notas que quedaron
+> abiertas; no cambia comportamiento observable salvo el aviso de apagado
+> forzado.
+
+### Fixed
+
+- **O-19** — el pre-flight (`-c true`) y el `--version` del binario heredaban un
+  `LANDLOCK_CLIENT_ID` del entorno del server: su traza quedaba atribuida a otro
+  cliente. Ahora se excluye (el comando real sigue recibiendo el suyo).
+- **O-20** — el log aplicaba `chmod 0600` siguiendo symlinks; ahora no cambia el
+  modo a través de un enlace (el archivo destino puede ser de otro dueño).
+- **O-21** — si el apagado agotaba los 3 s de gracia con comandos en curso, no
+  quedaba rastro: se registra el evento `apagado-forzado` con la cantidad de
+  conexiones sin cerrar.
+- **O-22** — el ejemplo de banner del README decía 0.1.0.
+
+### Notes
+
+- Riesgos residuales aceptados del gate (documentados en el informe de la cuarta
+  pasada y en el README): server como root y red sin restringir, ticket portador
+  sin revocación, secretos en memoria, `client=` advisory, demora de handshake
+  detrás del mismo NAT, hasta 3 hilos por comando que daemoniza, y `--log`
+  siguiendo symlinks (ya sin `chmod`).
+
 ## [4.11.3] — 2026-11-21 · rosh_tunnel 0.1.3: tercera vuelta del gate
 
 > **Actualización recomendada.** La tercera pasada del gate dio `REJECTED` por un

@@ -12,14 +12,16 @@ mod bindaddr;
 mod cli;
 mod client;
 mod codec;
+mod compress;
 mod exec;
 mod log;
 mod net;
 mod server;
 mod ticket;
+mod transfer;
 mod wire;
 
-pub const VERSION: &str = "0.1.4";
+pub const VERSION: &str = "0.3.0";
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -69,12 +71,16 @@ fn print_help() {
     println!(
         "  --session-lifetime <seg> Vida absoluta de un ticket (default 3600; 0 = sin límite)"
     );
+    println!("  --compress-max-level <n> Techo de compresión (default 9; 0 = nunca). El");
+    println!("                           nivel 1..9 lo elige el algoritmo según el enlace");
     println!("  --env <VAR[,VAR]>        Variable del entorno del server que SÍ viaja al comando");
     println!("  --env-all                Hereda todo el entorno (peligroso: filtra credenciales)");
-    println!("  --show-commands          Eco de los comandos pedidos (default: encendido)");
-    println!("  --no-show-commands       Silencia el eco");
-    println!("  --quiet                  Silencia el log del túnel (no el de landlock_rosh)");
-    println!("  --log <ruta>             Además de stderr, escribe el log en un archivo");
+    println!("  --show-commands          Muestra el comando pedido en consola (default: sí)");
+    println!("  --no-show-commands       Silencia sólo las líneas del comando en consola");
+    println!("  --no-log                 Alias de --quiet: calla la consola del túnel");
+    println!("  --quiet                  Calla la consola del túnel (no la de landlock_rosh)");
+    println!("  --log <ruta>             Escribe el registro estructurado (una línea por");
+    println!("                           evento, igual que landlock) en un archivo");
     println!();
     println!("  --lrosh-<flag>[=valor]   Se reenvía a landlock_rosh como --<flag> [valor]");
     println!("                           (--lrosh-no-log, --lrosh-rwdir=/srv, ...)");
@@ -86,6 +92,11 @@ fn print_help() {
     println!("  --token-file <ruta>      Token leído de un archivo");
     println!("  --state <ruta>           Ticket de sesión (default $XDG_STATE_HOME/rosh_tunnel)");
     println!("  --stdin                  Enviar stdin local al comando remoto");
+    println!("  --download <remoto> [local]  Baja un archivo (cat remoto); local por defecto");
+    println!("                           es el basename. Requiere --force para pisarlo");
+    println!("  --upload <local> <remoto>    Sube un archivo; el server necesita --lrosh-rwdir");
+    println!("  --force                  Pisa el destino local de --download");
+    println!("  --compress-max-level <n> Techo de compresión del stdin (default 9; 0 = nunca)");
     println!("  --forget                 Borra el ticket guardado y sale");
     println!();
     println!("El comando lo ejecuta landlock_rosh en el servidor: si no hay jaula,");

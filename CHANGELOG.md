@@ -13,6 +13,106 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [5.0.0] — 2026-11-23 · `rosh_tunnel` 0.3.0: compresión por trama y transferencia
+
+> **Versión mayor**: la imagen suma dos piezas nuevas (`zstd` y `rosh_tunnel`) y
+> el túnel estrena compresión por trama y transferencia de archivos, así que no
+> es una iteración menor.
+>
+> **Requiere rebuild** (`--rebuild`): entran `zstd` (CLI) y `rosh_tunnel` a la
+> imagen. `rosh_tunnel` ahora también se instala en hosts con opencode legado:
+> `./src/agents_update.sh --install-tools` (vive en la raíz de `src/tools/`).
+
+### Added
+
+- **`zstd` en la imagen**: CLI para comprimir/descomprimir a mano y para
+  `tar --zstd` (`tar -caf`), que antes no estaba y obligaba a salir del
+  contenedor.
+- **`rosh_tunnel` en la imagen** (`/usr/local/bin/rosh_tunnel`), igual que
+  `landlock_rosh`: COPY con `--chmod=755` y smoke test de versión condicional por
+  arquitectura. Necesita `landlock_rosh`, que ya estaba.
+- **`rosh_tunnel` 0.3.0**:
+  - **Tramas al tope real de Noise** (65 518 B en vez de 32 KiB) y bloques de
+    E/S de 32 KiB en los tres pumps; `flush()` por trama eliminado.
+  - **Compresión por trama** (zstd, encoder C vendorizado + decoder `ruzstd` en
+    Rust) entre la E/S del comando y el AEAD: se aplica si la trama tiene ≥512 B
+    y ahorra ≥10%, y sólo si el **enlace es el cuello de botella** (latch por
+    backlog con `TCP_INFO`, confirmado por ventana).
+  - **Nivel adaptativo 1/3/9** según la capacidad medida del cable (≥500 crudo,
+    79–500 L1, 16–79 L3, <16 L9) con histéresis; `--compress-max-level` (default
+    9, `0` = nunca) como techo del operador.
+  - **`--download <remoto> [local]` y `--upload <local> <remoto>`**: azúcar sobre
+    `cat` bajo la jaula, con quoting POSIX, escritura atómica (`.part` aleatorio
+    + `RENAME_NOREPLACE`, 0600) y progreso por stderr sólo en TTY.
+  - **Banco de pruebas** en `src/tools/rosh_tunnel_src/bench/` (crate aparte):
+    ratio, CPU por GB y throughput efectivo de gzip/lz4/zstd a 8/32/64 KiB, AEAD
+    y decoder puro Rust.
+- **Gate de `cyberseguridad` 2026-11-23: `APPROVED`** en tres pasadas
+  (`documents/reports/cyberseguridad-2026-11-23-gate-rosh-tunnel-0.3.0.md`).
+
+### Changed
+
+- **Layout de `rosh_tunnel`**: fuente en `src/tools/rosh_tunnel_src/` y binario en
+  `src/tools/rosh_tunnel`, espejando `landlock/` + `landlock_rosh`. Eso habilita
+  `--install-tools` para el binario.
+- `PROVENANCE.md`, `THIRD-PARTY.md` y `LICENSES/BSD-3-Clause.txt`: zstd
+  (Meta Platforms, BSD-3) y `ruzstd` (MIT) declarados.
+
+### Fixed
+
+- **N-08 (Medio)**: un comando con secuencias ANSI/OSC reescribía la línea del
+  operador en la consola; ahora todo carácter de control se escapa (`\x1b`) en
+  consola y archivo.
+- **N-09**: el `.part` de `--download` era predecible y seguía symlinks; ahora es
+  aleatorio, `O_EXCL`, 0600, y el cierre usa `RENAME_NOREPLACE`.
+- **N-10/N-11/N-12**: el encoder C documentado como parte del camino root
+  (`--compress-max-level 0` como mitigación), techo real 9 y licencias al día.
+- **N-13**: la histéresis de la rama «crudo» era código muerto; ahora oscila sólo
+  con un cruce real del umbral.
+
+## [4.12.0] — 2026-11-22 · `rosh_tunnel` 0.2.0: log legible y registro separado
+
+> **Actualización recomendada** si usás `rosh_tunnel` en primer plano o parseás su
+> log. Los binarios viajan en la imagen; en hosts con opencode legado entran con
+> `./src/agents_update.sh` (skills) y `--install-tools`.
+
+### Changed
+
+- **`rosh_tunnel` 0.2.0** (`src/tools/rosh_tunnel/`): el log se separa en **dos
+  formatos y dos destinos**, un hecho por línea en cada uno.
+  - **Consola (stderr)** para el operador: hora gris y eventos alineados
+    (`ENROLL`, `START`, `OK`/`FAIL`, `CLOSE`, `REJECT`, `ERROR`, `SHUTDOWN`), el
+    comando en **línea propia con `$`** (amarillo) y truncado al ancho del
+    terminal, `OK` en verde / `FAIL` en rojo. Colores sólo si stderr es TTY y
+    `NO_COLOR` no está definida.
+  - **Archivo (`--log <ruta>`)** para `grep`/`awk`: mismo formato de línea que
+    `landlock_rosh` (sin el nombre del programa), eventos `listen`, `enroll`,
+    `start`, `end`, `close`, `reject`, `error`, `shutdown`; `cmd=` **al final y
+    sólo en el `start`** (con los saltos escapados), `run=N` para emparejar
+    `start`/`end` con comandos en paralelo, `peer=` sólo en `enroll`/`reject`.
+  - `--log` **ya no duplica**: sólo agrega el archivo (antes el registro
+    estructurado también salía por stderr y se mezclaba con el eco). Sin `--log`
+    no hay archivo.
+  - `--no-log` es **alias de `--quiet`** (calla la consola del túnel); el de
+    landlock sigue siendo `--lrosh-no-log`. `--no-show-commands` oculta sólo el
+    `$ comando` (el archivo conserva el `cmd=`).
+  - Aviso al arrancar cuando no queda traza en ningún lado (consola muda, sin
+    `--log` y landlock con `--no-log`).
+  - `sanear` vuelve a la versión auditada (escapa `\`, `|`, `"` y saltos, corte
+    por caracteres completos) y se agrega `sanear_consola` para no ensuciar la
+    pantalla con escapes de parser.
+- **`crate/tests/e2e.sh`**: asserts nuevos del formato (eventos, `cmd=` sólo en
+  `start` y al final, `end` sin comando, consola con `$`, `--no-log` mudo con
+  archivo igual, aviso de sin traza) y `nadie se conectó` verificado por stderr.
+
+### Notes
+
+- **El formato del archivo cambió** respecto de 0.1.x: no hay compatibilidad con
+  el parser anterior (`src=`, `rosh_tunnel`, `enrolado`, `fin-conexion`). El join
+  con la auditoría de `landlock_rosh` sigue siendo por `client=<id>` completo.
+- 55 tests unitarios (incluye los del `sanear` auditado) y 40 comprobaciones de
+  extremo a extremo.
+
 ## [4.11.4] — 2026-11-22 · rosh_tunnel 0.1.4: notas del gate cerradas
 
 > **Gate de `cyberseguridad` cerrado**: cuarta pasada con veredicto

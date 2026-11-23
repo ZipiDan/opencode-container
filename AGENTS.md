@@ -188,14 +188,14 @@ Note: with v2, copying `auth.json` only helps **before** the first v2 start of a
 
 The canonical copies of the custom agents live in `src/agents/<agent>/` — one subfolder per agent (even multi-file agents such as `investigador`, which also ships subagents) — each `.md` carrying an integer `version:` in its frontmatter. `agents_update.sh` applies a **hybrid layout** to the host's global config: the owner file (`<agent>/<agent>.md` or a root file) deploys flat (`~/.config/opencode/agents/<agent>.md`) and any other file in an agent folder (subagent) keeps its path (`~/.config/opencode/agents/<agent>/<subagent>.md`). This is decided by **file role, not by `mode:`** (an owner can be `primary` or `all`). OpenCode V2 derives each ID from the relative path and **ignores the `name:` frontmatter field**, so owners get clean IDs (`investigador`) and subagents keep the ownership prefix (`investigador/investigador-en`). Old nested owner files are backed up and removed during migration. OpenCode scans `{agent,agents}/**/*.md` recursively — no registry entry needed in `opencode.json`. Since v2.7.0-pre1 `agent-builder` also supports **local scope**: agents/skills/commands developed in `/tmp` and, after approval, copied to `<proyecto>/.opencode/` (`/workspace/.opencode/...` inside container) — primary at `.opencode/agents/<agent>.md`, subagents under `.opencode/agents/<agent>/` — versioned in the project's git. Global remains default; local is per-project and does not go through `agents_update.sh`.
 
-`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
+`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
 
 | Stage | Source (repo) | Destino (global) | Detección de cambios |
 |-------|---------------|------------------|----------------------|
 | agents | `src/agents/**/*.md` | `~/.config/opencode/agents/<agent>.md` (primary) / `<agent>/<subagent>.md` | `version:` (frontmatter) + `sha256sum` |
 | skills | `src/agents/*/skills/<nombre>/**` + `src/skills/<nombre>/**` | `~/.config/opencode/skills/<nombre>/` | `sha256sum` |
 | styles | `src/tools/css-styles/**` | `~/.config/opencode/css-styles/` | `sha256sum` |
-| tools | `src/tools/*` (raíz, p. ej. `md2pdf.py`, `landlock_rosh`) | `~/.local/bin` (solo con `--install-tools`) | `sha256sum` |
+| tools | `src/tools/*` (raíz, p. ej. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) | `~/.local/bin` (solo con `--install-tools`) | `sha256sum` |
 | commands | `src/commands/*.md` | `~/.config/opencode/commands/` | `sha256sum` |
 
 Since v2.7.0-pre1 local scope (`<proyecto>/.opencode/{agents,skills,commands}/`, `/workspace/.opencode/...` in container) is handled directly by `agent-builder` (copy from `/tmp` after approval, no `agents_update.sh`). Global is default; `setup_project_gitignore()` now creates the exception `!/.opencode/{agents,skills,commands}/` so local agents are git-tracked while `.opencode/data|state|python|node_modules` stay ignored.
@@ -214,7 +214,8 @@ For agents it scans recursively, skips README files, and rejects duplicate agent
 
 ### Add-on `rosh_tunnel`
 
-`src/tools/rosh_tunnel/` es el canal para ejecutar comandos bajo `landlock_rosh`
+`src/tools/rosh_tunnel_src/` (fuente) y `src/tools/rosh_tunnel` (binario, en la imagen como
+`/usr/local/bin/rosh_tunnel`) es el canal para ejecutar comandos bajo `landlock_rosh`
 sin configurar SSH ni VPN: un binario estático con `--server`/`--client`,
 autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con
 tickets de sesión que rotan y viven sólo en memoria. Es un proceso en primer
@@ -227,11 +228,18 @@ declara el **origen autorizado** (no la dirección local): de ahí se deriva dó
 escuchar y el filtro de peer se aplica tras `accept()`. `--lrosh-<flag>[=valor]`
 y `--` reenvían flags a `landlock_rosh` sin espejar su catálogo; `--lrosh-c` se
 rechaza. El cliente guarda el ticket en `$XDG_STATE_HOME/rosh_tunnel/` y devuelve
-el exit code remoto. `LANDLOCK_CLIENT_ID` es el puente con la auditoría de
-`landlock_rosh`. `landlock_rosh` sigue siendo `libc`-only y ~590 KB; `rosh_tunnel`
-es el único que arrastra cripto, en un crate separado (static-pie, ~830 KB). Sin
-shell interactiva y sin scp/sftp/port-forward: para eso está SSH. Tests:
-`cd src/tools/rosh_tunnel/crate && cargo test && bash tests/e2e.sh`.
+el exit code remoto. `--download`/`--upload` son azúcar sobre `cat` bajo la jaula
+(quoting POSIX, `.part` + rename, progreso sólo en TTY): no hay protocolo de
+archivos ni port-forward. La compresión por trama (zstd con decoder `ruzstd`) vive
+en el `Channel`, con techo `--compress-max-level`. `LANDLOCK_CLIENT_ID` es el
+puente con la auditoría de `landlock_rosh`. `landlock_rosh` sigue siendo
+`libc`-only y ~590 KB; `rosh_tunnel` es el único que arrastra cripto y zstd, en un
+crate separado (static-pie, ~1.2 MB). Sin shell interactiva y sin scp/sftp/
+port-forward: para eso está SSH. Tests:
+`cd src/tools/rosh_tunnel_src/crate && cargo test && bash tests/e2e.sh`. El banco de
+compresión por trama (ratio, CPU por GB, throughput efectivo de gzip/lz4/zstd a
+8/32/64 KiB, AEAD y decoder puro Rust) vive en `src/tools/rosh_tunnel_src/bench/`
+como crate aparte: `./run.sh`.
 
 ### Add-on `calisto-landlock`
 
@@ -239,7 +247,7 @@ shell interactiva y sin scp/sftp/port-forward: para eso está SSH. Tests:
 
 Custom commands are deployed to `~/.config/opencode/commands/` (e.g. the `/md2pdf` PDF converter) and custom tools to `~/.config/opencode/scripts/` (e.g. `md2pdf.py`). Because `~/.config/opencode/` is bind-mounted into every container (`opencode.sh` mounts it at `/home/opencode/.config/opencode/`), both commands and tools are available inside the container **and** on any host opencode install, keeping behavior consistent across environments.
 
-The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`) and never the `css-styles/` folder, which travels via the styles stage and the image.
+The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
 
 ### Agente `arquitecto` (software architect)
 
@@ -316,6 +324,7 @@ Arquitectura → Planificación → Tareas.
 
 - Container runs as root. `xdg-open` is stubbed with a no-op script.
 - Network diagnostic tools are available inside the container (nmap, tcpdump, tshark, iperf, etc.).
+- `zstd` está en la imagen (apt) para comprimir/descomprimir a mano y para `tar --zstd`.
 - `ffmpeg`/`ffprobe` 7.1.5 están en la imagen (apt) para armar y convertir video/audio. El `recordVideo`
   de Playwright **no** los usa: requiere su build interno, que la imagen también instala
   (`playwright install ffmpeg`, 2,2 MB en `~/.cache/ms-playwright/ffmpeg-*`). Lo que **nunca** se

@@ -26,7 +26,7 @@ reemplaza esos textos: los referencia.
 | ADR de Nygard | Michael Nygard | Solo patrón conceptual (sin texto verbatim) | `src/agents/arquitecto/skills/architecture-decisions/references/adr-nygard.md` | N/A |
 | ddd-crew | ddd-crew | CC BY-SA 4.0 | `src/agents/arquitecto/skills/module-decomposition/references/canvas-modulo.md`, `vocabulario-relaciones.md` | Sí: campos y vocabulario reformulados |
 | Debian | Debian Project y mantenedores de cada paquete | Diversas (GPL, LGPL, Apache, BSD, MIT…) | imagen base del contenedor | No |
-| Cripto de `rosh_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel/rosh_tunnel` | No |
+| Cripto de `rosh_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel` | No |
 
 ## OpenCode
 
@@ -125,7 +125,7 @@ tabla de arriba.
 
 ## Cripto de `rosh_tunnel`
 
-`src/tools/rosh_tunnel/rosh_tunnel` es un binario estático que enlaza crates de
+`src/tools/rosh_tunnel` es un binario estático que enlaza crates de
 terceros. No se modifica su código; se declaran acá porque el binario viaja en el
 repo y en la imagen.
 
@@ -138,12 +138,17 @@ repo y en la imagen.
 - **dalek-cryptography** — `curve25519-dalek` y `subtle` — **BSD-3-Clause**;
   texto completo en `LICENSES/BSD-3-Clause.txt`.
 - **libc** — MIT OR Apache-2.0.
+- **zstd** (1.5.7, vendorizado en `zstd-sys`) y las crates `zstd`, `zstd-safe`,
+  `zstd-sys` — **BSD-3-Clause** (Meta Platforms, Yann Collet, Alexandre Bury),
+  enlazadas estáticamente sin modificar. Texto y titulares en
+  `LICENSES/BSD-3-Clause.txt`. Es el encoder de la compresión por trama.
+- **ruzstd** — **MIT** (Moritz Borcherding). Decoder de compresión, Rust puro.
 - **Decisión de licencia:** en las crates con doble licencia se elige **MIT**
   (`LICENSES/MIT.txt`), que evita las obligaciones adicionales de Apache-2.0
   (NOTICE) sin cambiar el código distribuido.
 - Las crates de build (proc-macros `syn`, `quote`, `proc-macro2`, `unicode-ident`)
   se ejecutan al compilar y **no** forman parte del binario.
-- Detalle de versiones y roles en `src/tools/rosh_tunnel/PROVENANCE.md`.
+- Detalle de versiones y roles en `src/tools/rosh_tunnel_src/PROVENANCE.md`.
 
 ## Agradecimientos
 

@@ -3,13 +3,18 @@
 
 [package]
 name = "rosh_tunnel"
-version = "0.1.4"
+version = "0.3.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Canal autenticado por token de un solo uso para ejecutar comandos bajo landlock_rosh"
 
 [dependencies]
 libc = "0.2"
+# Encoder zstd (C, vendorizado) y decoder puro Rust: el decoder es el que
+# procesa bytes del peer, así que se queda en Rust; el encoder sólo ve datos
+# propios.
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+ruzstd = { version = "0.7", default-features = false, features = ["std"] }
 # Sólo los primitivos que usamos (ChaChaPoly + SHA256 + curve25519): sin
 # AES-GCM ni BLAKE2, que snow trae por default y acá no hacen falta. Menos
 # código en el binario y menos superficie de licencias.

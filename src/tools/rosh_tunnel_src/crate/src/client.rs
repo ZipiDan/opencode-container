@@ -10,18 +10,21 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::{ClientConfig, DEFAULT_PORT};
+use crate::cli::{ClientConfig, Transfer, DEFAULT_PORT};
 use crate::codec;
-use crate::log::{sanear, Logger};
+use crate::log::{Event, Logger};
 use crate::net::{self, Channel, Preamble, MODE_RESUME, MODE_TOKEN};
 use crate::ticket::{derive_resume_psk, ClientTicket};
+use crate::transfer::{Sink, Source};
 use crate::wire::Frame;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 pub fn run(cfg: ClientConfig) -> i32 {
-    let log = Logger::new(!cfg.quiet, false, cfg.log_path.clone());
+    // El cliente no escribe en consola (stderr es del comando remoto): el log
+    // va sólo al archivo si se pidió --log.
+    let log = Logger::new(false, cfg.log_path.clone());
     let state_path = match cfg.state_path.clone() {
         Some(p) => p,
         None => match crate::ticket::state_path(&cfg.endpoint) {
@@ -58,6 +61,19 @@ pub fn run(cfg: ClientConfig) -> i32 {
         }
     };
 
+    // La subida abre el archivo antes de autenticar: si no existe, no se
+    // quema el token ni se abre conexión.
+    let origen = match &cfg.transfer {
+        Some(Transfer::Upload { local, .. }) => match Source::file(std::path::Path::new(local)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("[rosh_tunnel] {e}");
+                return 2;
+            }
+        },
+        _ => None,
+    };
+
     // Orden de credenciales: primero el ticket (barato y ya autorizado); si
     // falla, el token. Así un server reiniciado se puede re-enrolar si el
     // operador pasó también el token.
@@ -84,7 +100,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
     let mut canal = None;
     let mut ultimo_error = String::new();
     for (modo, psk, client_id) in intentos {
-        match conectar(addr, modo, &psk, client_id) {
+        match conectar(addr, modo, &psk, client_id, cfg.compress_level) {
             Ok(c) => {
                 canal = Some((c, modo));
                 break;
@@ -120,37 +136,76 @@ pub fn run(cfg: ClientConfig) -> i32 {
     } else {
         "ticket"
     };
-    log.event(
-        &cfg.endpoint,
-        &client_hex,
-        "enrolado",
-        &format!("modo={modo_txt} en={}", addr),
-    );
-
-    log.event(
-        &cfg.endpoint,
-        &client_hex,
-        "start",
-        &format!("cmd=\"{}\"", sanear(&cfg.command)),
-    );
+    log.event(Event::Enroll {
+        client: client_hex.clone(),
+        peer: addr.to_string(),
+        modo: modo_txt,
+    });
+    log.event(Event::Start {
+        client: client_hex.clone(),
+        run: 0,
+        cmd: cfg.command.clone(),
+    });
     let inicio = Instant::now();
+
+    // El destino local se abre ANTES de pedir el comando: si el sink falla
+    // (existe sin --force, directorio inexistente) no se ejecuta nada remoto.
+    let mut sink = match &cfg.transfer {
+        Some(Transfer::Download { local, force, .. }) => {
+            match Sink::file(std::path::Path::new(local), *force) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[rosh_tunnel] {e}");
+                    // El `start` ya se escribió: cerrarlo para no dejar un
+                    // registro colgado (O-36).
+                    log.event(Event::End {
+                        client: client_hex.clone(),
+                        run: 0,
+                        exit: -1,
+                        dur: inicio.elapsed(),
+                    });
+                    return 2;
+                }
+            }
+        }
+        _ => Sink::stdout(),
+    };
+
+    // Con el total conocido la bajada muestra porcentaje; si el `stat` falla
+    // (no es un archivo regular, stub raro) se sigue sin porcentaje.
+    if let Some(Transfer::Download { remoto, .. }) = &cfg.transfer {
+        if let Some(total) = tamano_remoto(&mut chan, remoto) {
+            sink = sink.with_total(total);
+        }
+    }
 
     if let Err(e) = chan.write(&Frame::Exec(cfg.command.clone())) {
         eprintln!("[rosh_tunnel] {e}");
+        sink.abort();
         return 2;
     }
+    let source: Option<Source> = match (cfg.transfer.as_ref(), cfg.stdin) {
+        (Some(_), _) => origen,
+        (None, true) => Some(Source::stdin()),
+        (None, false) => None,
+    };
 
-    let code = ejecutar(&mut chan, cfg.stdin);
-    log.event(
-        &cfg.endpoint,
-        &client_hex,
-        "end",
-        &format!(
-            "cmd=\"{}\" | exit={code} | dur={}ms",
-            sanear(&cfg.command),
-            inicio.elapsed().as_millis()
-        ),
-    );
+    let code = ejecutar(&mut chan, source, &mut sink);
+    if code == 0 {
+        if let Err(e) = sink.finish() {
+            eprintln!("[rosh_tunnel] {e}");
+            return 2;
+        }
+    } else {
+        // Un fallo remoto no debe dejar un `.part` a medias ni pisar el destino.
+        sink.abort();
+    }
+    log.event(Event::End {
+        client: client_hex.clone(),
+        run: 0,
+        exit: code,
+        dur: inicio.elapsed(),
+    });
     code
 }
 
@@ -159,6 +214,7 @@ fn conectar(
     modo: u8,
     psk: &[u8; 32],
     client_id: [u8; 16],
+    level: i32,
 ) -> Result<Channel, String> {
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|e| format!("conexión a {addr}: {e}"))?;
@@ -174,7 +230,7 @@ fn conectar(
     };
     net::write_preamble(&mut stream, &pre)?;
     let transport = net::handshake_initiator(&mut stream, &pre, psk)?;
-    let chan = Channel::new(stream, transport);
+    let chan = Channel::new(stream, transport, level);
     chan.set_read_timeout(POLL)?;
     Ok(chan)
 }
@@ -196,17 +252,16 @@ fn leer_welcome(chan: &mut Channel) -> Result<([u8; 16], [u8; 32]), String> {
     }
 }
 
-fn ejecutar(chan: &mut Channel, con_stdin: bool) -> i32 {
-    // Acotado: si el server no drena, el stdin local se frena en vez de
+fn ejecutar(chan: &mut Channel, source: Option<Source>, sink: &mut Sink) -> i32 {
+    // Acotado: si el server no drena, el origen local se frena en vez de
     // acumularse en la memoria del cliente.
+    let con_origen = source.is_some();
     let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(4);
-    if con_stdin {
+    if let Some(mut source) = source {
         thread::spawn(move || {
-            let stdin = std::io::stdin();
-            let mut handle = stdin.lock();
-            let mut buf = [0u8; 8192];
+            let mut buf = [0u8; net::BLOCK];
             loop {
-                match handle.read(&mut buf) {
+                match source.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         if tx.send(Some(buf[..n].to_vec())).is_err() {
@@ -224,8 +279,7 @@ fn ejecutar(chan: &mut Channel, con_stdin: bool) -> i32 {
         return 2;
     }
 
-    let mut stdin_cerrado = !con_stdin;
-    let stdout = std::io::stdout();
+    let mut stdin_cerrado = !con_origen;
     let stderr = std::io::stderr();
 
     loop {
@@ -257,8 +311,10 @@ fn ejecutar(chan: &mut Channel, con_stdin: bool) -> i32 {
 
         match chan.try_read() {
             Ok(Some(Frame::Stdout(d))) => {
-                let mut out = stdout.lock();
-                let _ = out.write_all(&d).and_then(|_| out.flush());
+                if let Err(e) = sink.write(&d) {
+                    eprintln!("[rosh_tunnel] {e}");
+                    return 2;
+                }
             }
             Ok(Some(Frame::Stderr(d))) => {
                 let mut err = stderr.lock();
@@ -281,6 +337,36 @@ fn ejecutar(chan: &mut Channel, con_stdin: bool) -> i32 {
             }
         }
     }
+}
+
+/// Pregunta el tamaño de un archivo remoto (`stat -c %s`) para poder mostrar
+/// porcentaje en la bajada. Es un comando más en el log del operador; cualquier
+/// fallo devuelve `None` y la descarga sigue sin porcentaje.
+fn tamano_remoto(chan: &mut Channel, ruta: &str) -> Option<u64> {
+    let cmd = format!("stat -c %s -- {}", crate::transfer::quote(ruta));
+    chan.write(&Frame::Exec(cmd)).ok()?;
+    chan.write(&Frame::StdinEof).ok()?;
+
+    let limite = Instant::now() + Duration::from_secs(5);
+    let mut salida = Vec::new();
+    loop {
+        if Instant::now() >= limite {
+            return None;
+        }
+        match chan.try_read() {
+            Ok(Some(Frame::Stdout(d))) => {
+                if salida.len() + d.len() > 4096 {
+                    return None;
+                }
+                salida.extend_from_slice(&d);
+            }
+            Ok(Some(Frame::Exit(0))) => break,
+            Ok(Some(Frame::Exit(_))) | Ok(Some(Frame::Error(_))) => return None,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8_lossy(&salida).trim().parse().ok()
 }
 
 fn resolve_endpoint(texto: &str) -> Result<SocketAddr, String> {

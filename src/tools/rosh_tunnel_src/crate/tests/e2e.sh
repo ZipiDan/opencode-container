@@ -61,12 +61,16 @@ exec /bin/sh -c "$cmd"
 STUB
 chmod +x "$TMP/fake_landlock"
 
+# Stub en uso; las pruebas de transferencia necesitan uno que no ensucie
+# stdout con su argv.
+STUB=""
+
 arrancar_server() { # arrancar_server <extra...>
     "$OBJETIVO" --server \
         --bind 127.0.0.1 \
         --port "$PUERTO" \
         --enroll-timeout 60 \
-        --landlock-path "$TMP/fake_landlock" \
+        --landlock-path "${STUB:-$TMP/fake_landlock}" \
         --token-out "$TMP/token.txt" \
         --log "$TMP/server.log" \
         "$@" > "$TMP/server.out" 2> "$TMP/server.err" &
@@ -107,6 +111,24 @@ comprobar "segundo comando sin token" grep -q 'segunda' <<<"$salida"
 comprobar "exit code 0 en la reanudación" test "$codigo" -eq 0
 comprobar "el ticket rotó" grep -q 'secret=' "$TMP/cliente1.ticket"
 comprobar "el server registró modo=ticket" grep -q 'modo=ticket' "$TMP/server.log"
+comprobar "el archivo usa los eventos nuevos" \
+    bash -c "grep -q '| enroll |' $TMP/server.log && grep -q '| start |' $TMP/server.log && grep -q '| end |' $TMP/server.log"
+comprobar "cmd= va sólo en el start" \
+    bash -c "[ \"\$(grep -c '| start |' $TMP/server.log)\" = \"\$(grep -c 'cmd=' $TMP/server.log)\" ]"
+comprobar "el end no repite el comando" bash -c "! grep '| end |' $TMP/server.log | grep -q 'cmd='"
+comprobar "el archivo tiene un solo cmd= por comando y al final" \
+    bash -c "grep '| start |' $TMP/server.log | grep -q 'cmd=\$ '"
+comprobar "consola: ENROLL del cliente" grep -q 'ENROLL' "$TMP/server.err"
+comprobar "consola: comando en línea propia con \$" grep -q '^          \$ ' "$TMP/server.err"
+comprobar "consola: resultado con OK" grep -q 'OK ' "$TMP/server.err"
+
+echo "== N-08: caracteres de control escapados en el log =="
+"$OBJETIVO" "${CLIENTE[@]}" -- "$(printf 'echo x # \033[2A\033[2K')" >/dev/null 2>&1
+comprobar "el archivo no lleva ESC crudo" \
+    bash -c "! grep -q \"\$(printf '\\033')\" '$TMP/server.log'"
+comprobar "el ESC quedó escapado como \\x1b" grep -qF 'x1b[2A' "$TMP/server.log"
+comprobar "la consola tampoco lleva ESC crudo" \
+    bash -c "! grep -q \"\$(printf '\\033')\" '$TMP/server.err'"
 
 echo "== el token es de un solo uso =="
 salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/otro.ticket" \
@@ -129,6 +151,96 @@ if pgrep -f 'sleep 31' >/dev/null 2>&1; then
 else
     ok "el comando murió con el cliente"
 fi
+
+# La compresión sólo se activa con backpressure (ver los tests de `net::tests`),
+# así que acá se verifica la integridad del camino de datos con tramas grandes.
+echo "== tramas grandes: texto y binario =="
+yes '2026-11-23 host1 servicio[42]: estado=ok latencia=13ms bytes=4096' | head -c 524288 > "$TMP/texto.txt"
+head -c 524288 /dev/urandom > "$TMP/ruido.bin"
+N_TEXTO="$(stat -c%s "$TMP/texto.txt")"
+N_RUIDO="$(stat -c%s "$TMP/ruido.bin")"
+
+# El stub imprime su argv antes de ejecutar: se compara la cola, que es la
+# salida real del comando.
+"$OBJETIVO" "${CLIENTE[@]}" -- "cat $TMP/texto.txt" > "$TMP/texto.out" 2>/dev/null
+comprobar "texto comprimido: bytes idénticos" \
+    bash -c "tail -c $N_TEXTO '$TMP/texto.out' | cmp -s - '$TMP/texto.txt'"
+"$OBJETIVO" "${CLIENTE[@]}" -- "cat $TMP/ruido.bin" > "$TMP/ruido.out" 2>/dev/null
+comprobar "binario incompresible: bytes idénticos" \
+    bash -c "tail -c $N_RUIDO '$TMP/ruido.out' | cmp -s - '$TMP/ruido.bin'"
+
+esperado="$(sha256sum < "$TMP/texto.txt" | cut -d' ' -f1)"
+obtenido="$("$OBJETIVO" "${CLIENTE[@]}" --stdin -- 'sha256sum' < "$TMP/texto.txt" 2>/dev/null | grep -oE '^[0-9a-f]{64}')"
+comprobar "stdin comprimido llega intacto" test "$esperado" = "$obtenido"
+esperado="$(sha256sum < "$TMP/ruido.bin" | cut -d' ' -f1)"
+obtenido="$("$OBJETIVO" "${CLIENTE[@]}" --stdin -- 'sha256sum' < "$TMP/ruido.bin" 2>/dev/null | grep -oE '^[0-9a-f]{64}')"
+comprobar "stdin incompresible llega intacto" test "$esperado" = "$obtenido"
+
+echo "== --download / --upload =="
+# Stub limpio: la descarga escribe en el archivo todo el stdout remoto, así que
+# el stub de arriba (que imprime su argv) la contaminaría.
+cat > "$TMP/landlock_limpio" <<'STUB2'
+#!/bin/sh
+cmd=""; prev=""
+for a in "$@"; do [ "$prev" = "-c" ] && cmd="$a"; prev="$a"; done
+exec /bin/sh -c "$cmd"
+STUB2
+chmod +x "$TMP/landlock_limpio"
+parar_server
+rm -f "$TMP/token.txt"
+STUB="$TMP/landlock_limpio" arrancar_server || exit 1
+# Server nuevo, token nuevo: el ticket de antes no vale.
+TRANSFER=(--client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/transfer.ticket" --token-file "$TMP/token.txt")
+mkdir -p "$TMP/origen" "$TMP/destino"
+cp "$TMP/texto.txt" "$TMP/origen/dato.txt"
+
+"$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt" 2>/dev/null
+comprobar "download: bytes idénticos" cmp -s "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt"
+comprobar "download: no deja .part" bash -c "! ls '$TMP/destino'/*.part 2>/dev/null"
+
+( cd "$TMP/destino" && "$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/dato.txt" 2>/dev/null )
+comprobar "download: nombre local por defecto" cmp -s "$TMP/origen/dato.txt" "$TMP/destino/dato.txt"
+
+"$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt" 2>/dev/null
+comprobar "download: no pisa sin --force" test $? -ne 0
+comprobar "download: el destino quedó intacto" cmp -s "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt"
+
+"$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt" --force 2>/dev/null
+comprobar "download: --force sí pisa" cmp -s "$TMP/origen/dato.txt" "$TMP/destino/bajado.txt"
+
+"$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/no-existe.bin" "$TMP/destino/x.bin" 2>/dev/null
+comprobar "download: fallo remoto devuelve != 0" test $? -ne 0
+comprobar "download: no deja .part tras el fallo" bash -c "! ls '$TMP/destino'/x.bin.*.part 2>/dev/null"
+comprobar "download: no crea el destino tras el fallo" test ! -e "$TMP/destino/x.bin"
+
+# Nombre hostil: si el quoting fallara, el shell remoto ejecutaría el `echo`.
+HOSTIL="raro 'x'; echo INYECTADO; '.txt"
+cp "$TMP/texto.txt" "$TMP/origen/$HOSTIL"
+salida="$("$OBJETIVO" "${TRANSFER[@]}" --download "$TMP/origen/$HOSTIL" "$TMP/destino/hostil.txt" 2>/dev/null)"
+comprobar "download: el nombre hostil no se interpreta" bash -c "! grep -q INYECTADO <<<'$salida'"
+comprobar "download: el nombre hostil se copia igual" cmp -s "$TMP/origen/$HOSTIL" "$TMP/destino/hostil.txt"
+
+"$OBJETIVO" "${TRANSFER[@]}" --upload "$TMP/origen/dato.txt" "$TMP/destino/subido.txt" 2>/dev/null
+comprobar "upload: bytes idénticos" cmp -s "$TMP/origen/dato.txt" "$TMP/destino/subido.txt"
+comprobar "upload: no deja .part" test ! -e "$TMP/destino/subido.txt.part"
+
+"$OBJETIVO" "${TRANSFER[@]}" --upload "$TMP/origen/no-existe" "$TMP/destino/y" 2>/dev/null
+comprobar "upload: archivo local inexistente falla" test $? -ne 0
+
+STUB=""
+parar_server
+rm -f "$TMP/token.txt"
+
+echo "== compresión desactivada en el server (techo 0) =="
+parar_server
+rm -f "$TMP/token.txt"
+arrancar_server --compress-max-level 0 || exit 1
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_sin.ticket" \
+    --token-file "$TMP/token.txt" -- "cat $TMP/texto.txt" > "$TMP/texto0.out" 2>/dev/null
+comprobar "sin compresión: bytes idénticos" \
+    bash -c "tail -c $N_TEXTO '$TMP/texto0.out' | cmp -s - '$TMP/texto.txt'"
+parar_server
+rm -f "$TMP/token.txt"
 
 echo "== el comando NO hereda el entorno del server (H-02) =="
 parar_server
@@ -162,11 +274,15 @@ comprobar "--env <VAR> sí la propaga" bash -c "grep -q 'ROSH_TEST_SECRETO=si-vi
 echo "== pass-through de argumentos a landlock =="
 parar_server
 rm -f "$TMP/token.txt"
-arrancar_server --lrosh-no-log --lrosh-rwdir=/srv --no-probe || exit 1
+arrancar_server --lrosh-no-log --lrosh-rwdir=/srv --no-probe --no-show-commands || exit 1
 salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/cliente2.ticket" \
     --token-file "$TMP/token.txt" -- 'echo args' 2>/dev/null)"
 comprobar "--lrosh-no-log se traduce a --no-log" grep -q -- '--no-log' <<<"$salida"
 comprobar "--lrosh-rwdir=/srv se traduce a --rwdir /srv" grep -q -- '--rwdir /srv' <<<"$salida"
+comprobar "--no-show-commands no imprime el comando" \
+    bash -c "! grep -qF '\$ echo args' $TMP/server.err"
+comprobar "--no-show-commands: el archivo igual lleva cmd=" \
+    grep -qF 'cmd=$ echo args' "$TMP/server.log"
 
 echo "== --bind con red sin IP local falla cerrado =="
 parar_server
@@ -186,18 +302,40 @@ salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c5.t
     --token-file "$TMP/token.txt" -- 'echo wildcard-ok' 2>/dev/null)"
 comprobar "wildcard acepta el origen" grep -q 'wildcard-ok' <<<"$salida"
 
+echo "== --no-log: consola muda y archivo igual =="
+parar_server
+rm -f "$TMP/token_q.txt" "$TMP/quiet.log" "$TMP/q.err"
+"$OBJETIVO" --server --bind 127.0.0.1 --port "$PUERTO" --enroll-timeout 60 \
+    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token_q.txt" \
+    --log "$TMP/quiet.log" --no-log --no-probe > "$TMP/q.out" 2> "$TMP/q.err" &
+SRV_PID=$!
+for _ in $(seq 1 100); do [ -s "$TMP/token_q.txt" ] && break; sleep 0.05; done
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/q.ticket" \
+    --token-file "$TMP/token_q.txt" -- 'echo quiet' >/dev/null 2>&1
+sleep 0.3
+comprobar "--no-log deja la consola sin líneas" test ! -s "$TMP/q.err"
+comprobar "--no-log con --log igual escribe el archivo" grep -q '| start |' "$TMP/quiet.log"
+parar_server
+
+echo "== aviso de sin traza en ningún lado =="
+rm -f "$TMP/token_w.txt"
+"$OBJETIVO" --server --bind 127.0.0.1 --port "$PUERTO" --enroll-timeout 1 \
+    --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token_w.txt" \
+    --no-log --lrosh-no-log --no-probe > /dev/null 2> "$TMP/w.err"
+comprobar "avisa que no queda traza" grep -q 'sin traza en ningún lado' "$TMP/w.err"
+
 echo "== ventana de enrollment vencida =="
 parar_server
 rm -f "$TMP/token3.txt"
 "$OBJETIVO" --server --bind 127.0.0.1 --port "$PUERTO" --enroll-timeout 1 \
     --landlock-path "$TMP/fake_landlock" --token-out "$TMP/token3.txt" \
-    --no-probe > "$TMP/s3.out" 2>/dev/null &
+    --no-probe > "$TMP/s3.out" 2> "$TMP/s3.err" &
 SRV_PID=$!
 wait "$SRV_PID"
 codigo=$?
 SRV_PID=""
 comprobar "sin conexión el server sale != 0" test "$codigo" -ne 0
-comprobar "avisa que nadie se conectó" grep -q 'nadie se conectó' "$TMP/s3.out"
+comprobar "avisa que nadie se conectó" grep -q 'nadie se conectó' "$TMP/s3.err"
 
 echo "== ticket borrado con --forget =="
 "$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/cliente1.ticket" --forget >/dev/null 2>&1

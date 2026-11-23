@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::bindaddr::Origin;
 use crate::codec::base32_decode;
+use crate::transfer;
 
 pub const DEFAULT_PORT: u16 = 4599;
 pub const DEFAULT_ENROLL_SECS: u64 = 300;
@@ -46,6 +47,21 @@ pub struct ServerConfig {
     pub env_all: bool,
     /// Vida absoluta de un ticket (`None` = sin límite).
     pub session_lifetime: Option<Duration>,
+    /// Techo de compresión por trama: `0` = nunca, hasta `codec::MAX_LEVEL`.
+    pub compress_level: i32,
+}
+
+/// Transferencia de un archivo: azúcar sobre un comando bajo la jaula.
+pub enum Transfer {
+    Download {
+        remoto: String,
+        local: String,
+        force: bool,
+    },
+    Upload {
+        local: String,
+        remoto: String,
+    },
 }
 
 pub struct ClientConfig {
@@ -57,6 +73,10 @@ pub struct ClientConfig {
     pub command: String,
     pub quiet: bool,
     pub log_path: Option<PathBuf>,
+    /// Techo de compresión por trama: `0` = nunca, hasta `codec::MAX_LEVEL`.
+    pub compress_level: i32,
+    /// `Some` cuando la invocación es `--download` o `--upload`.
+    pub transfer: Option<Transfer>,
 }
 
 /// Argumentos propios del túnel: lo que va después de `--` pertenece a
@@ -135,6 +155,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
         env_pass: Vec::new(),
         env_all: false,
         session_lifetime: Some(Duration::from_secs(DEFAULT_SESSION_LIFETIME_SECS)),
+        compress_level: crate::compress::MAX_LEVEL,
     };
 
     let mut i = 0;
@@ -242,10 +263,16 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
                     Some(Duration::from_secs(secs))
                 };
             }
+            "--compress-max-level" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.compress_level = nivel(&v)?;
+            }
             "--no-probe" => cfg.probe = false,
             "--show-commands" => cfg.show_commands = true,
             "--no-show-commands" => cfg.show_commands = false,
-            "--quiet" => cfg.quiet = true,
+            // `--no-log` es el nombre explícito de "callá la consola del túnel";
+            // `--quiet` queda como alias histórico.
+            "--quiet" | "--no-log" => cfg.quiet = true,
             other => return Err(format!("flag desconocido en modo server: {other}")),
         }
         i += 1;
@@ -263,8 +290,11 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
         command: String::new(),
         quiet: false,
         log_path: None,
+        compress_level: crate::compress::MAX_LEVEL,
+        transfer: None,
     };
     let mut command_parts: Vec<String> = Vec::new();
+    let mut force = false;
 
     let mut i = 0;
     while i < raw.len() {
@@ -302,9 +332,38 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
                 let v = value_of(raw, &mut i, inline, name)?;
                 cfg.log_path = Some(PathBuf::from(v));
             }
+            "--compress-max-level" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.compress_level = nivel(&v)?;
+            }
+            "--download" => {
+                let remoto = value_of(raw, &mut i, inline, name)?;
+                let local = match raw.get(i + 1) {
+                    Some(v) if !v.starts_with('-') && v != "--" => {
+                        i += 1;
+                        v.clone()
+                    }
+                    _ => transfer::local_name(&remoto)?,
+                };
+                cfg.transfer = Some(Transfer::Download {
+                    remoto,
+                    local,
+                    force: false,
+                });
+            }
+            "--upload" => {
+                let local = value_of(raw, &mut i, inline, name)?;
+                i += 1;
+                let remoto = raw
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "--upload requiere <local> <remoto>".to_string())?;
+                cfg.transfer = Some(Transfer::Upload { local, remoto });
+            }
+            "--force" => force = true,
             "--forget" => cfg.forget = true,
             "--stdin" => cfg.stdin = true,
-            "--quiet" => cfg.quiet = true,
+            "--quiet" | "--no-log" => cfg.quiet = true,
             other if !other.starts_with('-') => {
                 // Primer argumento libre: es el comando (y sus argumentos).
                 command_parts.extend(raw[i..].iter().cloned());
@@ -318,11 +377,45 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     if cfg.endpoint.is_empty() {
         return Err("--client requiere --endpoint host:puerto".to_string());
     }
-    cfg.command = command_parts.join(" ");
+
+    // La transferencia arma su propio comando; no se mezcla con uno explícito
+    // ni con --stdin (el origen ya está definido).
+    if cfg.transfer.is_some() && !command_parts.is_empty() {
+        return Err("--download/--upload no se combinan con un comando".to_string());
+    }
+    if cfg.transfer.is_some() && cfg.stdin {
+        return Err("--stdin no se combina con --download/--upload".to_string());
+    }
+    if force && !matches!(cfg.transfer, Some(Transfer::Download { .. })) {
+        return Err("--force sólo aplica a --download".to_string());
+    }
+    if let Some(Transfer::Download { force: f, .. }) = cfg.transfer.as_mut() {
+        *f = force;
+    }
+
+    cfg.command = match &cfg.transfer {
+        Some(Transfer::Download { remoto, .. }) => transfer::download_command(remoto),
+        Some(Transfer::Upload { remoto, .. }) => transfer::upload_command(remoto),
+        None => command_parts.join(" "),
+    };
     if cfg.command.trim().is_empty() && !cfg.forget {
-        return Err("falta el comando: rosh_tunnel --client … -- \"df -h\"".to_string());
+        return Err(
+            "falta el comando: rosh_tunnel --client … -- \"df -h\" (o usá --download/--upload)"
+                .to_string(),
+        );
     }
     Ok(cfg)
+}
+
+/// Techo de compresión: `0` desactiva, el resto se acota a `codec::MAX_LEVEL`.
+fn nivel(v: &str) -> Result<i32, String> {
+    let n: i32 = v
+        .parse()
+        .map_err(|_| format!("--compress-max-level inválido: {v}"))?;
+    if n < 0 {
+        return Err("--compress-max-level no puede ser negativo".to_string());
+    }
+    Ok(n.min(crate::compress::MAX_LEVEL))
 }
 
 fn decode_token(texto: &str) -> Result<[u8; 32], String> {
@@ -437,6 +530,15 @@ mod tests {
     }
 
     #[test]
+    fn no_log_es_alias_de_quiet() {
+        // `--no-log` (consola del túnel) y `--quiet` son lo mismo; el de landlock
+        // es `--lrosh-no-log` y viaja como argumento, no como flag del túnel.
+        assert!(server(&["--server", "--no-log"]).quiet);
+        assert!(server(&["--server", "--quiet"]).quiet);
+        assert!(client(&["--client", "--endpoint", "h:1", "--no-log", "--", "id"]).quiet);
+    }
+
+    #[test]
     fn por_defecto_no_hereda_entorno() {
         let cfg = server(&["--server"]);
         assert!(cfg.env_pass.is_empty());
@@ -496,6 +598,121 @@ mod tests {
             "h:1",
             "--token",
             "ABCD",
+            "--",
+            "id"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn compress_max_level_default_y_limites() {
+        assert_eq!(
+            server(&["--server"]).compress_level,
+            crate::compress::MAX_LEVEL
+        );
+        assert_eq!(
+            server(&["--server", "--compress-max-level", "0"]).compress_level,
+            0
+        );
+        assert_eq!(
+            server(&["--server", "--compress-max-level=7"]).compress_level,
+            7
+        );
+        // Por encima del máximo se acota; negativo es error.
+        assert_eq!(
+            server(&["--server", "--compress-max-level", "42"]).compress_level,
+            crate::compress::MAX_LEVEL
+        );
+        assert!(parse(&args(&["--server", "--compress-max-level", "-1"])).is_err());
+        assert!(parse(&args(&["--server", "--compress-max-level", "x"])).is_err());
+        assert_eq!(
+            client(&["--client", "--endpoint", "h:1", "--", "id"]).compress_level,
+            crate::compress::MAX_LEVEL
+        );
+    }
+
+    #[test]
+    fn download_arma_comando_y_nombre_local() {
+        let cfg = client(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--download",
+            "/var/log/app.log",
+        ]);
+        assert_eq!(cfg.command, "cat -- '/var/log/app.log'");
+        match cfg.transfer.unwrap() {
+            Transfer::Download { local, force, .. } => {
+                assert_eq!(local, "app.log");
+                assert!(!force);
+            }
+            _ => panic!("se esperaba download"),
+        }
+    }
+
+    #[test]
+    fn download_con_destino_explicito_y_force() {
+        let cfg = client(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--download",
+            "/srv/dato.bin",
+            "local.bin",
+            "--force",
+        ]);
+        match cfg.transfer.unwrap() {
+            Transfer::Download { local, force, .. } => {
+                assert_eq!(local, "local.bin");
+                assert!(force);
+            }
+            _ => panic!("se esperaba download"),
+        }
+    }
+
+    #[test]
+    fn upload_arma_comando_atomico() {
+        let cfg = client(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--upload",
+            "local.bin",
+            "/srv/dato.bin",
+        ]);
+        assert_eq!(
+            cfg.command,
+            "cat > '/srv/dato.bin.part' && mv -f '/srv/dato.bin.part' '/srv/dato.bin'"
+        );
+    }
+
+    #[test]
+    fn transferencia_no_se_mezcla_con_comando_ni_stdin() {
+        assert!(parse(&args(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--download",
+            "/x",
+            "--",
+            "id"
+        ]))
+        .is_err());
+        assert!(parse(&args(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--download",
+            "/x",
+            "--stdin"
+        ]))
+        .is_err());
+        assert!(parse(&args(&["--client", "--endpoint", "h:1", "--upload", "a"])).is_err());
+        assert!(parse(&args(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--force",
             "--",
             "id"
         ]))

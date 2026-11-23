@@ -29,6 +29,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     file \
     unzip \
     zip \
+    zstd \
     less \
     gcc \
     g++ \
@@ -178,6 +179,12 @@ COPY tools/css-styles/ /usr/local/share/md2pdf/css-styles/
 COPY --chmod=755 tools/landlock_rosh /usr/local/bin/landlock_rosh
 # El smoke test queda como RUN propio: es una verificación, no un chmod.
 RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/landlock_rosh --version; fi
+
+# rosh_tunnel: canal autenticado que ejecuta comandos bajo landlock_rosh.
+# Igual que landlock_rosh: binario estático x86_64 que vive en la imagen como
+# payload (y para usarlo desde el contenedor); necesita landlock_rosh al lado.
+COPY --chmod=755 tools/rosh_tunnel /usr/local/bin/rosh_tunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/rosh_tunnel --version; fi
 
 # Copiar y preparar el entrypoint que decide entre modo web y TUI
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint.sh

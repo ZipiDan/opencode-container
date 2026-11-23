@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "rosh_tunnel_bench"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Banco de pruebas de compresión por trama para rosh_tunnel"
+
+# Crate independiente a propósito: el túnel no arrastra estas dependencias
+# (zstd mete C y compila libzstd) ni en `cargo test` ni en el binario.
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lz4_flex = { version = "0.11", features = ["frame"] }
+zstd = "0.13"
+ruzstd = "0.7"
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-curve25519",
+    "use-getrandom",
+] }
+
+[profile.release]
+opt-level = 3

@@ -9,8 +9,8 @@ Desarrollo propio del proyecto **opencode-container** (operador: Calisto). No es
 un vendor de un repositorio externo: no hay upstream que actualizar, sólo diseño
 e implementación locales.
 
-- Fuente: `src/tools/rosh_tunnel/crate/`
-- Binario empaquetado: `src/tools/rosh_tunnel/rosh_tunnel`
+- Fuente: `src/tools/rosh_tunnel_src/crate/`
+- Binario empaquetado: `src/tools/rosh_tunnel`
 - Tests: `cargo test` (unitarios) y `crate/tests/e2e.sh` (extremo a extremo)
 - Licencia: MPL-2.0 (Daniel Zipitría / Calisto). El binario se distribuye en el
   repo junto a su fuente, como exige MPL §3.2.
@@ -19,7 +19,9 @@ e implementación locales.
 
 | Versión | Cambio |
 |---|---|
+| 0.3.0 | Gate de `cyberseguridad` 2026-11-23 (**APPROVED**, 3 pasadas): caracteres de control escapados en el log (`sanear`/`sanear_consola`, N-08), `.part` de `--download` con sufijo aleatorio + `O_EXCL` + 0600 y `RENAME_NOREPLACE` (N-09), encoder C documentado como parte del camino root (N-10), techo real 9 (N-11), licencias de zstd/ruzstd declaradas (N-12), un `write` por línea de log (O-23), sink local antes del `EXEC` (O-28), histéresis real en la rama crudo (O-31/N-13), `\t` legible en el log (O-32), mensaje y limpieza del rename final (O-34/O-35), `end` del cliente si falla el sink (O-36). Trama al tope real de Noise (65 518 B en vez de 32 KiB) y bloques de E/S de 32 KiB en los tres pumps (lectura del hijo, stdin del cliente, socket); `flush()` por trama eliminado (syscall extra sin efecto sobre `TcpStream`). Capa de **compresión por trama** entre la E/S del comando y el AEAD: zstd con encoder C vendorizado y decoder `ruzstd` (Rust, porque procesa bytes del peer), decisión por trama (≥512 B y ≥10% de ahorro, si no va cruda), decoder con ventana y tamaño declarado acotados y salida cortada en `MAX_PAYLOAD`, y `--compress-max-level` (default 9, 0 = nunca) como techo por extremo. Gate de backpressure con latch: se comprime si el backlog (`bytes escritos − confirmados` vía `TCP_INFO`) supera 64 KiB en 32 escrituras seguidas, y una ventana de 250/500 ms lo confirma o lo revierte; una vez confirmado no se apaga (apagarlo cuando el socket se vacía oscilaba: ratio 1.16 en vez de 4.7 en un enlace de 100 MiB/s). Nivel 1/3/9 elegido por la capacidad medida (≥500 crudo, 79–500 L1, 16–79 L3, <16 L9) con histéresis del 20% también en la rama de crudo, y `--compress-max-level` (default 9, 0 = nunca) como techo del operador. Azúcar de transferencia `--download`/`--upload`: arman un `cat` bajo la jaula con quoting POSIX (`'\''`), escritura atómica local (`.part` + rename), `--force` para pisar y progreso por stderr sólo en TTY. Incompatible en un sentido: un peer 0.2.0 rechaza una trama de más de 32 KiB |
 | 0.1.0 | Canal Noise `NNpsk0`, token de un solo uso, tickets con rotación, ejecución por `fork`+`exec` de `landlock_rosh`, filtro de origen por IP/red, log con atribución (`LANDLOCK_CLIENT_ID`), pre-flight de la jaula |
+| 0.2.0 | Reescritura del log: **consola humana** (hora gris, eventos en color, comando en línea propia con `$`, ancho de terminal, colores sólo en TTY y respetando `NO_COLOR`) y **registro estructurado** separado (formato de landlock sin el nombre del programa, `listen`/`enroll`/`start`/`end`/`close`, `cmd=` al final y sólo en el `start`, `run=` para emparejar, `peer=` sólo en conexión). `--log` ya no duplica: sólo agrega el archivo; `--no-log` es alias de `--quiet`; aviso de "sin traza" cuando no queda registro en ningún lado. `sanear` restaurado a la versión auditada (escapa `\`, `|`, `"` y saltos, corte por caracteres completos) y variante `sanear_consola` sin escapes de parser |
 | 0.1.4 | Notas de la cuarta pasada (`APPROVED-WITH-NOTES`): el pre-flight no hereda `LANDLOCK_CLIENT_ID` (O-19), el `chmod 0600` del log no sigue symlinks (O-20), aviso `apagado-forzado` si el corte de 3 s no alcanza (O-21) y banner de ejemplo del README al día (O-22) |
 | 0.1.3 | Tercera vuelta del gate (`REJECTED` por N-05): `wait()` del hijo **antes** de cualquier join y escritor de stdin desprendido (un descendiente con `setsid` que retiene stdin ya no clava el hilo ni deja zombis ni consume cupo); apagado ordenado con SIGTERM/SIGINT (espera acotada de 3 s a que los comandos mueran); `probe`/`--version` sin heredar el entorno; log 0600 también sobre archivo preexistente; `which()` sólo directorios absolutos y no escribibles; README con las tres afirmaciones corregidas (stdin, cupo por IP, half-close) |
 | 0.1.2 | Segunda vuelta del gate (re-auditoría `REJECTED` por regresiones propias): handshake liberado al terminar (antes el cupo vivía toda la conexión y 4 conexiones clavadas mataban el túnel), stdin sin bloquear el hilo con contrapresión + tope de 15 s, `wait()` en el camino de error (zombis), `vars_os` sin pánico con variables no-UTF8, cupo de handshakes por IP (2), aviso de `--env-all` y versión del binario de landlock en el banner |
@@ -52,11 +54,14 @@ e implementación locales.
 | `curve25519-dalek`, `subtle` | **BSD-3-Clause** | X25519 y comparaciones en tiempo constante |
 | `sha2`, `hkdf`, `hmac`, `digest`, `block-buffer`, `crypto-common`, `generic-array`, `cfg-if`, `cpufeatures`, `typenum`, `zeroize`, `opaque-debug` | MIT OR Apache-2.0 | Hash, HKDF y utilidades |
 | `getrandom` | MIT OR Apache-2.0 | Entropía del handshake |
-| `libc` | MIT OR Apache-2.0 | `signal`, `kill`, `getifaddrs`, `strftime` |
+| `libc` | MIT OR Apache-2.0 | `signal`, `kill`, `getifaddrs`, `strftime`, `getsockopt(TCP_INFO)`, `renameat2` |
+| `zstd`, `zstd-safe`, `zstd-sys` | **BSD-3-Clause** (el `zstd-sys` es BSD-3 **AND** BSD-2) | Encoder de compresión (C vendorizado, zstd 1.5.7, sin modificar) |
+| `ruzstd` | **MIT** | Decoder de compresión (Rust puro) |
 
 Los textos están en `LICENSES/`: `MIT.txt` cubre las licencias dobles
-("MIT OR Apache-2.0") eligiendo MIT, y `BSD-3-Clause.txt` cubre
-`curve25519-dalek` y `subtle`. Las crates de build (proc-macros: `syn`, `quote`,
+("MIT OR Apache-2.0") eligiendo MIT y `ruzstd`; `BSD-3-Clause.txt` cubre
+`curve25519-dalek`, `subtle`, `zstd`, `zstd-safe` y `zstd-sys` (con el aviso de
+copyright de Meta Platforms y de Alexandre Bury al inicio). Las crates de build (proc-macros: `syn`, `quote`,
 `proc-macro2`, `unicode-ident`) no se enlazan en el binario. Detalle y alcance en
 `THIRD-PARTY.md`.
 
@@ -74,14 +79,14 @@ la superficie de licencias se reduce a lo que realmente se usa.
 ## Build
 
 ```bash
-cd src/tools/rosh_tunnel/crate
+cd src/tools/rosh_tunnel_src/crate
 ./build_static.sh
-# OK -> src/tools/rosh_tunnel/rosh_tunnel
+# OK -> src/tools/rosh_tunnel
 ```
 
 - Target: `x86_64-unknown-linux-musl`
 - Perfil: `release` (`lto = true`, `opt-level = "z"`, `strip = true`)
-- Resultado: ELF x86-64 static-pie, ~830 KB, sin dependencias en el target
+- Resultado: ELF x86-64 static-pie, ~1.2 MB (con zstd/ruzstd), sin dependencias en el target
 - `Cargo.lock` se versiona para que el build sea reproducible
 
 Prerequisitos: Rust estable, `rustup target add x86_64-unknown-linux-musl`,

@@ -19,7 +19,7 @@ use crate::bindaddr;
 use crate::cli::ServerConfig;
 use crate::codec;
 use crate::exec::{self, Landlock};
-use crate::log::{sanear, Logger};
+use crate::log::{Event, Logger};
 use crate::net::{self, Channel, MODE_RESUME, MODE_TOKEN};
 use crate::ticket::TicketStore;
 use crate::wire::Frame;
@@ -31,9 +31,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKE_SLOTS: usize = 4;
 /// Y como máximo dos por IP: un solo peer no puede quedarse con todos.
 const MAX_HANDSHAKES_PER_IP: usize = 2;
-/// Bloques de 8 KiB en vuelo por conexión y por flujo. Acota la memoria a
-/// ~128 KiB por stream: si el cliente deja de leer, el comando se frena por
-/// contrapresión (antes un cliente que no leía llevaba el server a 11 GB).
+/// Bloques de `net::BLOCK` (32 KiB) en vuelo por conexión y por flujo. Acota
+/// la memoria a ~512 KiB por stream de salida y ~128 KiB por stream de stdin:
+/// si el cliente deja de leer, el comando se frena por contrapresión (antes un
+/// cliente que no leía llevaba el server a 11 GB).
 const OUT_QUEUE: usize = 16;
 const IN_QUEUE: usize = 4;
 /// Tope de espera con una trama de stdin que no se puede entregar: si el
@@ -116,7 +117,11 @@ struct Shared {
     enrolled: AtomicBool,
     last_activity: Mutex<Instant>,
     landlock: Landlock,
+    /// Techo de compresión por trama (`0` = nunca comprimir).
+    compress_level: i32,
     show_commands: bool,
+    /// Contador de comandos para emparejar start/end del archivo de log.
+    cmd_run: AtomicUsize,
     log: Logger,
 }
 
@@ -169,6 +174,10 @@ impl Shared {
     fn touch(&self) {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
+
+    fn next_run(&self) -> u32 {
+        (self.cmd_run.fetch_add(1, Ordering::Relaxed) + 1) as u32
+    }
 }
 
 enum Salida {
@@ -177,13 +186,9 @@ enum Salida {
 }
 
 pub fn run(cfg: ServerConfig) -> i32 {
-    // --quiet calla stderr; si además pidió --log, el archivo se sigue escribiendo
-    // (es el modo útil para dejarlo corriendo con traza sin ensuciar la terminal).
-    let log = Logger::new(
-        !cfg.quiet || cfg.log_path.is_some(),
-        !cfg.quiet,
-        cfg.log_path.clone(),
-    );
+    // `--quiet`/`--no-log` calla la consola; con `--log` el archivo se sigue
+    // escribiendo (el modo útil para dejarlo con traza y la terminal limpia).
+    let log = Logger::new(!cfg.quiet, cfg.log_path.clone());
 
     let landlock = match Landlock::resolve(cfg.landlock_path.as_deref(), cfg.landlock_args.clone())
     {
@@ -207,6 +212,17 @@ pub fn run(cfg: ServerConfig) -> i32 {
         println!("  args de landlock_rosh: {}", landlock.args.join(" "));
     }
     avisar_downgrades(&landlock);
+    // Sin consola, sin --log y con landlock en --no-log: no queda traza de los
+    // comandos en ningún lado. Es una decisión válida, pero el operador tiene
+    // que verla.
+    let ll_sin_log = landlock.args.iter().any(|a| a == "--no-log");
+    if cfg.quiet && cfg.log_path.is_none() && ll_sin_log {
+        eprintln!(
+            "[rosh_tunnel] AVISO: sin traza en ningún lado (consola muda, sin --log y \\
+             landlock_rosh con --no-log)."
+        );
+    }
+
     if cfg.env_all {
         eprintln!(
             "[rosh_tunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
@@ -282,8 +298,16 @@ pub fn run(cfg: ServerConfig) -> i32 {
         enrolled: AtomicBool::new(false),
         last_activity: Mutex::new(Instant::now()),
         landlock,
+        compress_level: cfg.compress_level,
         show_commands: cfg.show_commands,
+        cmd_run: AtomicUsize::new(0),
         log,
+    });
+
+    shared.log.event_file(Event::Listen {
+        bind: listen.to_string(),
+        origen: cfg.origin_display(),
+        max: cfg.max_connections,
     });
 
     accept_loop(&cfg, listener, &shared, listen)
@@ -298,7 +322,7 @@ fn accept_loop(
     let inicio = Instant::now();
     loop {
         if STOP.load(Ordering::SeqCst) {
-            println!("\n[rosh_tunnel] interrumpido");
+            shared.log.say("interrumpido");
             // Espera acotada a que los hilos de conexión maten sus comandos:
             // salir de golpe los dejaba huérfanos (carrera con el exit).
             let limite = Instant::now() + Duration::from_secs(3);
@@ -306,37 +330,28 @@ fn accept_loop(
                 thread::sleep(POLL);
             }
             let en_curso = shared.active.load(Ordering::SeqCst);
-            if en_curso > 0 {
-                shared.log.event(
-                    "local",
-                    "",
-                    "apagado-forzado",
-                    &format!("conexiones_sin_cerrar={en_curso}"),
-                );
-            }
+            shared.log.event(Event::Shutdown {
+                conexiones_sin_cerrar: en_curso,
+            });
             return 130;
         }
 
         match listener.accept() {
             Ok((stream, peer)) => {
                 if !cfg.origin.contains(peer.ip()) {
-                    shared.log.event(
-                        &peer.to_string(),
-                        "",
-                        "rechazo",
-                        "motivo=\"origen no permitido\"",
-                    );
+                    shared.log.event(Event::Reject {
+                        peer: peer.to_string(),
+                        motivo: "origen_no_permitido",
+                    });
                     continue;
                 }
                 let activas = shared.active.fetch_add(1, Ordering::SeqCst);
                 if activas >= cfg.max_connections {
                     shared.active.fetch_sub(1, Ordering::SeqCst);
-                    shared.log.event(
-                        &peer.to_string(),
-                        "",
-                        "rechazo",
-                        "motivo=\"max-connections alcanzado\"",
-                    );
+                    shared.log.event(Event::Reject {
+                        peer: peer.to_string(),
+                        motivo: "max_conexiones",
+                    });
                     continue;
                 }
                 let estado = Arc::clone(shared);
@@ -348,27 +363,25 @@ fn accept_loop(
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => {
-                shared.log.event(
-                    &listen.to_string(),
-                    "",
-                    "accept-error",
-                    &format!("err=\"{}\"", sanear(&e.to_string())),
-                );
+                shared.log.event(Event::Error {
+                    peer: listen.to_string(),
+                    msg: e.to_string(),
+                });
             }
         }
 
         if !shared.enrolled.load(Ordering::SeqCst) && inicio.elapsed() >= cfg.enroll_timeout {
-            println!(
-                "[rosh_tunnel] nadie se conectó en {}s: cierro",
+            shared.log.say(&format!(
+                "nadie se conectó en {}s: cierro",
                 cfg.enroll_timeout.as_secs()
-            );
+            ));
             return 1;
         }
         if let Some(idle) = cfg.idle_timeout {
             if shared.enrolled.load(Ordering::SeqCst) && shared.active.load(Ordering::SeqCst) == 0 {
                 let ultima = *shared.last_activity.lock().unwrap();
                 if ultima.elapsed() >= idle {
-                    println!("[rosh_tunnel] sin actividad: cierro");
+                    shared.log.say("sin actividad: cierro");
                     return 0;
                 }
             }
@@ -380,9 +393,7 @@ fn accept_loop(
 fn handle(shared: &Shared, stream: TcpStream, peer: SocketAddr) {
     let src = peer.to_string();
     if let Err(e) = serve(shared, stream, peer) {
-        shared
-            .log
-            .event(&src, "", "error", &format!("msg=\"{}\"", sanear(&e)));
+        shared.log.event(Event::Error { peer: src, msg: e });
     }
 }
 
@@ -431,7 +442,7 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
     };
     let secret = codec::random_32()?;
 
-    let mut chan = Channel::new(stream, transport);
+    let mut chan = Channel::new(stream, transport, shared.compress_level);
     chan.set_read_timeout(POLL)?;
     if let Err(e) = chan.write(&Frame::Welcome { client_id, secret }) {
         if es_token {
@@ -451,80 +462,77 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
         return Err("credencial rechazada".to_string());
     }
 
-    let src = peer.to_string();
     let client = codec::hex_encode(&client_id);
     let modo = if es_token { "token" } else { "ticket" };
     shared.enrolled.store(true, Ordering::SeqCst);
     shared.touch();
-    shared
-        .log
-        .event(&src, &client, "enrolado", &format!("modo={modo}"));
-    if shared.show_commands {
-        println!(
-            "[rosh_tunnel] cliente {} desde {src} ({modo})",
-            corto(&client)
-        );
-    }
+    shared.log.event(Event::Enroll {
+        client: client.clone(),
+        peer: peer.to_string(),
+        modo,
+    });
 
     loop {
         match chan.try_read() {
-            Ok(Some(Frame::Exec(cmd))) => run_command(shared, &mut chan, &cmd, &src, &client)?,
+            Ok(Some(Frame::Exec(cmd))) => run_command(shared, &mut chan, &cmd, &client)?,
             // Tramas de stdin entre comandos: no hay proceso al que dárselas.
             Ok(Some(Frame::Stdin(_))) | Ok(Some(Frame::StdinEof)) => {}
             Ok(Some(otra)) => return Err(format!("trama inesperada del cliente: {otra:?}")),
             Ok(None) => {}
             Err(e) if e == net::CLOSED => {
-                shared
-                    .log
-                    .event(&src, &client, "fin-conexion", "motivo=cliente");
+                shared.log.event(Event::Close {
+                    client: client.clone(),
+                    motivo: "cliente",
+                });
                 return Ok(());
             }
             Err(e) => return Err(e),
         }
         if STOP.load(Ordering::SeqCst) {
-            shared
-                .log
-                .event(&src, &client, "fin-conexion", "motivo=stop");
+            shared.log.event(Event::Close {
+                client: client.clone(),
+                motivo: "stop",
+            });
             return Ok(());
         }
     }
 }
 
-fn run_command(
-    shared: &Shared,
-    chan: &mut Channel,
-    cmd: &str,
-    src: &str,
-    client: &str,
-) -> Result<(), String> {
+fn run_command(shared: &Shared, chan: &mut Channel, cmd: &str, client: &str) -> Result<(), String> {
     let cmd = cmd.trim_end_matches('\n');
     if cmd.trim().is_empty() {
         chan.write(&Frame::Error("comando vacío".to_string()))?;
         return Ok(());
     }
 
+    let run = shared.next_run();
+    // Archivo: siempre el registro `start` (con el `cmd=` al final).
+    // Consola: el `$ cmd` sólo con --show-commands; el archivo lo lleva
+    // siempre, aunque alguien calló la consola.
+    shared.log.event_file(Event::Start {
+        client: client.to_string(),
+        run,
+        cmd: cmd.to_string(),
+    });
     if shared.show_commands {
-        println!(
-            "[rosh_tunnel] EXEC client={} cmd=\"{}\"",
-            corto(client),
-            sanear(cmd)
-        );
+        shared.log.event_console(Event::Start {
+            client: client.to_string(),
+            run,
+            cmd: cmd.to_string(),
+        });
     }
-    shared
-        .log
-        .event(src, client, "start", &format!("cmd=\"{}\"", sanear(cmd)));
     let inicio = Instant::now();
 
     let mut child = match shared.landlock.spawn(cmd, client, &shared.env) {
         Ok(c) => c,
         Err(e) => {
             let _ = chan.write(&Frame::Error(e.clone()));
-            shared.log.event(
-                src,
-                client,
-                "end",
-                &format!("cmd=\"{}\" | exit=-1 | dur=0ms", sanear(cmd)),
-            );
+            shared.log.event(Event::End {
+                client: client.to_string(),
+                run,
+                exit: -1,
+                dur: Duration::ZERO,
+            });
             return Ok(());
         }
     };
@@ -686,32 +694,26 @@ fn run_command(
         }
     }
 
-    let dur = inicio.elapsed().as_millis();
+    let dur = inicio.elapsed();
     if let Some(msg) = falla {
         let _ = chan.write(&Frame::Error(msg.clone()));
-        shared.log.event(
-            src,
-            client,
-            "end",
-            &format!("cmd=\"{}\" | exit=-1 | dur={dur}ms", sanear(cmd)),
-        );
+        shared.log.event(Event::End {
+            client: client.to_string(),
+            run,
+            exit: -1,
+            dur,
+        });
         return Err(msg);
     }
 
     let code = exec::exit_code(st);
     let _ = chan.write(&Frame::Exit(code));
-    shared.log.event(
-        src,
-        client,
-        "end",
-        &format!("cmd=\"{}\" | exit={code} | dur={dur}ms", sanear(cmd)),
-    );
-    if shared.show_commands {
-        println!(
-            "[rosh_tunnel] EXIT client={} code={code} dur={dur}ms",
-            corto(client)
-        );
-    }
+    shared.log.event(Event::End {
+        client: client.to_string(),
+        run,
+        exit: code,
+        dur,
+    });
     shared.touch();
     Ok(())
 }
@@ -729,7 +731,7 @@ fn pump_reader<R: Read + Send + 'static>(
             Some(r) => r,
             None => return,
         };
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; net::BLOCK];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -802,10 +804,6 @@ fn imprimir_banner(listen: &SocketAddr, cfg: &ServerConfig, token: &str) {
     println!("  rosh_tunnel --client --endpoint {listen} --token-file <archivo> -- \"df -h\"");
     println!("Ctrl+C para cortar.");
     println!();
-}
-
-fn corto(hex: &str) -> &str {
-    &hex[..hex.len().min(8)]
 }
 
 impl ServerConfig {

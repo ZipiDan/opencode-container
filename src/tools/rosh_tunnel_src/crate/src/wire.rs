@@ -5,9 +5,18 @@
 //! Noise en modo transporte, así que el formato es mínimo: 1 byte de tipo y
 //! el payload.
 
-/// Tope de payload por trama. Los buffers de lectura usan este tamaño, así
-/// que un peer malicioso no puede forzar reservas grandes.
-pub const MAX_PAYLOAD: usize = 32 * 1024;
+/// Tope de payload por trama.
+///
+/// Es el techo real del transporte de Noise: un mensaje son 65 535 bytes de
+/// ciphertext, menos los 16 del tag Poly1305, menos el byte de tipo de trama.
+/// Los buffers de lectura usan este tamaño, así que un peer malicioso no puede
+/// forzar reservas grandes.
+pub const MAX_PAYLOAD: usize = 65_518;
+
+/// Un mensaje de transporte de Noise no pasa de 2^16−1 bytes.
+pub const MAX_NOISE_MESSAGE: usize = 65_535;
+/// Tag de ChaCha20-Poly1305.
+pub const AEAD_TAG: usize = 16;
 
 pub const T_EXEC: u8 = 1;
 pub const T_STDIN: u8 = 2;
@@ -17,6 +26,12 @@ pub const T_STDERR: u8 = 5;
 pub const T_EXIT: u8 = 6;
 pub const T_ERROR: u8 = 7;
 pub const T_WELCOME: u8 = 8;
+/// Igual que las anteriores, con el payload comprimido con zstd. El flag vive
+/// en el tipo de trama: el receptor sabe si tiene que descomprimir sin mirar
+/// el contenido.
+pub const T_STDIN_Z: u8 = 9;
+pub const T_STDOUT_Z: u8 = 10;
+pub const T_STDERR_Z: u8 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -26,6 +41,10 @@ pub enum Frame {
     StdinEof,
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    /// Mismo contenido que `Stdin`/`Stdout`/`Stderr`, comprimido con zstd.
+    StdinZ(Vec<u8>),
+    StdoutZ(Vec<u8>),
+    StderrZ(Vec<u8>),
     Exit(i32),
     Error(String),
     /// Emitido por el server como primer mensaje tras el handshake: identidad
@@ -34,6 +53,43 @@ pub enum Frame {
         client_id: [u8; 16],
         secret: [u8; 32],
     },
+}
+
+impl Frame {
+    /// Tipo de trama de datos, cruda o comprimida. `None` para las de control.
+    pub fn data_kind(&self) -> Option<u8> {
+        match self {
+            Frame::Stdin(_) => Some(T_STDIN),
+            Frame::Stdout(_) => Some(T_STDOUT),
+            Frame::Stderr(_) => Some(T_STDERR),
+            Frame::StdinZ(_) => Some(T_STDIN_Z),
+            Frame::StdoutZ(_) => Some(T_STDOUT_Z),
+            Frame::StderrZ(_) => Some(T_STDERR_Z),
+            _ => None,
+        }
+    }
+
+    /// Payload de una trama de datos, sin importar si está comprimido.
+    pub fn data(&self) -> Option<&[u8]> {
+        match self {
+            Frame::Stdin(d) | Frame::Stdout(d) | Frame::Stderr(d) => Some(d),
+            Frame::StdinZ(d) | Frame::StdoutZ(d) | Frame::StderrZ(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Arma una trama de datos con el tipo ya decidido.
+    pub fn with_data(kind: u8, payload: Vec<u8>) -> Frame {
+        match kind {
+            T_STDIN => Frame::Stdin(payload),
+            T_STDOUT => Frame::Stdout(payload),
+            T_STDERR => Frame::Stderr(payload),
+            T_STDIN_Z => Frame::StdinZ(payload),
+            T_STDOUT_Z => Frame::StdoutZ(payload),
+            T_STDERR_Z => Frame::StderrZ(payload),
+            _ => unreachable!("tipo de datos desconocido: {kind}"),
+        }
+    }
 }
 
 impl Frame {
@@ -60,6 +116,21 @@ impl Frame {
             Frame::Stderr(d) => {
                 check_len(d.len())?;
                 out.push(T_STDERR);
+                out.extend_from_slice(d);
+            }
+            Frame::StdinZ(d) => {
+                check_len(d.len())?;
+                out.push(T_STDIN_Z);
+                out.extend_from_slice(d);
+            }
+            Frame::StdoutZ(d) => {
+                check_len(d.len())?;
+                out.push(T_STDOUT_Z);
+                out.extend_from_slice(d);
+            }
+            Frame::StderrZ(d) => {
+                check_len(d.len())?;
+                out.push(T_STDERR_Z);
                 out.extend_from_slice(d);
             }
             Frame::Exit(code) => {
@@ -89,6 +160,9 @@ impl Frame {
             T_STDIN_EOF => Ok(Frame::StdinEof),
             T_STDOUT => Ok(Frame::Stdout(payload.to_vec())),
             T_STDERR => Ok(Frame::Stderr(payload.to_vec())),
+            T_STDIN_Z => Ok(Frame::StdinZ(payload.to_vec())),
+            T_STDOUT_Z => Ok(Frame::StdoutZ(payload.to_vec())),
+            T_STDERR_Z => Ok(Frame::StderrZ(payload.to_vec())),
             T_EXIT => {
                 if payload.len() != 4 {
                     return Err("EXIT con tamaño inválido".to_string());
@@ -152,9 +226,35 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_de_tramas_comprimidas() {
+        roundtrip(Frame::StdinZ(b"datos".to_vec()));
+        roundtrip(Frame::StdoutZ(b"salida".to_vec()));
+        roundtrip(Frame::StderrZ(b"error".to_vec()));
+    }
+
+    #[test]
+    fn tipo_de_datos_crudo_y_comprimido() {
+        assert_eq!(Frame::Stdout(Vec::new()).data_kind(), Some(T_STDOUT));
+        assert_eq!(Frame::StdoutZ(Vec::new()).data_kind(), Some(T_STDOUT_Z));
+        assert_eq!(Frame::Exit(0).data_kind(), None);
+        assert_eq!(
+            Frame::with_data(T_STDERR_Z, b"x".to_vec()),
+            Frame::StderrZ(b"x".to_vec())
+        );
+        assert_eq!(Frame::StdinZ(b"y".to_vec()).data(), Some(&b"y"[..]));
+    }
+
+    #[test]
     fn rechaza_trama_gigante() {
         let grande = vec![b'x'; MAX_PAYLOAD + 1];
         assert!(Frame::Stdout(grande).encode().is_err());
+    }
+
+    #[test]
+    fn max_payload_entra_en_un_mensaje_noise() {
+        // tipo (1) + payload + tag tiene que caber en el tope de Noise: si
+        // alguien sube MAX_PAYLOAD sin mirar, esto falla antes que el cable.
+        assert_eq!(1 + MAX_PAYLOAD + AEAD_TAG, MAX_NOISE_MESSAGE);
     }
 
     #[test]

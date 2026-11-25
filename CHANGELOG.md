@@ -66,10 +66,30 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `.tar.zst`/`.tar.gz`/`.tgz` o descomprime `.gz`/`.zst` a archivo único, con
   diálogo de Zona 1/2, sin sobrescribir (omite lo existente), rechazo de rutas
   con `..`/absolutas y progreso en segundo plano.
+- `file_tunnel` (ayuda): las teclas de letra se muestran en minúscula
+  (`Ctrl-z`, `Ctrl-g`, `Ctrl-d`, `Ctrl-h`, `F5 / c`, `F6 / m`), tanto en la
+  ayuda interna (`F1`/`h`) como en `--help`, igual que las acepta el programa.
+- `file_tunnel` (cola): al salir de la cola (`Tab` o `Esc`), la vista vuelve
+  siempre a pendientes.
+- `file_tunnel` (compresión): el nombre sugerido cuando el campo queda vacío es
+  `backup-AAAA-MM-DD.tar.zst` / `.tar.gz` (antes `respaldo-…`).
+- `file_tunnel` (arranque): sin rutas, las dos zonas abren la carpeta actual
+  (antes Zona 2 abría `$HOME`).
+- `file_tunnel` (cola): el título muestra también `[Del] quitar de la cola`, y
+  el alto de la zona sigue a la vista activa: si la vista queda vacía vuelve a
+  una línea aunque el historial conserve filas.
+- `file_tunnel` (cola): vistas de **pendientes** y **procesados** con `p`
+  (atajo en rojo en el título); lo comprimido deja de estar pendiente y pasa al
+  historial con `comprimido zstd/gzip` y hora, igual que copiados y movidos.
+  `F8` en pendientes es un procesamiento masivo: elimina del disco **todos** los
+  elementos pendientes, con confirmación que muestra elementos/archivos/bytes y
+  borrado en segundo plano; cada uno pasa al historial como `eliminado`. En
+  procesados `F8` no aplica (Del quita una entrada).
 
 ### Tests
 
-- `file_tunnel`: 86 tests unitarios + 17 de humo de UI con `TestBackend`
+- `file_tunnel`: 93 tests unitarios + 20 de humo de UI con `TestBackend` y 1
+de ayuda del CLI (`--help`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.
 - `cargo test` + `tests/e2e.sh` (regresión rosh) + `tests/e2e_port.sh` (puerto:

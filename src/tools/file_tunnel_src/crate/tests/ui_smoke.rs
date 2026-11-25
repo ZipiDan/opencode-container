@@ -110,7 +110,7 @@ fn la_cola_crece_con_los_elementos() {
     press(&mut app, KeyCode::Enter);
 
     let screen = render(&app, 100, 30);
-    assert!(screen.contains("Cola · 2"));
+    assert!(screen.contains("Cola · pendientes · 2"));
 }
 
 #[test]
@@ -220,11 +220,81 @@ fn la_ayuda_se_abre_con_f1_y_se_cierra_con_esc() {
 fn la_ayuda_documenta_tab_o_y_h() {
     let (_dir, mut app) = setup(1);
     press(&mut app, KeyCode::Char('h'));
-    let screen = render(&app, 110, 34);
+    let screen = render(&app, 120, 40);
     assert!(screen.contains("Zona 1 ↔ Zona 2"));
     assert!(screen.contains("ir a la cola"));
     assert!(screen.contains("maximizar / restaurar"));
     assert!(screen.contains("h / F1"));
+    for key in ["Ctrl-z", "Ctrl-g", "Ctrl-d", "Ctrl-h", "F5 / c", "F6 / m"] {
+        assert!(screen.contains(key), "falta {key} en la ayuda");
+    }
+    for key in ["Ctrl-Z", "Ctrl-G", "Ctrl-D", "Ctrl-H", "F5 / C", "F6 / M"] {
+        assert!(!screen.contains(key), "sobra {key} en la ayuda");
+    }
+}
+
+#[test]
+fn la_cola_cambia_entre_pendientes_y_procesados() {
+    let (_dir, mut app) = setup(2);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+
+    press(&mut app, KeyCode::Char('o')); // foco en la cola
+    let pendientes = render(&app, 110, 30);
+    assert!(pendientes.contains("Cola · pendientes"));
+    assert!(pendientes.contains("[p] procesados"));
+    assert!(pendientes.contains("[F8] eliminar archivos"));
+    assert!(pendientes.contains("[Del] quitar de la cola"));
+
+    press(&mut app, KeyCode::Char('p'));
+    let procesados = render(&app, 110, 30);
+    assert!(procesados.contains("Cola · procesados"));
+    assert!(procesados.contains("No hay procesados"));
+    assert!(procesados.contains("[Del] quitar de la cola"));
+}
+
+#[test]
+fn la_cola_se_achica_cuando_la_vista_queda_vacia() {
+    let (_dir, mut app) = setup(1);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::F(5));
+    for _ in 0..200 {
+        app.tick();
+        if app.transfer.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Queda el historial (1), pero la vista de pendientes está vacía: la cola
+    // debe volver a una sola línea útil.
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.visible_count(), 0);
+
+    let screen = render(&app, 100, 30);
+    let y = screen
+        .lines()
+        .position(|line| line.contains("╭ Cola"))
+        .expect("sin borde de la cola");
+    assert_eq!(y, 24, "la cola vacía debe volver al alto mínimo:\n{screen}");
+}
+
+#[test]
+fn f8_en_pendientes_muestra_la_cantidad_a_eliminar() {
+    let (_dir, mut app) = setup(2);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::F(8));
+
+    let screen = render(&app, 110, 30);
+    assert!(screen.contains("Eliminar archivos"));
+    assert!(screen.contains("TODOS los elementos pendientes"));
+    assert!(screen.contains("2 elementos · 2 archivos"));
+    assert!(screen.contains("no se puede deshacer"));
 }
 
 #[test]
@@ -242,6 +312,9 @@ fn la_cola_muestra_la_hora_de_fin() {
     }
     assert!(app.queue[0].finished_at.is_some());
 
+    // Lo terminado vive en la vista de procesados.
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Char('p'));
     let screen = render(&app, 110, 30);
     assert!(screen.contains("Terminado"));
     let ahora = file_tunnel_core::fs::time::format_mtime(std::time::SystemTime::now());
@@ -263,7 +336,7 @@ fn el_dialogo_de_compresion_muestra_nombre_y_zonas() {
     assert!(screen.contains("Nombre del archivo"));
     assert!(screen.contains("Zona 1"));
     assert!(screen.contains("Zona 2"));
-    assert!(screen.contains("Se creará: respaldo-"));
+    assert!(screen.contains("Se creará: backup-"));
 
     press(&mut app, KeyCode::Enter); // el foco pasa a la zona
     let screen = render(&app, 110, 34);
@@ -279,7 +352,7 @@ fn el_dialogo_de_compresion_cambia_de_formato() {
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
     let screen = render(&app, 110, 34);
     assert!(screen.contains("Comprimir cola (gzip)"));
-    assert!(screen.contains("Se creará: respaldo-"));
+    assert!(screen.contains("Se creará: backup-"));
     assert!(screen.contains("Zona 1"));
 }
 

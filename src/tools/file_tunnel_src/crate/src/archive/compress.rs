@@ -80,8 +80,8 @@ pub fn output_name(input: &str, format: Format) -> String {
 
 pub fn default_name(format: Format) -> String {
     let now = crate::fs::time::format_mtime(SystemTime::now());
-    let date = now.get(0..10).unwrap_or("respaldo");
-    format!("respaldo-{date}{}", format.suffix())
+    let date = now.get(0..10).unwrap_or("backup");
+    format!("backup-{date}{}", format.suffix())
 }
 
 pub fn spawn(job: Job) -> Handle {
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(output_name("copia", Format::Gzip), "copia.tar.gz");
         assert_eq!(output_name("copia.tar.gz", Format::Gzip), "copia.tar.gz");
         assert_eq!(output_name("  ", Format::Gzip), default_name(Format::Gzip));
-        assert!(default_name(Format::Zstd).starts_with("respaldo-"));
+        assert!(default_name(Format::Zstd).starts_with("backup-"));
         assert!(default_name(Format::Zstd).ends_with(Format::Zstd.suffix()));
         assert!(default_name(Format::Gzip).ends_with(Format::Gzip.suffix()));
     }

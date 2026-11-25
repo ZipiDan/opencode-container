@@ -14,7 +14,7 @@ use ratatui::widgets::{Gauge, Paragraph};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, CompressionRun, DecompressionRun, TransferRun};
+use crate::app::{App, CompressionRun, DecompressionRun, DeletionRun, TransferRun};
 use crate::format::{format_eta, format_rate, sanitize};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -47,6 +47,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .ratio(run.ratio())
             .label(Span::raw(decompression_text(run)))
             .gauge_style(Style::default().fg(Color::Magenta))
+            .use_unicode(true);
+        frame.render_widget(gauge, inner);
+        return;
+    }
+
+    if let Some(run) = &app.deletion {
+        let gauge = Gauge::default()
+            .ratio(run.ratio())
+            .label(Span::raw(deletion_text(run)))
+            .gauge_style(Style::default().fg(Color::Red))
             .use_unicode(true);
         frame.render_widget(gauge, inner);
         return;
@@ -108,6 +118,14 @@ fn decompression_text(run: &DecompressionRun) -> String {
     }
     if !run.source_name.is_empty() {
         text.push_str(&format!("  · {}", sanitize(&run.source_name)));
+    }
+    text
+}
+
+fn deletion_text(run: &DeletionRun) -> String {
+    let mut text = format!("Eliminando {}/{} elementos", run.done, run.total);
+    if !run.current.is_empty() {
+        text.push_str(&format!("  · {}", sanitize(&run.current)));
     }
     text
 }

@@ -14,7 +14,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
 
 use super::{title_style, zone_block};
-use crate::app::{App, Focus, JobState, QueueItem};
+use crate::app::{App, Focus, JobState, QueueItem, QueueView};
 use crate::format::format_bytes;
 use crate::fs::time::format_mtime;
 
@@ -28,11 +28,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.queue.is_empty() {
-        let hint = Paragraph::new("Cola vacía · Enter agrega · F5 copia · F6 mueve")
+    let visible = app.visible_queue_indices();
+    if visible.is_empty() {
+        let hint = match app.queue_view {
+            QueueView::Pending => "No hay pendientes · Enter agrega · F5 copia · F6 mueve",
+            QueueView::Processed => "No hay procesados · p vuelve a pendientes",
+        };
+        let paragraph = Paragraph::new(hint)
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(hint, inner);
+        frame.render_widget(paragraph, inner);
         return;
     }
 
@@ -50,13 +55,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<Row> = app
-        .queue
+    let rows: Vec<Row> = visible
         .iter()
         .enumerate()
-        .map(|(index, item)| {
+        .map(|(position, &index)| {
+            let item = &app.queue[index];
             Row::new(vec![
-                Cell::from((index + 1).to_string()),
+                Cell::from((position + 1).to_string()),
                 Cell::from(crate::format::sanitize(&item.source.display().to_string())),
                 Cell::from(crate::format::sanitize(&item.target.display().to_string())),
                 Cell::from(format_bytes(item.size)),
@@ -76,7 +81,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     ];
 
     let mut state = TableState::default().with_selected(if app.focus == Focus::Queue {
-        Some(app.queue_cursor.min(app.queue.len() - 1))
+        Some(app.queue_cursor.min(visible.len() - 1))
     } else {
         None
     });
@@ -89,31 +94,51 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn queue_title(app: &App) -> Line<'static> {
+    let focused = app.focus == Focus::Queue;
     let mut spans = vec![Span::styled(
         format!(
-            " Cola · {} · {} ",
-            app.queue.len(),
-            format_bytes(app.queue_bytes())
+            " Cola · {} · {} · {} ",
+            app.queue_view.label(),
+            app.visible_count(),
+            format_bytes(app.visible_bytes())
         ),
-        title_style(app.focus == Focus::Queue),
+        title_style(focused),
     )];
 
-    // "o" en rojo: es el atajo, no parte del nombre de la zona.
-    let action = match (app.focus, app.is_maximized(Focus::Queue)) {
-        (Focus::Queue, true) => "restaurar",
-        (Focus::Queue, false) => "maximizar",
+    // "o" y "p" en rojo: son atajos, no parte del nombre de la zona.
+    let action = match (focused, app.is_maximized(Focus::Queue)) {
+        (true, true) => "restaurar",
+        (true, false) => "maximizar",
         _ => "ir a la cola",
     };
+    push_shortcut(&mut spans, "o", action);
+    if focused {
+        let other = match app.queue_view {
+            QueueView::Pending => "procesados",
+            QueueView::Processed => "pendientes",
+        };
+        push_shortcut(&mut spans, "p", other);
+        if app.queue_view == QueueView::Pending {
+            spans.push(Span::styled(
+                " [F8] eliminar archivos",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        push_shortcut(&mut spans, "Del", "quitar de la cola");
+    }
+    Line::from(spans)
+}
+
+fn push_shortcut(spans: &mut Vec<Span<'static>>, key: &str, action: &str) {
     spans.push(Span::styled(" [", Style::default().fg(Color::DarkGray)));
     spans.push(Span::styled(
-        "o",
+        key.to_string(),
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     ));
     spans.push(Span::styled(
-        format!("] {action} "),
+        format!("] {action}"),
         Style::default().fg(Color::DarkGray),
     ));
-    Line::from(spans)
 }
 
 fn state_cell(item: &QueueItem) -> Cell<'static> {
@@ -125,5 +150,5 @@ fn state_cell(item: &QueueItem) -> Cell<'static> {
         JobState::Failed => Color::Red,
         JobState::Cancelled => Color::Magenta,
     };
-    Cell::from(item.state.label()).style(Style::default().fg(color))
+    Cell::from(item.status_label()).style(Style::default().fg(color))
 }

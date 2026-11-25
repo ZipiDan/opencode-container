@@ -90,11 +90,12 @@ fn parse_size(value: &str) -> Result<(u16, u16), String> {
     Ok((width, height))
 }
 
-/// Configuración de arranque sin argumentos: carpeta actual y `$HOME`.
+/// Configuración de arranque sin argumentos: la carpeta actual en las dos zonas.
 pub fn default_config() -> Config {
+    let cwd = current_dir();
     Config {
-        left: current_dir(),
-        right: home_dir(),
+        left: cwd.clone(),
+        right: cwd,
         verify: false,
         show_hidden: false,
     }
@@ -102,12 +103,6 @@ pub fn default_config() -> Config {
 
 fn current_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(current_dir)
 }
 
 pub fn print_help() {
@@ -119,7 +114,7 @@ pub fn print_help() {
     println!("USO:");
     println!("  file_tunnel [ZONA1] [ZONA2]");
     println!();
-    println!("  Sin rutas: Zona 1 = directorio actual, Zona 2 = $HOME.");
+    println!("  Sin rutas: Zona 1 y Zona 2 = directorio actual.");
     println!();
     println!("OPCIONES:");
     println!("  --verify          Verifica SHA-256 después de copiar o mover");
@@ -135,17 +130,18 @@ pub fn print_help() {
     println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
     println!("  o                        ir a la cola; de nuevo maximiza / restaura");
     println!("  z                        maximiza / restaura la zona activa");
-    println!("  Ctrl-Z                   comprime la cola pendiente en .tar.zst");
-    println!("  Ctrl-G                   comprime la cola pendiente en .tar.gz");
-    println!("  Ctrl-D                   descomprime el archivo bajo el cursor");
+    println!("  Ctrl-z                   comprime la cola pendiente en .tar.zst");
+    println!("  Ctrl-g                   comprime la cola pendiente en .tar.gz");
+    println!("  Ctrl-d                   descomprime el archivo bajo el cursor");
     println!("  Enter                    agrega el elemento a la cola");
     println!("  Insert                   agrega o quita de la cola");
     println!("  Del                      quita de la cola (con foco en la cola)");
-    println!("  F5 / C                   copia la cola (o el elemento actual)");
-    println!("  F6 / M                   mueve la cola (o el elemento actual)");
+    println!("  p                        cola: alterna pendientes / procesados");
+    println!("  F5 / c                   copia la cola (o el elemento actual)");
+    println!("  F6 / m                   mueve la cola (o el elemento actual)");
     println!("  F7                       crea carpeta");
-    println!("  F8                       borra el elemento actual (pide confirmación)");
-    println!("  Ctrl-H                   muestra u oculta archivos ocultos");
+    println!("  F8                       elimina archivos (el del panel o TODA la cola pendiente)");
+    println!("  Ctrl-h                   muestra u oculta archivos ocultos");
     println!("  Esc                      cancela la transferencia o sale de la cola");
     println!("  F10 / q                  sale");
 }
@@ -156,6 +152,18 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sin_rutas_ambas_zonas_son_la_carpeta_actual() {
+        match parse(&[]).unwrap() {
+            Action::Run(config) => {
+                assert_eq!(config.left, current_dir());
+                assert_eq!(config.right, current_dir());
+                assert_eq!(config.left, config.right);
+            }
+            _ => panic!("esperaba Run"),
+        }
     }
 
     #[test]

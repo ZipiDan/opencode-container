@@ -17,10 +17,15 @@ name = "file_tunnel"
 path = "src/main.rs"
 
 [dependencies]
+# gzip en Rust puro (miniz_oxide), sin libz del sistema.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 ratatui = "0.30"
 sha2 = "0.10"
+tar = "0.4"
 unicode-width = "0.2"
+# Encoder zstd (C vendorizado en zstd-sys), igual que en los túneles.
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
 
 [dev-dependencies]
 tempfile = "3"

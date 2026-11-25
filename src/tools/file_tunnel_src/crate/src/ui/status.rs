@@ -14,7 +14,7 @@ use ratatui::widgets::{Gauge, Paragraph};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, TransferRun};
+use crate::app::{App, CompressionRun, DecompressionRun, TransferRun};
 use crate::format::{format_eta, format_rate, sanitize};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -27,6 +27,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .ratio(run.ratio())
             .label(Span::raw(status_text(run)))
             .gauge_style(Style::default().fg(Color::Green))
+            .use_unicode(true);
+        frame.render_widget(gauge, inner);
+        return;
+    }
+
+    if let Some(run) = &app.compression {
+        let gauge = Gauge::default()
+            .ratio(run.ratio())
+            .label(Span::raw(compression_text(run)))
+            .gauge_style(Style::default().fg(Color::Blue))
+            .use_unicode(true);
+        frame.render_widget(gauge, inner);
+        return;
+    }
+
+    if let Some(run) = &app.decompression {
+        let gauge = Gauge::default()
+            .ratio(run.ratio())
+            .label(Span::raw(decompression_text(run)))
+            .gauge_style(Style::default().fg(Color::Magenta))
             .use_unicode(true);
         frame.render_widget(gauge, inner);
         return;
@@ -46,7 +66,7 @@ fn status_text(run: &TransferRun) -> String {
         "{} {:>5.1}%  {}  {}/{} archivos",
         run.mode.verb(),
         run.ratio() * 100.0,
-        format_rate(run.speed_bps),
+        format_rate(run.speed.bps),
         run.done_files,
         run.total_files
     );
@@ -59,6 +79,39 @@ fn status_text(run: &TransferRun) -> String {
     text
 }
 
+fn compression_text(run: &CompressionRun) -> String {
+    let mut text = format!(
+        "Comprimiendo {:>5.1}%  {}  {}/{} archivos",
+        run.ratio() * 100.0,
+        format_rate(run.speed.bps),
+        run.files_done,
+        run.files_total
+    );
+    if let Some(eta) = run.eta() {
+        text.push_str(&format!("  ETA {}", format_eta(eta)));
+    }
+    if !run.current_name.is_empty() {
+        text.push_str(&format!("  · {}", sanitize(&run.current_name)));
+    }
+    text
+}
+
+fn decompression_text(run: &DecompressionRun) -> String {
+    let mut text = format!(
+        "Descomprimiendo {:>5.1}%  {}  {} archivos",
+        run.ratio() * 100.0,
+        format_rate(run.speed.bps),
+        run.files
+    );
+    if let Some(eta) = run.eta() {
+        text.push_str(&format!("  ETA {}", format_eta(eta)));
+    }
+    if !run.source_name.is_empty() {
+        text.push_str(&format!("  · {}", sanitize(&run.source_name)));
+    }
+    text
+}
+
 fn idle_text(app: &App) -> String {
     if let Some(message) = app.message_text() {
         return message.to_string();
@@ -67,8 +120,8 @@ fn idle_text(app: &App) -> String {
         return summary.clone();
     }
     format!(
-        "Inactivo · {} en cola · Enter agrega · F5 copia · F6 mueve · o cola · h ayuda",
-        app.queue.len()
+        "Inactivo · {} pendientes · Enter agrega · F5 copia · F6 mueve · o cola · h ayuda",
+        app.pending_count()
     )
 }
 
@@ -92,7 +145,7 @@ mod tests {
         let handle = transfer::spawn(jobs, false);
         let mut run = TransferRun::new(handle, Mode::Copy, 1_200_000_000, 12, vec![1_200_000_000]);
         run.done_bytes = 512_400_000;
-        run.speed_bps = 118_000_000.0;
+        run.speed.bps = 118_000_000.0;
         run.done_files = 3;
         run.current_name = "video.mp4".to_string();
 

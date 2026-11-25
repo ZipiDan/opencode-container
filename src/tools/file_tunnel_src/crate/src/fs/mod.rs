@@ -8,10 +8,13 @@
 //! conjunto de operaciones; la UI no distingue cuál está activo.
 
 pub mod copy;
+pub mod owner;
 pub mod time;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub use copy::{copy_path, move_path, CopyReport, Options};
@@ -34,7 +37,16 @@ pub struct Entry {
     pub path: PathBuf,
     pub kind: EntryKind,
     pub size: Option<u64>,
+    /// `YYYY-MM-DD HH:MM`, para las vistas normales.
     pub modified: Option<String>,
+    /// `YYYY-MM-DD HH:MM:SS`, para el panel maximizado.
+    pub modified_full: Option<String>,
+    /// `-rw-r--r--`, `drwxr-xr-x`, `lrwxrwxrwx`, …
+    pub permissions: Option<String>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    /// Destino del enlace, sólo para symlinks.
+    pub link_target: Option<String>,
 }
 
 /// Lista una carpeta ordenada: primero carpetas, después archivos, symlinks y
@@ -44,6 +56,9 @@ pub struct Entry {
 /// `PathBuf` original.
 pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
+    // Cache por listado: un mismo dueño no se resuelve dos veces por carpeta.
+    let mut users: HashMap<u32, Option<String>> = HashMap::new();
+    let mut groups: HashMap<u32, Option<String>> = HashMap::new();
     for dirent in fs::read_dir(dir)? {
         let dirent = dirent?;
         let raw_name = dirent.file_name().to_string_lossy().into_owned();
@@ -71,6 +86,34 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             .as_ref()
             .and_then(|m| m.modified().ok())
             .map(time::format_mtime);
+        let modified_full = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(time::format_mtime_seconds);
+        let permissions = meta.as_ref().map(|m| format_permissions(m.mode(), kind));
+        let (owner, group) = match &meta {
+            Some(meta) => {
+                let uid = meta.uid();
+                let gid = meta.gid();
+                let owner = users
+                    .entry(uid)
+                    .or_insert_with(|| owner::user_name(uid).or_else(|| Some(uid.to_string())))
+                    .clone();
+                let group = groups
+                    .entry(gid)
+                    .or_insert_with(|| owner::group_name(gid).or_else(|| Some(gid.to_string())))
+                    .clone();
+                (owner, group)
+            }
+            None => (None, None),
+        };
+        let link_target = if kind == EntryKind::Symlink {
+            fs::read_link(dirent.path())
+                .ok()
+                .map(|target| sanitize(&target.display().to_string()))
+        } else {
+            None
+        };
 
         entries.push(Entry {
             name: sanitize(&raw_name),
@@ -78,6 +121,11 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             kind,
             size,
             modified,
+            modified_full,
+            permissions,
+            owner,
+            group,
+            link_target,
         });
     }
 
@@ -87,6 +135,41 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)
+}
+
+/// Permisos en formato `ls -l`, con setuid/setgid/sticky.
+pub fn format_permissions(mode: u32, kind: EntryKind) -> String {
+    let file_type = match kind {
+        EntryKind::Dir => 'd',
+        EntryKind::Symlink => 'l',
+        EntryKind::File => '-',
+        // La fila `..` también es una carpeta, aunque no tenga metadatos.
+        EntryKind::Parent => 'd',
+        EntryKind::Other => '?',
+    };
+    let mut out = String::with_capacity(10);
+    out.push(file_type);
+
+    let triplets = [
+        (0o400, 0o200, 0o100, 0o4000),
+        (0o040, 0o020, 0o010, 0o2000),
+        (0o004, 0o002, 0o001, 0o1000),
+    ];
+    for (position, (read, write, execute, special)) in triplets.iter().enumerate() {
+        out.push(if mode & read != 0 { 'r' } else { '-' });
+        out.push(if mode & write != 0 { 'w' } else { '-' });
+        let has_execute = mode & execute != 0;
+        let has_special = mode & special != 0;
+        out.push(match (has_execute, has_special) {
+            (true, true) if position == 2 => 't',
+            (true, true) => 's',
+            (false, true) if position == 2 => 'T',
+            (false, true) => 'S',
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    out
 }
 
 fn kind_rank(kind: EntryKind) -> u8 {
@@ -165,7 +248,7 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn touch(path: &Path, content: &[u8]) {
         let mut file = File::create(path).unwrap();
@@ -199,6 +282,37 @@ mod tests {
         let enlace = entries.iter().find(|e| e.name == "enlace").unwrap();
         assert_eq!(enlace.kind, EntryKind::Symlink);
         assert_eq!(enlace.size, None);
+    }
+
+    #[test]
+    fn permisos_en_formato_ls() {
+        assert_eq!(format_permissions(0o755, EntryKind::Dir), "drwxr-xr-x");
+        assert_eq!(format_permissions(0o640, EntryKind::File), "-rw-r-----");
+        assert_eq!(format_permissions(0o777, EntryKind::Symlink), "lrwxrwxrwx");
+        assert_eq!(format_permissions(0o4755, EntryKind::File), "-rwsr-xr-x");
+        assert_eq!(format_permissions(0o1777, EntryKind::Dir), "drwxrwxrwt");
+        assert_eq!(format_permissions(0o7000, EntryKind::File), "---S--S--T");
+    }
+
+    #[test]
+    fn lista_trae_atributos_extra() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clave.txt");
+        touch(&file, b"x");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("clave.txt", dir.path().join("enlace")).unwrap();
+
+        let entries = list_dir(dir.path(), false).unwrap();
+        let archivo = entries.iter().find(|e| e.name == "clave.txt").unwrap();
+        assert_eq!(archivo.permissions.as_deref(), Some("-rw-r-----"));
+        assert!(archivo.owner.is_some());
+        assert!(archivo.group.is_some());
+        assert!(archivo.modified_full.as_deref().unwrap().len() == 19);
+        assert_eq!(archivo.link_target, None);
+
+        let enlace = entries.iter().find(|e| e.name == "enlace").unwrap();
+        assert!(enlace.permissions.as_deref().unwrap().starts_with('l'));
+        assert_eq!(enlace.link_target.as_deref(), Some("clave.txt"));
     }
 
     #[test]

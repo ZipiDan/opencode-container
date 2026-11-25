@@ -16,10 +16,12 @@ use ratatui::Frame;
 use super::{title_style, zone_block};
 use crate::app::{App, Focus, JobState, QueueItem};
 use crate::format::format_bytes;
+use crate::fs::time::format_mtime;
 
 const INDEX_WIDTH: u16 = 3;
 const SIZE_WIDTH: u16 = 9;
 const STATE_WIDTH: u16 = 10;
+const FINISHED_WIDTH: u16 = 16;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let block = zone_block(queue_title(app), app.focus == Focus::Queue);
@@ -34,7 +36,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let header = Row::new(vec!["#", "Origen", "Destino", "Tamaño", "Estado"]).style(
+    let header = Row::new(vec![
+        "#",
+        "Origen",
+        "Destino",
+        "Tamaño",
+        "Estado",
+        "Terminado",
+    ])
+    .style(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
@@ -51,6 +61,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Cell::from(crate::format::sanitize(&item.target.display().to_string())),
                 Cell::from(format_bytes(item.size)),
                 state_cell(item),
+                Cell::from(item.finished_at.map(format_mtime).unwrap_or_default()),
             ])
         })
         .collect();
@@ -61,6 +72,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Constraint::Fill(2),
         Constraint::Length(SIZE_WIDTH),
         Constraint::Length(STATE_WIDTH),
+        Constraint::Length(FINISHED_WIDTH),
     ];
 
     let mut state = TableState::default().with_selected(if app.focus == Focus::Queue {

@@ -35,6 +35,28 @@ pub fn format_mtime(time: SystemTime) -> String {
     )
 }
 
+/// Igual que `format_mtime` pero con segundos, para la vista maximizada.
+pub fn format_mtime_seconds(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|delta| delta.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let timestamp: i64 = secs;
+    unsafe {
+        libc::localtime_r(&timestamp, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
 /// Fija atime y mtime. `follow = false` aplica al symlink mismo.
 pub fn set_mtime(path: &Path, time: SystemTime, follow: bool) -> io::Result<()> {
     let (secs, nanos) = match time.duration_since(UNIX_EPOCH) {

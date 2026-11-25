@@ -49,11 +49,27 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 - `file_tunnel` (UX): `Tab` sólo alterna Zona 1 ↔ Zona 2; la tecla `o` lleva a
   la cola y, con foco en ella, alterna maximizada/restaurada (el atajo `o` se
   pinta en rojo en el título); la cola vacía ocupa una sola línea y crece con
-  los elementos hasta el 20%; `h` abre la ayuda además de `F1` (y deja de usarse para subir de carpeta).
+  los elementos hasta el 20%; `z` maximiza y restaura la zona activa; `h` abre
+  la ayuda además de `F1` (y deja de usarse para subir de carpeta).
+- `file_tunnel` (cola): el procesado sigue en segundo plano mientras se agregan
+  elementos; lo pendiente arranca solo al terminar la tanda en curso y cada
+  fila muestra la fecha y hora de fin (columna `Terminado`).
+- `file_tunnel` (paneles): con un panel maximizado (`z`) y 96+ columnas se
+  muestran permisos `ls -l`, `dueño:grupo`, fecha con segundos y destino de los
+  symlinks.
+- `file_tunnel` (compresión): `Ctrl-Z` empaqueta los pendientes de la cola en un
+  `.tar.zst` (zstd 6) y `Ctrl-G` en `.tar.gz` (gzip 6 vía `flate2`/`miniz_oxide`,
+  Rust puro), con diálogo de nombre y Zona 1/2 (Enter alterna el foco, 1/2
+  elige), en segundo plano y con progreso; cancelación con Esc y escritura
+  atómica.
+- `file_tunnel` (descompresión): `Ctrl-D` sobre un archivo comprimido extrae
+  `.tar.zst`/`.tar.gz`/`.tgz` o descomprime `.gz`/`.zst` a archivo único, con
+  diálogo de Zona 1/2, sin sobrescribir (omite lo existente), rechazo de rutas
+  con `..`/absolutas y progreso en segundo plano.
 
 ### Tests
 
-- `file_tunnel`: 55 tests unitarios + 11 de humo de UI con `TestBackend`
+- `file_tunnel`: 86 tests unitarios + 17 de humo de UI con `TestBackend`
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.
 - `cargo test` + `tests/e2e.sh` (regresión rosh) + `tests/e2e_port.sh` (puerto:

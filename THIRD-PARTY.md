@@ -169,8 +169,16 @@ porque los binarios viajan en el repo y en la imagen.
   **typenum**, **crypto-common**, **block-buffer** — RustCrypto, MIT OR
   Apache-2.0.
 - **libc** — MIT OR Apache-2.0.
-- Las crates de build (`proc-macro2`, `quote`, `syn`) se ejecutan al compilar y
-  no forman parte del binario. `tempfile` es sólo `dev-dependency` (tests).
+- **tar** — MIT OR Apache-2.0. Cabeceras y lectura/escritura del archivo.
+- **flate2**, **miniz_oxide**, **crc32fast** y **adler2** — MIT OR Apache-2.0
+  (miniz_oxide también ofrece Zlib; se elige MIT). Compresión gzip en Rust puro,
+  sin libz del sistema.
+- **zstd** y **zstd-safe** (encoder C vendorizado en `zstd-sys`) —
+  **BSD-3-Clause** (Meta Platforms, Yann Collet, Alexandre Bury), la misma
+  combinación que ya viaja en los túneles. Texto en `LICENSES/BSD-3-Clause.txt`.
+- Las crates de build (`proc-macro2`, `quote`, `syn`, `cc`) se ejecutan al
+  compilar y no forman parte del binario. `tempfile` es sólo `dev-dependency`
+  (tests).
 - No se modifica ninguna: se enlazan sin cambios.
 
 ## Agradecimientos

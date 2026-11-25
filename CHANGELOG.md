@@ -13,6 +13,53 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
+## [Unreleased] — `port_tunnel` 0.1.0, `file_tunnel` 0.1.0 y núcleo `tunnel_core`
+
+### Added
+
+- **`port_tunnel` 0.1.0**: extensión genérica de `rosh_tunnel` sobre el mismo
+  núcleo. Modo **puerto** (bypass TCP simétrico, multiplexado con streams,
+  half-close y buffers acotados) y modo **exec** (`--exec` fijo en el server;
+  cada paquete del cliente lanza un proceso con el payload como un argumento
+  literal, sin shell). Token/ticket, Noise y compresión compartidos; dominio
+  criptográfico propio (`PTN1`).
+- **`file_tunnel` 0.1.0 (modo local)**: gestor de transferencia en dos paneles
+  (TUI con ratatui). Cabecera con las dos rutas, paneles con `../`, cola al 20%
+  del alto y barra de estado con porcentaje, MB/s, Mb/s y ETA. Origen y destino
+  se congelan al encolar; los conflictos se preguntan antes de arrancar
+  (sobrescribir/saltar/renombrar/aplicar a todos); copia a temporal `O_EXCL` +
+  rename; recursivo con permisos y mtime; symlinks recreados; mover con
+  `rename` y caída a copia+borrado; `--verify` SHA-256 opcional. La etapa
+  cliente-servidor reutilizará `tunnel_core` con dominio propio `FTN1`.
+- **`tunnel_core`**: `src/tools/tunnel_src/crate` pasa a un paquete con lib
+  compartida (`auth`, `net`, `ticket`, `compress`, `bindaddr`, `log`, `proc`,
+  `codec`, `wire`) y dos bins. `rosh_tunnel` conserva versión, CLI, tramas,
+  preamble, prologue y ruta de ticket.
+
+### Changed
+
+- Fuente de los túneles movida a `src/tools/tunnel_src/`; el binario nuevo se
+  publica en `src/tools/port_tunnel` y la imagen lo instala en
+  `/usr/local/bin/port_tunnel`.
+- `file_tunnel` vive en `src/tools/file_tunnel_src/crate`, se publica como
+  binario static-pie en `src/tools/file_tunnel` y la imagen lo instala en
+  `/usr/local/bin/file_tunnel`; `--install-tools` también lo copia al host.
+- `auth` y los límites de handshake salen del server de rosh y pasan al núcleo,
+  reutilizados por ambos binarios.
+- `file_tunnel` (UX): `Tab` sólo alterna Zona 1 ↔ Zona 2; la tecla `o` lleva a
+  la cola y, con foco en ella, alterna maximizada/restaurada (el atajo `o` se
+  pinta en rojo en el título); la cola vacía ocupa una sola línea y crece con
+  los elementos hasta el 20%; `h` abre la ayuda además de `F1` (y deja de usarse para subir de carpeta).
+
+### Tests
+
+- `file_tunnel`: 55 tests unitarios + 11 de humo de UI con `TestBackend`
+  (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
+  conflicto con renombrado y movimiento con `--verify`.
+- `cargo test` + `tests/e2e.sh` (regresión rosh) + `tests/e2e_port.sh` (puerto:
+  -L/-R/simétrico, 8 streams, 8 MiB, half-close, target caído, ticket; exec:
+  salida, exit, argv literal, stdin, NUL/largo, timeout, max-output, entorno).
+
 ## [5.0.0] — 2026-11-23 · `rosh_tunnel` 0.3.0: compresión por trama y transferencia
 
 > **Versión mayor**: la imagen suma dos piezas nuevas (`zstd` y `rosh_tunnel`) y

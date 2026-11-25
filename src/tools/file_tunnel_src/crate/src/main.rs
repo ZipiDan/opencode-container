@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+// SPDX-License-Identifier: MPL-2.0
+
+//! `file_tunnel` — gestor de transferencia de archivos en dos paneles.
+//!
+//! Etapa local: dos paneles sobre el filesystem, cola de selección y motor de
+//! copia/movimiento. La etapa cliente-servidor reutilizará `tunnel_core` con
+//! un backend remoto detrás del mismo estado de aplicación.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use file_tunnel_core::app::App;
+use file_tunnel_core::cli::{self, Action, Config};
+use file_tunnel_core::ui;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::Terminal;
+
+const TICK: Duration = Duration::from_millis(100);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let action = match cli::parse(&args) {
+        Ok(action) => action,
+        Err(message) => {
+            eprintln!("file_tunnel: {message}");
+            eprintln!("probá `file_tunnel --help`");
+            std::process::exit(2);
+        }
+    };
+
+    let code = match action {
+        Action::Help => {
+            cli::print_help();
+            0
+        }
+        Action::Version => {
+            println!("file_tunnel {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Action::Dump { width, height } => match dump_ui(width, height) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("file_tunnel: {err}");
+                2
+            }
+        },
+        Action::Run(config) => match run_tui(config) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("file_tunnel: {err}");
+                2
+            }
+        },
+    };
+    std::process::exit(code);
+}
+
+fn run_tui(config: Config) -> io::Result<()> {
+    let mut app = App::new(config)?;
+    let mut terminal = ratatui::try_init()?;
+    let result = event_loop(&mut terminal, &mut app);
+    let restore = ratatui::try_restore();
+    result.and(restore)
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.should_quit {
+        terminal.draw(|frame| ui::draw(frame, app))?;
+
+        if event::poll(TICK)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    app.handle_key(key);
+                }
+            }
+        }
+        app.tick();
+    }
+    Ok(())
+}
+
+/// Render sin terminal real: sirve para revisar la geometría y para los tests
+/// de humo (`file_tunnel --dump-ui 100x30`).
+fn dump_ui(width: u16, height: u16) -> io::Result<()> {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("el backend de test no falla");
+    let app = App::new(cli::default_config())?;
+    terminal
+        .draw(|frame| ui::draw(frame, &app))
+        .expect("el backend de test no falla");
+    let mut out = io::stdout();
+    writeln!(out, "{}", buffer_text(terminal.backend().buffer()))?;
+    Ok(())
+}
+
+fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}

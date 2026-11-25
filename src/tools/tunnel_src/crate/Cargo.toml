@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "tunnel_suite"
+version = "0.4.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Núcleo compartido y binarios rosh_tunnel/port_tunnel: canales autenticados por token de un solo uso"
+default-run = "rosh_tunnel"
+
+[lib]
+name = "tunnel_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rosh_tunnel"
+path = "src/bin/rosh_tunnel/main.rs"
+
+[[bin]]
+name = "port_tunnel"
+path = "src/bin/port_tunnel/main.rs"
+
+[dependencies]
+libc = "0.2"
+# Encoder zstd (C, vendorizado) y decoder puro Rust: el decoder es el que
+# procesa bytes del peer, así que se queda en Rust; el encoder sólo ve datos
+# propios.
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+ruzstd = { version = "0.7", default-features = false, features = ["std"] }
+# Sólo los primitivos que usamos (ChaChaPoly + SHA256 + curve25519): sin
+# AES-GCM ni BLAKE2, que snow trae por default y acá no hacen falta. Menos
+# código en el binario y menos superficie de licencias.
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-curve25519",
+    "use-getrandom",
+] }
+sha2 = "0.10"
+hkdf = "0.12"
+
+[profile.release]
+lto = true
+opt-level = "z"
+strip = true

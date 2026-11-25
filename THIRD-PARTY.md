@@ -26,7 +26,8 @@ reemplaza esos textos: los referencia.
 | ADR de Nygard | Michael Nygard | Solo patrón conceptual (sin texto verbatim) | `src/agents/arquitecto/skills/architecture-decisions/references/adr-nygard.md` | N/A |
 | ddd-crew | ddd-crew | CC BY-SA 4.0 | `src/agents/arquitecto/skills/module-decomposition/references/canvas-modulo.md`, `vocabulario-relaciones.md` | Sí: campos y vocabulario reformulados |
 | Debian | Debian Project y mantenedores de cada paquete | Diversas (GPL, LGPL, Apache, BSD, MIT…) | imagen base del contenedor | No |
-| Cripto de `rosh_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel` | No |
+| Cripto de `rosh_tunnel` y `port_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel` y `src/tools/port_tunnel` | No |
+| UI y utilidades de `file_tunnel` | The Ratatui Developers, crossterm, RustCrypto, rust-lang | MIT / Apache-2.0 | enlazadas estáticamente en `src/tools/file_tunnel` | No |
 
 ## OpenCode
 
@@ -123,11 +124,12 @@ fuente. El fuente de todo lo MPL-2.0 de este proyecto (incluido el binario
 desde el que se construyó la imagen. La ruta exacta de cada pieza está en la
 tabla de arriba.
 
-## Cripto de `rosh_tunnel`
+## Cripto de `rosh_tunnel` y `port_tunnel`
 
-`src/tools/rosh_tunnel` es un binario estático que enlaza crates de
-terceros. No se modifica su código; se declaran acá porque el binario viaja en el
-repo y en la imagen.
+`src/tools/rosh_tunnel` y `src/tools/port_tunnel` son binarios estáticos que
+enlazan las mismas crates de terceros (núcleo compartido en
+`src/tools/tunnel_src/crate/src/`). No se modifica su código; se declaran acá
+porque los binarios viajan en el repo y en la imagen.
 
 - **Noise Protocol Framework** — Trevor Perrin. Especificación pública; la
   implementación usada es la crate `snow` (Apache-2.0 OR MIT).
@@ -148,7 +150,28 @@ repo y en la imagen.
   (NOTICE) sin cambiar el código distribuido.
 - Las crates de build (proc-macros `syn`, `quote`, `proc-macro2`, `unicode-ident`)
   se ejecutan al compilar y **no** forman parte del binario.
-- Detalle de versiones y roles en `src/tools/rosh_tunnel_src/PROVENANCE.md`.
+- Detalle de versiones y roles en `src/tools/tunnel_src/PROVENANCE.md`.
+
+## UI de `file_tunnel`
+
+`src/tools/file_tunnel` es un binario estático que enlaza:
+
+- **ratatui** y **ratatui-core**, **ratatui-widgets**, **ratatui-crossterm** —
+  The Ratatui Developers. **MIT** (texto en `LICENSES/MIT.txt`).
+- **crossterm** y sus dependencias (`crossterm_winapi`, `mio`, `signal-hook`,
+  `rustix`, `bitflags`, `parking_lot`, `lock_api`, `smallvec`, `scopeguard`,
+  `filedescriptor`, `document-features`, `unicode-segmentation`,
+  `unicode-width`, `cassowary`, `compact_str`, `instability`, `indoc`,
+  `itertools`, `either`, `strum`, `strum_macros`, `heck`, `syn`, `quote`,
+  `proc-macro2`, `unicode-ident`, `lru`, `paste`, `serde` opcional) — **MIT**
+  o **MIT OR Apache-2.0**; se elige MIT.
+- **sha2**, **digest**, **cpufeatures**, **cfg-if**, **generic-array**,
+  **typenum**, **crypto-common**, **block-buffer** — RustCrypto, MIT OR
+  Apache-2.0.
+- **libc** — MIT OR Apache-2.0.
+- Las crates de build (`proc-macro2`, `quote`, `syn`) se ejecutan al compilar y
+  no forman parte del binario. `tempfile` es sólo `dev-dependency` (tests).
+- No se modifica ninguna: se enlazan sin cambios.
 
 ## Agradecimientos
 

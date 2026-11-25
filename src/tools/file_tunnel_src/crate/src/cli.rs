@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+// SPDX-License-Identifier: MPL-2.0
+
+//! Parseo de argumentos del CLI.
+//!
+//! Sin `clap`: son pocas opciones y así el binario no arrastra una dependencia
+//! más. Cualquier flag desconocido falla con mensaje en vez de ignorarse.
+
+use std::env;
+use std::path::PathBuf;
+
+pub const DEFAULT_DUMP_SIZE: (u16, u16) = (100, 30);
+
+pub struct Config {
+    pub left: PathBuf,
+    pub right: PathBuf,
+    pub verify: bool,
+    pub show_hidden: bool,
+}
+
+pub enum Action {
+    Help,
+    Version,
+    Dump { width: u16, height: u16 },
+    Run(Config),
+}
+
+pub fn parse(args: &[String]) -> Result<Action, String> {
+    let mut left: Option<PathBuf> = None;
+    let mut right: Option<PathBuf> = None;
+    let mut verify = false;
+    let mut show_hidden = false;
+    let mut dump: Option<(u16, u16)> = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-V" | "--version" => return Ok(Action::Version),
+            "--verify" => verify = true,
+            "--hidden" => show_hidden = true,
+            "--dump-ui" => {
+                let size = match iter.next() {
+                    Some(value) => parse_size(value)?,
+                    None => DEFAULT_DUMP_SIZE,
+                };
+                dump = Some(size);
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(format!("opción desconocida: {other}"));
+            }
+            path => {
+                if left.is_none() {
+                    left = Some(PathBuf::from(path));
+                } else if right.is_none() {
+                    right = Some(PathBuf::from(path));
+                } else {
+                    return Err("sobran argumentos: se esperan como máximo dos rutas".to_string());
+                }
+            }
+        }
+    }
+
+    if let Some((width, height)) = dump {
+        return Ok(Action::Dump { width, height });
+    }
+
+    let defaults = default_config();
+    Ok(Action::Run(Config {
+        left: left.unwrap_or(defaults.left),
+        right: right.unwrap_or(defaults.right),
+        verify,
+        show_hidden,
+    }))
+}
+
+fn parse_size(value: &str) -> Result<(u16, u16), String> {
+    let (w, h) = value
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("tamaño inválido: {value} (formato ANCHOxALTO, ej. 100x30)"))?;
+    let width = w
+        .parse::<u16>()
+        .map_err(|_| format!("ancho inválido: {w}"))?;
+    let height = h
+        .parse::<u16>()
+        .map_err(|_| format!("alto inválido: {h}"))?;
+    if width == 0 || height == 0 {
+        return Err("el tamaño de --dump-ui no puede ser cero".to_string());
+    }
+    Ok((width, height))
+}
+
+/// Configuración de arranque sin argumentos: carpeta actual y `$HOME`.
+pub fn default_config() -> Config {
+    Config {
+        left: current_dir(),
+        right: home_dir(),
+        verify: false,
+        show_hidden: false,
+    }
+}
+
+fn current_dir() -> PathBuf {
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(current_dir)
+}
+
+pub fn print_help() {
+    println!(
+        "file_tunnel {} — transferencia de archivos en dos paneles",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!();
+    println!("USO:");
+    println!("  file_tunnel [ZONA1] [ZONA2]");
+    println!();
+    println!("  Sin rutas: Zona 1 = directorio actual, Zona 2 = $HOME.");
+    println!();
+    println!("OPCIONES:");
+    println!("  --verify          Verifica SHA-256 después de copiar o mover");
+    println!("  --hidden          Muestra archivos ocultos al arrancar");
+    println!("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)");
+    println!("  -h, --help        Esta ayuda");
+    println!("  -V, --version     Versión");
+    println!();
+    println!("TECLAS:");
+    println!("  ↑ ↓ PgUp PgDn Home End   mover el cursor");
+    println!("  → / ←                    entrar a carpeta / subir");
+    println!("  h / F1                   ayuda");
+    println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
+    println!("  o                        ir a la cola; de nuevo maximiza / restaura");
+    println!("  z                        maximiza / restaura la zona activa");
+    println!("  Enter                    agrega el elemento a la cola");
+    println!("  Insert                   agrega o quita de la cola");
+    println!("  Del                      quita de la cola (con foco en la cola)");
+    println!("  F5 / C                   copia la cola (o el elemento actual)");
+    println!("  F6 / M                   mueve la cola (o el elemento actual)");
+    println!("  F7                       crea carpeta");
+    println!("  F8                       borra el elemento actual (pide confirmación)");
+    println!("  Ctrl-H                   muestra u oculta archivos ocultos");
+    println!("  Esc                      cancela la transferencia o sale de la cola");
+    println!("  F10 / q                  sale");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dos_rutas_posicionales() {
+        match parse(&args(&["/tmp/a", "/tmp/b"])).unwrap() {
+            Action::Run(config) => {
+                assert_eq!(config.left, PathBuf::from("/tmp/a"));
+                assert_eq!(config.right, PathBuf::from("/tmp/b"));
+                assert!(!config.verify);
+                assert!(!config.show_hidden);
+            }
+            _ => panic!("esperaba Run"),
+        }
+    }
+
+    #[test]
+    fn flags_conocidos() {
+        match parse(&args(&["--verify", "--hidden", "/tmp/a"])).unwrap() {
+            Action::Run(config) => {
+                assert!(config.verify);
+                assert!(config.show_hidden);
+                assert_eq!(config.left, PathBuf::from("/tmp/a"));
+            }
+            _ => panic!("esperaba Run"),
+        }
+    }
+
+    #[test]
+    fn dump_ui_con_y_sin_tamano() {
+        match parse(&args(&["--dump-ui"])).unwrap() {
+            Action::Dump { width, height } => {
+                assert_eq!((width, height), DEFAULT_DUMP_SIZE);
+            }
+            _ => panic!("esperaba Dump"),
+        }
+        match parse(&args(&["--dump-ui", "80x24"])).unwrap() {
+            Action::Dump { width, height } => assert_eq!((width, height), (80, 24)),
+            _ => panic!("esperaba Dump"),
+        }
+    }
+
+    #[test]
+    fn flag_desconocido_falla() {
+        assert!(parse(&args(&["--turbo"])).is_err());
+        assert!(parse(&args(&["--dump-ui", "80"])).is_err());
+    }
+
+    #[test]
+    fn sobran_rutas() {
+        assert!(parse(&args(&["a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn ayuda_y_version() {
+        assert!(matches!(parse(&args(&["--help"])).unwrap(), Action::Help));
+        assert!(matches!(parse(&args(&["-V"])).unwrap(), Action::Version));
+    }
+}

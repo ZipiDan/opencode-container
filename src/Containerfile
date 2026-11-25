@@ -186,6 +186,17 @@ RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/landlock_rosh --version
 COPY --chmod=755 tools/rosh_tunnel /usr/local/bin/rosh_tunnel
 RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/rosh_tunnel --version; fi
 
+# port_tunnel: bypass TCP simétrico o ejecución por paquete, mismo canal
+# autenticado y misma cripto que rosh_tunnel (núcleo compartido). También es un
+# binario estático x86_64 que vive en la imagen como payload.
+COPY --chmod=755 tools/port_tunnel /usr/local/bin/port_tunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/port_tunnel --version; fi
+
+# file_tunnel: gestor de transferencia de archivos en dos paneles (modo TUI).
+# Binario estático x86_64; la etapa cliente-servidor reutilizará tunnel_core.
+COPY --chmod=755 tools/file_tunnel /usr/local/bin/file_tunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/file_tunnel --version; fi
+
 # Copiar y preparar el entrypoint que decide entre modo web y TUI
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint.sh
 

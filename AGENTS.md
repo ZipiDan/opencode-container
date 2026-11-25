@@ -188,7 +188,7 @@ Note: with v2, copying `auth.json` only helps **before** the first v2 start of a
 
 The canonical copies of the custom agents live in `src/agents/<agent>/` — one subfolder per agent (even multi-file agents such as `investigador`, which also ships subagents) — each `.md` carrying an integer `version:` in its frontmatter. `agents_update.sh` applies a **hybrid layout** to the host's global config: the owner file (`<agent>/<agent>.md` or a root file) deploys flat (`~/.config/opencode/agents/<agent>.md`) and any other file in an agent folder (subagent) keeps its path (`~/.config/opencode/agents/<agent>/<subagent>.md`). This is decided by **file role, not by `mode:`** (an owner can be `primary` or `all`). OpenCode V2 derives each ID from the relative path and **ignores the `name:` frontmatter field**, so owners get clean IDs (`investigador`) and subagents keep the ownership prefix (`investigador/investigador-en`). Old nested owner files are backed up and removed during migration. OpenCode scans `{agent,agents}/**/*.md` recursively — no registry entry needed in `opencode.json`. Since v2.7.0-pre1 `agent-builder` also supports **local scope**: agents/skills/commands developed in `/tmp` and, after approval, copied to `<proyecto>/.opencode/` (`/workspace/.opencode/...` inside container) — primary at `.opencode/agents/<agent>.md`, subagents under `.opencode/agents/<agent>/` — versioned in the project's git. Global remains default; local is per-project and does not go through `agents_update.sh`.
 
-`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
+`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`, `port_tunnel`, `file_tunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
 
 | Stage | Source (repo) | Destino (global) | Detección de cambios |
 |-------|---------------|------------------|----------------------|
@@ -212,10 +212,12 @@ For agents it scans recursively, skips README files, and rejects duplicate agent
 
 `src/agents/sysadmin/` vendoriza el ruleset de [`wintermeyer/heinzel`](https://github.com/wintermeyer/heinzel): el agente `sysadmin.md` (cerebro adaptado a opencode, memoria 100% por proyecto en `<proyecto>/documents/memory/`), sus 5 skills heinzel en `skills/` y la biblioteca de reglas `skills/heinzel-rules/references/`. Además lleva el add-on **`calisto-landlock`** (de Calisto, no de heinzel) para el acceso read-only por kernel con `landlock_rosh`. **No hay flag `--download`**: la actualización desde upstream sigue el procedimiento guiado `src/agents/sysadmin/upgrade-heinzel.md` (fetch → diff → re-vendorizar con mapa de reescrituras Claude-Code→opencode → plegar cambios a `sysadmin.md` y bumpear `version:` → validación → deploy con `agents_update.sh`). El add-on se declara en `src/agents/sysadmin/ADDONS.md` y **no se borra ni se sobrescribe** en el re-vendorizado (Paso 3b del procedimiento).
 
-### Add-on `rosh_tunnel`
+### Add-on `rosh_tunnel` y `port_tunnel`
 
-`src/tools/rosh_tunnel_src/` (fuente) y `src/tools/rosh_tunnel` (binario, en la imagen como
-`/usr/local/bin/rosh_tunnel`) es el canal para ejecutar comandos bajo `landlock_rosh`
+`src/tools/tunnel_src/` es la fuente compartida (`tunnel_core` + dos bins) y
+`src/tools/rosh_tunnel` / `src/tools/port_tunnel` son los binarios estáticos que
+viajan en la imagen (`/usr/local/bin/...`). `rosh_tunnel` es el canal para
+ejecutar comandos bajo `landlock_rosh`
 sin configurar SSH ni VPN: un binario estático con `--server`/`--client`,
 autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con
 tickets de sesión que rotan y viven sólo en memoria. Es un proceso en primer
@@ -233,13 +235,59 @@ el exit code remoto. `--download`/`--upload` son azúcar sobre `cat` bajo la jau
 archivos ni port-forward. La compresión por trama (zstd con decoder `ruzstd`) vive
 en el `Channel`, con techo `--compress-max-level`. `LANDLOCK_CLIENT_ID` es el
 puente con la auditoría de `landlock_rosh`. `landlock_rosh` sigue siendo
-`libc`-only y ~590 KB; `rosh_tunnel` es el único que arrastra cripto y zstd, en un
-crate separado (static-pie, ~1.2 MB). Sin shell interactiva y sin scp/sftp/
-port-forward: para eso está SSH. Tests:
-`cd src/tools/rosh_tunnel_src/crate && cargo test && bash tests/e2e.sh`. El banco de
-compresión por trama (ratio, CPU por GB, throughput efectivo de gzip/lz4/zstd a
-8/32/64 KiB, AEAD y decoder puro Rust) vive en `src/tools/rosh_tunnel_src/bench/`
-como crate aparte: `./run.sh`.
+`libc`-only y ~590 KB; los dos túneles son los únicos que arrastran cripto y
+zstd, en un paquete compartido (static-pie, ~1.2 MB cada uno).
+
+`port_tunnel` (v0.1.0) es la extensión genérica sobre el mismo `tunnel_core`:
+mismo token/ticket, Noise y compresión, pero **sin** `landlock_rosh` ni
+`--lrosh-*`. Dos modos mutuamente excluyentes, disponibles en cliente y server:
+**puerto** (`--listen [ip:]puerto` y `--target [ip:]puerto`, bypass TCP simétrico
+multiplexado con half-close, buffers acotados y `--max-streams`) y **exec**
+(`--exec "cmd args..."` en el server; cada paquete del cliente lanza un proceso
+nuevo con el payload como **un argumento literal**, sin shell, con
+`--exec-timeout`, `--max-exec`, `--max-output` y entorno limpio; el cliente
+devuelve stdout/stderr/exit). El modo se negocia con `HELLO` tras el `WELCOME`.
+Dominio propio (`PTN1`, `port_tunnel/0.1`, `port_tunnel/resume/v1`,
+`$XDG_STATE_HOME/port_tunnel/`): una credencial no cruza de programa. En modo
+puerto hay una sola sesión activa por server; el destino lo fija el operador, no
+es un proxy SOCKS. Documentación: `src/tools/tunnel_src/PORT_TUNNEL.md`. Tests:
+`cd src/tools/tunnel_src/crate && cargo test && bash tests/e2e.sh && bash tests/e2e_port.sh`.
+El banco de compresión por trama (ratio, CPU por GB, throughput efectivo de
+gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
+`src/tools/tunnel_src/bench/` como crate aparte: `./run.sh`.
+
+### `file_tunnel` (transferencia en dos paneles)
+
+`src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
+y mover archivos con una TUI de dos paneles. **v0.1.0: sólo modo local**; la
+etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
+tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
+`file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
+estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
+
+- **Pantalla**: cabecera con las dos rutas, paneles con `../`, cola que crece
+  desde una línea (vacía) hasta el 20% del alto según sus elementos, y barra de
+  estado de una línea (porcentaje, MB/s y Mb/s, ETA). Todos los recuadros
+  redondeados; el panel activo se marca con borde cian y `▸`.
+- **Teclas**: flechas/`jk`, `Tab` sólo Zona1 ↔ Zona2, `o` lleva a la cola y con
+  foco en ella alterna maximizada/restaurada (atajo `o` en rojo en el título),
+  `z` maximiza/restaura la zona activa (panel o cola),
+  `Enter`/`Insert` agregan a la cola, `Del` quita, `F5`/`C` copian, `F6`/`M`
+  mueven, `F7` crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos,
+  `h`/`F1` ayuda, `F10`/`q` sale, `Esc` cancela o sale de la cola.
+- **Semántica**: origen y destino se congelan al encolar; los conflictos se
+  preguntan **antes** de arrancar (sobrescribir/saltar/renombrar/aplicar a
+  todos); copia a `.ftpart` + rename; recursivo con permisos y mtime; symlinks
+  recreados; mover usa `rename` y cae a copia+borrado (EXDEV/mezcla); archivos
+  especiales omitidos e informados; `--verify` SHA-256 opcional.
+- **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
+  `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
+  entra como otro backend, sin tocar la UI.
+- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (unitarios +
+  humo de UI con `TestBackend`), `cargo clippy --all-targets`, y
+  `file_tunnel --dump-ui 100x30` para revisar la geometría sin terminal.
+- **Límites v1**: secuencial, sin reanudación, sin límite de ancho de banda,
+  conflicto detectado sólo en el destino de primer nivel.
 
 ### Add-on `calisto-landlock`
 
@@ -247,7 +295,7 @@ como crate aparte: `./run.sh`.
 
 Custom commands are deployed to `~/.config/opencode/commands/` (e.g. the `/md2pdf` PDF converter) and custom tools to `~/.config/opencode/scripts/` (e.g. `md2pdf.py`). Because `~/.config/opencode/` is bind-mounted into every container (`opencode.sh` mounts it at `/home/opencode/.config/opencode/`), both commands and tools are available inside the container **and** on any host opencode install, keeping behavior consistent across environments.
 
-The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
+The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`, `port_tunnel`, `file_tunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
 
 ### Agente `arquitecto` (software architect)
 

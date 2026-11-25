@@ -42,8 +42,12 @@ path = [
   "src/tools/landlock/SHA256SUMS",
   "src/tools/landlock/crate/Cargo.lock",
   "src/tools/rosh_tunnel",
-  "src/tools/rosh_tunnel_src/SHA256SUMS",
-  "src/tools/rosh_tunnel_src/crate/Cargo.lock",
+  "src/tools/port_tunnel",
+  "src/tools/file_tunnel",
+  "src/tools/tunnel_src/SHA256SUMS",
+  "src/tools/tunnel_src/crate/Cargo.lock",
+  "src/tools/file_tunnel_src/SHA256SUMS",
+  "src/tools/file_tunnel_src/crate/Cargo.lock",
   "documents/reports/arquitecto-flujo-2026-09-08/backup-drift/*.instalado-predeploy",
 ]
 precedence = "closest"
@@ -59,7 +63,7 @@ path = [
   "documents/reports/*.txt",
   "opencode-container*.png",
   "opencode-container*.html",
-  "src/tools/rosh_tunnel_src/handshake.png",
+  "src/tools/tunnel_src/handshake.png",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"

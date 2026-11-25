@@ -271,7 +271,11 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   redondeados; el panel activo se marca con borde cian y `▸`.
 - **Teclas**: flechas/`jk`, `Tab` sólo Zona1 ↔ Zona2, `o` lleva a la cola y con
   foco en ella alterna maximizada/restaurada (atajo `o` en rojo en el título),
-  `z` maximiza/restaura la zona activa (panel o cola),
+  `z` maximiza/restaura la zona activa (panel o cola; maximizado el panel suma
+  permisos, dueño:grupo, fecha con segundos y destino del symlink), `Ctrl-Z`/`Ctrl-G`
+  comprimen la cola pendiente en `.tar.zst`/`.tar.gz` (diálogo nombre + Zona 1/2),
+  `Ctrl-D` descomprime el archivo bajo el cursor (`.tar.*` extrae, `.gz`/`.zst`
+  archivo único) eligiendo Zona 1/2,
   `Enter`/`Insert` agregan a la cola, `Del` quita, `F5`/`C` copian, `F6`/`M`
   mueven, `F7` crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos,
   `h`/`F1` ayuda, `F10`/`q` sale, `Esc` cancela o sale de la cola.
@@ -280,6 +284,20 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   todos); copia a `.ftpart` + rename; recursivo con permisos y mtime; symlinks
   recreados; mover usa `rename` y cae a copia+borrado (EXDEV/mezcla); archivos
   especiales omitidos e informados; `--verify` SHA-256 opcional.
+- **Cola en segundo plano**: se pueden agregar elementos mientras el worker
+  procesa; al terminar una tanda arranca la siguiente con lo pendiente. Cada
+  fila muestra la hora de fin (`Terminado`); lo terminado se descarta al iniciar
+  una tanda manual nueva.
+- **Compresión `Ctrl-Z`/`Ctrl-G`**: empaqueta los pendientes en `.tar.zst`
+  (zstd 6) o `.tar.gz` (gzip 6, `flate2`+`miniz_oxide`, Rust puro) con nombre y
+  Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en
+  un hilo aparte con progreso, cancela con Esc y escribe con temporal `O_EXCL` +
+  rename. Usa las crates `zstd` y `flate2` directas; no toca el módulo de
+  compresión de tramas de `tunnel_core`.
+- **Descompresión `Ctrl-D`**: `.tar.zst`/`.tar.gz`/`.tgz` extraen el contenido y
+  `.gz`/`.zst` descomprimen a un archivo único; diálogo de zona, sin sobrescribir
+  (omite lo existente e informa), rechazo de rutas con `..`/absolutas y progreso
+  en segundo plano.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
   entra como otro backend, sin tocar la UI.

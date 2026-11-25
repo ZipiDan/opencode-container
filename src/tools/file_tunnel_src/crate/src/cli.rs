@@ -135,6 +135,9 @@ pub fn print_help() {
     println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
     println!("  o                        ir a la cola; de nuevo maximiza / restaura");
     println!("  z                        maximiza / restaura la zona activa");
+    println!("  Ctrl-Z                   comprime la cola pendiente en .tar.zst");
+    println!("  Ctrl-G                   comprime la cola pendiente en .tar.gz");
+    println!("  Ctrl-D                   descomprime el archivo bajo el cursor");
     println!("  Enter                    agrega el elemento a la cola");
     println!("  Insert                   agrega o quita de la cola");
     println!("  Del                      quita de la cola (con foco en la cola)");

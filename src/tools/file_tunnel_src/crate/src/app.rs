@@ -14,12 +14,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::archive;
 use crate::cli::Config;
-use crate::format::{format_eta, sanitize};
+use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
 use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
 
@@ -159,6 +160,14 @@ pub struct QueueItem {
     pub action: Action,
     pub state: JobState,
     pub error: Option<String>,
+    /// Momento en que el worker terminó este elemento; `None` mientras espera.
+    pub finished_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressFocus {
+    Name,
+    Zone,
 }
 
 pub enum Dialog {
@@ -166,6 +175,16 @@ pub enum Dialog {
     Mkdir {
         input: String,
         error: Option<String>,
+    },
+    Compress {
+        format: archive::Format,
+        input: String,
+        focus: CompressFocus,
+        error: Option<String>,
+    },
+    Decompress {
+        path: PathBuf,
+        kind: archive::Kind,
     },
     ConfirmDelete {
         path: PathBuf,
@@ -192,12 +211,10 @@ pub struct TransferRun {
     pub done_files: usize,
     pub total_files: usize,
     pub current_name: String,
-    pub speed_bps: f64,
+    pub speed: SpeedSampler,
     pub cancelled: bool,
     completed_bytes: u64,
     item_bytes: u64,
-    sample_at: Instant,
-    sample_bytes: u64,
 }
 
 impl TransferRun {
@@ -219,12 +236,10 @@ impl TransferRun {
             done_files: 0,
             total_files,
             current_name: String::new(),
-            speed_bps: 0.0,
+            speed: SpeedSampler::new(),
             cancelled: false,
             completed_bytes: 0,
             item_bytes: 0,
-            sample_at: Instant::now(),
-            sample_bytes: 0,
         }
     }
 
@@ -237,29 +252,144 @@ impl TransferRun {
     }
 
     pub fn eta(&self) -> Option<Duration> {
-        if self.speed_bps <= 0.0 || self.done_bytes >= self.total_bytes {
+        if self.speed.bps <= 0.0 || self.done_bytes >= self.total_bytes {
             return None;
         }
-        let remaining = (self.total_bytes - self.done_bytes) as f64 / self.speed_bps;
+        let remaining = (self.total_bytes - self.done_bytes) as f64 / self.speed.bps;
         Some(Duration::from_secs_f64(remaining))
     }
 
     /// Velocidad suavizada sobre una ventana de ~200 ms.
     fn sample_speed(&mut self) {
+        self.speed.sample(self.done_bytes);
+    }
+}
+
+/// Velocidad suavizada compartida por copia y compresión.
+pub struct SpeedSampler {
+    pub bps: f64,
+    at: Instant,
+    bytes: u64,
+}
+
+impl SpeedSampler {
+    fn new() -> Self {
+        Self {
+            bps: 0.0,
+            at: Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    fn sample(&mut self, done: u64) {
         let now = Instant::now();
-        let elapsed = now.duration_since(self.sample_at).as_secs_f64();
+        let elapsed = now.duration_since(self.at).as_secs_f64();
         if elapsed < 0.2 {
             return;
         }
-        let delta = self.done_bytes.saturating_sub(self.sample_bytes) as f64;
+        let delta = done.saturating_sub(self.bytes) as f64;
         let instant = delta / elapsed;
-        self.speed_bps = if self.speed_bps <= 0.0 {
+        self.bps = if self.bps <= 0.0 {
             instant
         } else {
-            self.speed_bps * 0.7 + instant * 0.3
+            self.bps * 0.7 + instant * 0.3
         };
-        self.sample_at = now;
-        self.sample_bytes = self.done_bytes;
+        self.at = now;
+        self.bytes = done;
+    }
+}
+
+pub struct CompressionRun {
+    rx: std::sync::mpsc::Receiver<archive::Event>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub started: Instant,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub current_name: String,
+    pub speed: SpeedSampler,
+    pub archive_name: String,
+    pub cancelled: bool,
+}
+
+impl CompressionRun {
+    fn new(handle: archive::Handle, archive_name: String) -> Self {
+        Self {
+            rx: handle.rx,
+            cancel: handle.cancel,
+            started: Instant::now(),
+            done_bytes: 0,
+            total_bytes: 0,
+            files_done: 0,
+            files_total: 0,
+            current_name: String::new(),
+            speed: SpeedSampler::new(),
+            archive_name,
+            cancelled: false,
+        }
+    }
+
+    pub fn ratio(&self) -> f64 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.done_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn eta(&self) -> Option<Duration> {
+        if self.speed.bps <= 0.0 || self.done_bytes >= self.total_bytes {
+            return None;
+        }
+        let remaining = (self.total_bytes - self.done_bytes) as f64 / self.speed.bps;
+        Some(Duration::from_secs_f64(remaining))
+    }
+}
+
+pub struct DecompressionRun {
+    rx: std::sync::mpsc::Receiver<archive::ExtractEvent>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub started: Instant,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub files: usize,
+    pub speed: SpeedSampler,
+    pub source_name: String,
+    pub destination_label: String,
+    pub cancelled: bool,
+}
+
+impl DecompressionRun {
+    fn new(handle: archive::ExtractHandle, source_name: String, destination_label: String) -> Self {
+        Self {
+            rx: handle.rx,
+            cancel: handle.cancel,
+            started: Instant::now(),
+            done_bytes: 0,
+            total_bytes: 0,
+            files: 0,
+            speed: SpeedSampler::new(),
+            source_name,
+            destination_label,
+            cancelled: false,
+        }
+    }
+
+    pub fn ratio(&self) -> f64 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.done_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn eta(&self) -> Option<Duration> {
+        if self.speed.bps <= 0.0 || self.done_bytes >= self.total_bytes {
+            return None;
+        }
+        let remaining = (self.total_bytes - self.done_bytes) as f64 / self.speed.bps;
+        Some(Duration::from_secs_f64(remaining))
     }
 }
 
@@ -273,6 +403,8 @@ pub struct App {
     pub maximized: Option<Focus>,
     pub dialog: Option<Dialog>,
     pub transfer: Option<TransferRun>,
+    pub compression: Option<CompressionRun>,
+    pub decompression: Option<DecompressionRun>,
     pub show_hidden: bool,
     pub verify: bool,
     pub summary: Option<String>,
@@ -281,6 +413,8 @@ pub struct App {
     pending_mode: Option<Mode>,
     /// Panel al que se vuelve al salir de la cola con Tab o Esc.
     queue_return: Option<Focus>,
+    /// Inicio de la tanda completa (puede abarcar varias batches seguidas).
+    session_started: Option<Instant>,
 }
 
 impl App {
@@ -298,6 +432,8 @@ impl App {
             maximized: None,
             dialog: None,
             transfer: None,
+            compression: None,
+            decompression: None,
             show_hidden: config.show_hidden,
             verify: config.verify,
             summary: None,
@@ -305,6 +441,7 @@ impl App {
             should_quit: false,
             pending_mode: None,
             queue_return: None,
+            session_started: None,
         };
         app.reload_pane(0);
         app.reload_pane(1);
@@ -342,6 +479,14 @@ impl App {
         self.queue.iter().map(|item| item.size).sum()
     }
 
+    /// Elementos que todavía no terminaron (los que el worker va a procesar).
+    pub fn pending_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| !item.state.is_terminal())
+            .count()
+    }
+
     pub fn message_text(&self) -> Option<&str> {
         self.message.as_ref().map(|(text, _)| text.as_str())
     }
@@ -364,6 +509,10 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.transfer.is_some() {
                 self.cancel_transfer();
+            } else if self.compression.is_some() {
+                self.cancel_compression();
+            } else if self.decompression.is_some() {
+                self.cancel_decompression();
             } else {
                 self.should_quit = true;
             }
@@ -384,6 +533,15 @@ impl App {
                 self.dialog = Some(Dialog::Help)
             }
             KeyCode::Char('o') => self.activate_queue(),
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_compress_dialog(archive::Format::Zstd)
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_compress_dialog(archive::Format::Gzip)
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_decompress_dialog()
+            }
             KeyCode::Char('z') => self.toggle_maximized(),
             KeyCode::Esc => self.escape(),
             KeyCode::Tab | KeyCode::BackTab => self.cycle_focus(),
@@ -414,6 +572,14 @@ impl App {
     fn request_quit(&mut self) {
         if self.transfer.is_some() {
             self.set_message("transferencia en curso: Esc para cancelar");
+            return;
+        }
+        if self.compression.is_some() {
+            self.set_message("compresión en curso: Esc para cancelar");
+            return;
+        }
+        if self.decompression.is_some() {
+            self.set_message("descompresión en curso: Esc para cancelar");
             return;
         }
         self.should_quit = true;
@@ -469,6 +635,14 @@ impl App {
     fn escape(&mut self) {
         if self.transfer.is_some() {
             self.cancel_transfer();
+            return;
+        }
+        if self.compression.is_some() {
+            self.cancel_compression();
+            return;
+        }
+        if self.decompression.is_some() {
+            self.cancel_decompression();
             return;
         }
         if self.focus == Focus::Queue {
@@ -573,10 +747,6 @@ impl App {
     // ------------------------------------------------------------------ cola
 
     fn enqueue_selected(&mut self, toggle: bool) {
-        if self.transfer.is_some() {
-            self.set_message("transferencia en curso: terminá o cancelá primero");
-            return;
-        }
         let Some(index) = self.focused_pane() else {
             return;
         };
@@ -590,6 +760,12 @@ impl App {
 
         if toggle {
             if let Some(position) = self.queue.iter().position(|item| item.source == entry.path) {
+                // Quitar mientras el worker recorre la cola rompería los
+                // índices de los eventos; sólo se permite en reposo.
+                if self.transfer.is_some() {
+                    self.set_message("no se puede quitar de la cola mientras se procesa");
+                    return;
+                }
                 self.queue.remove(position);
                 self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
                 self.set_message(format!("quitado de la cola: {}", entry.name));
@@ -624,9 +800,17 @@ impl App {
             action: Action::Overwrite,
             state: JobState::Pending,
             error: None,
+            finished_at: None,
         });
         self.panes[index].move_cursor(1);
-        self.set_message(format!("agregado a la cola: {}", entry.name));
+        if self.transfer.is_some() {
+            self.set_message(format!(
+                "agregado a la cola: {} (sigue al terminar esta tanda)",
+                entry.name
+            ));
+        } else {
+            self.set_message(format!("agregado a la cola: {}", entry.name));
+        }
     }
 
     fn remove_queue_item(&mut self) {
@@ -640,9 +824,18 @@ impl App {
 
     fn start_transfer(&mut self, mode: Mode) {
         if self.transfer.is_some() {
-            self.set_message("ya hay una transferencia en curso");
+            self.set_message("ya hay una transferencia en curso; podés seguir agregando a la cola");
             return;
         }
+        if self.compression.is_some() || self.decompression.is_some() {
+            self.set_message("hay una operación en curso: esperá o cancelá con Esc");
+            return;
+        }
+        // Tanda manual nueva: lo ya terminado cumplió y no se vuelve a copiar.
+        self.queue
+            .retain(|item| !matches!(item.state, JobState::Done | JobState::Skipped));
+        self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
+
         if self.queue.is_empty() {
             self.enqueue_selected(false);
             if self.queue.is_empty() {
@@ -650,22 +843,40 @@ impl App {
                 return;
             }
         }
-        // Los fallidos o cancelados de la tanda anterior se reintentan;
-        // los conflictos se vuelven a preguntar porque el destino pudo cambiar.
+        // Los fallidos o cancelados se reintentan; los conflictos se vuelven a
+        // preguntar porque el destino pudo cambiar.
         for item in &mut self.queue {
             if matches!(item.state, JobState::Failed | JobState::Cancelled) {
                 item.state = JobState::Pending;
                 item.error = None;
+                item.finished_at = None;
             }
             item.action = Action::Overwrite;
         }
+        self.session_started = Some(Instant::now());
+        self.begin_batch(mode);
+    }
 
-        let conflicts: Vec<usize> = self
+    /// Arranca la próxima tanda con lo que siga pendiente. Se usa al apretar
+    /// F5/F6 y, sin intervención, al terminar una tanda si se agregaron
+    /// elementos mientras corría.
+    fn begin_batch(&mut self, mode: Mode) {
+        let pending: Vec<usize> = self
             .queue
             .iter()
             .enumerate()
-            .filter(|(_, item)| !item.state.is_terminal() && item.target.exists())
+            .filter(|(_, item)| !item.state.is_terminal())
             .map(|(index, _)| index)
+            .collect();
+        if pending.is_empty() {
+            self.finalize_session(mode);
+            return;
+        }
+
+        let conflicts: Vec<usize> = pending
+            .iter()
+            .copied()
+            .filter(|&index| self.queue[index].target.exists())
             .collect();
 
         self.pending_mode = Some(mode);
@@ -706,6 +917,9 @@ impl App {
         let total_files = active.iter().map(|&index| self.queue[index].files).sum();
         let sizes = self.queue.iter().map(|item| item.size).collect();
 
+        if self.session_started.is_none() {
+            self.session_started = Some(Instant::now());
+        }
         let handle = transfer::spawn(jobs, self.verify);
         self.transfer = Some(TransferRun::new(
             handle,
@@ -723,6 +937,221 @@ impl App {
         };
         run.cancel.store(true, Ordering::SeqCst);
         self.set_message("cancelando…");
+    }
+
+    fn open_compress_dialog(&mut self, format: archive::Format) {
+        if self.transfer.is_some() {
+            self.set_message("transferencia en curso: esperá o cancelá");
+            return;
+        }
+        if self.compression.is_some() || self.decompression.is_some() {
+            self.set_message("ya hay una compresión o descompresión en curso");
+            return;
+        }
+        if self.pending_count() == 0 {
+            self.set_message("no hay elementos pendientes en la cola");
+            return;
+        }
+        self.dialog = Some(Dialog::Compress {
+            format,
+            input: String::new(),
+            focus: CompressFocus::Name,
+            error: None,
+        });
+    }
+
+    fn start_compression(
+        &mut self,
+        zone: usize,
+        input: &str,
+        format: archive::Format,
+    ) -> Result<(), String> {
+        if self.transfer.is_some() {
+            return Err("hay una transferencia en curso".to_string());
+        }
+        if self.compression.is_some() || self.decompression.is_some() {
+            return Err("ya hay una compresión o descompresión en curso".to_string());
+        }
+        let sources: Vec<PathBuf> = self
+            .queue
+            .iter()
+            .filter(|item| item.state == JobState::Pending)
+            .map(|item| item.source.clone())
+            .collect();
+        if sources.is_empty() {
+            return Err("no hay elementos pendientes en la cola".to_string());
+        }
+
+        let name = archive::output_name(input, format);
+        if name == "." || name == ".." || name.contains('/') || name.is_empty() {
+            return Err("nombre inválido: sin carpetas y distinto de . y ..".to_string());
+        }
+        let target = self.panes[zone].cwd.join(&name);
+        if target.exists() {
+            return Err(format!("ya existe {name}; elegí otro nombre"));
+        }
+
+        let handle = archive::spawn(archive::Job {
+            sources,
+            output: target,
+            format,
+        });
+        self.compression = Some(CompressionRun::new(handle, name));
+        self.summary = None;
+        self.dialog = None;
+        Ok(())
+    }
+
+    fn cancel_compression(&mut self) {
+        let Some(run) = &self.compression else {
+            return;
+        };
+        run.cancel.store(true, Ordering::SeqCst);
+        self.set_message("cancelando compresión…");
+    }
+
+    fn open_decompress_dialog(&mut self) {
+        if self.transfer.is_some() || self.compression.is_some() || self.decompression.is_some() {
+            self.set_message("hay una operación en curso: esperá o cancelá con Esc");
+            return;
+        }
+        let Some(index) = self.focused_pane() else {
+            return;
+        };
+        let Some(entry) = self.panes[index].selected().cloned() else {
+            return;
+        };
+        if entry.kind != EntryKind::File {
+            self.set_message("elegí un archivo comprimido (.gz, .zst, .tar.gz, .tar.zst)");
+            return;
+        }
+        let Some(kind) = archive::Kind::detect(&entry.path) else {
+            self.set_message("formato no soportado: .gz, .zst, .tar.gz o .tar.zst");
+            return;
+        };
+        self.dialog = Some(Dialog::Decompress {
+            path: entry.path,
+            kind,
+        });
+    }
+
+    fn start_decompression(
+        &mut self,
+        zone: usize,
+        path: PathBuf,
+        kind: archive::Kind,
+    ) -> Result<(), String> {
+        if self.transfer.is_some() || self.compression.is_some() || self.decompression.is_some() {
+            return Err("hay una operación en curso".to_string());
+        }
+        let destination = self.panes[zone].cwd.clone();
+        let destination_label = self.panes[zone].zone.title().to_string();
+        let source_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let handle = archive::spawn_extract(archive::ExtractJob {
+            source: path,
+            destination,
+            kind,
+        });
+        self.decompression = Some(DecompressionRun::new(
+            handle,
+            source_name,
+            destination_label,
+        ));
+        self.summary = None;
+        self.dialog = None;
+        Ok(())
+    }
+
+    fn cancel_decompression(&mut self) {
+        let Some(run) = &self.decompression else {
+            return;
+        };
+        run.cancel.store(true, Ordering::SeqCst);
+        self.set_message("cancelando descompresión…");
+    }
+
+    fn finish_decompression(
+        &mut self,
+        result: Result<archive::ExtractSummary, String>,
+        cancelled: bool,
+    ) {
+        let Some(run) = self.decompression.take() else {
+            return;
+        };
+        self.reload_pane(0);
+        self.reload_pane(1);
+
+        match result {
+            Ok(summary) => {
+                let mut text = format!(
+                    "Descomprimido: {} elementos ({} → {}) en {} · {} → {}",
+                    summary.files,
+                    format_bytes(summary.bytes_in),
+                    format_bytes(summary.bytes_out),
+                    format_eta(run.started.elapsed()),
+                    run.source_name,
+                    run.destination_label
+                );
+                if summary.skipped > 0 {
+                    text.push_str(&format!(" · {} omitidos (ya existían)", summary.skipped));
+                }
+                if cancelled {
+                    text.push_str(" · cancelado");
+                }
+                self.summary = Some(text);
+            }
+            Err(error) => {
+                if cancelled {
+                    self.summary = Some("descompresión cancelada".to_string());
+                } else {
+                    self.summary = Some(format!("error de descompresión: {error}"));
+                    self.dialog = Some(Dialog::Error {
+                        title: "Error de descompresión".to_string(),
+                        lines: vec![error, String::new(), "Enter o Esc para cerrar".to_string()],
+                    });
+                }
+            }
+        }
+    }
+
+    fn finish_compression(&mut self, result: Result<archive::Summary, String>, cancelled: bool) {
+        let Some(run) = self.compression.take() else {
+            return;
+        };
+        self.reload_pane(0);
+        self.reload_pane(1);
+
+        match result {
+            Ok(summary) => {
+                let mut text = format!(
+                    "Comprimido: {} archivos ({} → {}) en {} · {}",
+                    summary.files,
+                    format_bytes(summary.bytes_in),
+                    format_bytes(summary.bytes_out),
+                    format_eta(run.started.elapsed()),
+                    run.archive_name
+                );
+                if cancelled {
+                    text.push_str(" · cancelado");
+                }
+                self.summary = Some(text);
+            }
+            Err(error) => {
+                if cancelled {
+                    self.summary = Some("compresión cancelada".to_string());
+                } else {
+                    self.summary = Some(format!("error de compresión: {error}"));
+                    self.dialog = Some(Dialog::Error {
+                        title: "Error de compresión".to_string(),
+                        lines: vec![error, String::new(), "Enter o Esc para cerrar".to_string()],
+                    });
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------- diálogos
@@ -800,6 +1229,68 @@ impl App {
                 }
                 self.dialog = Some(Dialog::Mkdir { input, error });
             }
+            Dialog::Compress {
+                format,
+                mut input,
+                mut focus,
+                mut error,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.dialog = None;
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        focus = if focus == CompressFocus::Name {
+                            CompressFocus::Zone
+                        } else {
+                            CompressFocus::Name
+                        };
+                        error = None;
+                    }
+                    KeyCode::Backspace if focus == CompressFocus::Name => {
+                        input.pop();
+                        error = None;
+                    }
+                    KeyCode::Char('1') | KeyCode::Char('2') if focus == CompressFocus::Zone => {
+                        let zone = if key.code == KeyCode::Char('1') { 0 } else { 1 };
+                        match self.start_compression(zone, &input, format) {
+                            Ok(()) => return,
+                            Err(message) => {
+                                error = Some(message);
+                                focus = CompressFocus::Name;
+                            }
+                        }
+                    }
+                    KeyCode::Char(ch)
+                        if focus == CompressFocus::Name
+                            && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        if input.chars().count() < 120 {
+                            input.push(ch);
+                        }
+                        error = None;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Compress {
+                    format,
+                    input,
+                    focus,
+                    error,
+                });
+            }
+            Dialog::Decompress { path, kind } => match key.code {
+                KeyCode::Esc => self.dialog = None,
+                KeyCode::Char('1') | KeyCode::Char('2') => {
+                    let zone = if key.code == KeyCode::Char('1') { 0 } else { 1 };
+                    if let Err(message) = self.start_decompression(zone, path, kind) {
+                        self.set_message(message);
+                        self.dialog = None;
+                    }
+                }
+                _ => self.dialog = Some(Dialog::Decompress { path, kind }),
+            },
             Dialog::ConfirmDelete { path, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.dialog = None;
@@ -848,7 +1339,14 @@ impl App {
             KeyCode::Esc => {
                 self.dialog = None;
                 self.pending_mode = None;
-                self.set_message("transferencia cancelada");
+                let pending = self.pending_count();
+                if pending > 0 {
+                    self.set_message(format!(
+                        "cola en pausa: {pending} pendientes (F5 para seguir)"
+                    ));
+                } else {
+                    self.set_message("transferencia cancelada");
+                }
             }
             _ => {
                 self.dialog = Some(Dialog::Conflict { indexes, pos });
@@ -913,6 +1411,36 @@ impl App {
             }
         }
 
+        let mut extract_events = Vec::new();
+        let mut extract_lost = false;
+        if let Some(run) = &self.decompression {
+            loop {
+                match run.rx.try_recv() {
+                    Ok(event) => extract_events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        extract_lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut archive_events = Vec::new();
+        let mut archive_lost = false;
+        if let Some(run) = &self.compression {
+            loop {
+                match run.rx.try_recv() {
+                    Ok(event) => archive_events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        archive_lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut finished = None;
         for event in events {
             match event {
@@ -940,7 +1468,11 @@ impl App {
                         }
                     }
                 }
-                TransferEvent::ItemDone { index, outcome } => {
+                TransferEvent::ItemDone {
+                    index,
+                    outcome,
+                    finished_at,
+                } => {
                     let state = match &outcome {
                         Outcome::Done => JobState::Done,
                         Outcome::Skipped => JobState::Skipped,
@@ -949,6 +1481,7 @@ impl App {
                     };
                     if let Some(item) = self.queue.get_mut(index) {
                         item.state = state;
+                        item.finished_at = Some(finished_at);
                         if let Outcome::Failed(message) = &outcome {
                             item.error = Some(message.clone());
                         }
@@ -962,8 +1495,36 @@ impl App {
                         }
                     }
                 }
-                TransferEvent::Finished { skipped, cancelled } => {
-                    finished = Some((skipped, cancelled));
+                TransferEvent::Finished { cancelled } => {
+                    finished = Some(cancelled);
+                }
+            }
+        }
+
+        let mut archive_finished = None;
+        for event in archive_events {
+            match event {
+                archive::Event::Started { total_bytes, files } => {
+                    if let Some(run) = &mut self.compression {
+                        run.total_bytes = total_bytes;
+                        run.files_total = files;
+                    }
+                }
+                archive::Event::Progress {
+                    delta,
+                    files_done,
+                    current,
+                } => {
+                    if let Some(run) = &mut self.compression {
+                        run.done_bytes += delta;
+                        run.files_done = files_done;
+                        if let Some(name) = current.file_name() {
+                            run.current_name = name.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+                archive::Event::Finished { result, cancelled } => {
+                    archive_finished = Some((result, cancelled));
                 }
             }
         }
@@ -971,35 +1532,124 @@ impl App {
         if let Some(run) = &mut self.transfer {
             run.sample_speed();
         }
-        if let Some((skipped, cancelled)) = finished {
-            self.finish_transfer(skipped, cancelled);
-        } else if worker_lost {
-            // Un worker que muere sin mandar `Finished` no debe dejar la UI
-            // esperando para siempre.
-            self.finish_transfer(0, false);
-            self.summary = Some("la transferencia terminó sin avisar; revisá la cola".to_string());
-        }
-    }
-
-    fn finish_transfer(&mut self, skipped: usize, cancelled: bool) {
-        let Some(run) = self.transfer.take() else {
-            return;
-        };
-        let elapsed = run.started.elapsed();
-
-        if cancelled {
-            for item in &mut self.queue {
-                if matches!(item.state, JobState::Pending | JobState::Running) {
-                    item.state = JobState::Cancelled;
+        let mut extract_finished = None;
+        for event in extract_events {
+            match event {
+                archive::ExtractEvent::Started { total_bytes } => {
+                    if let Some(run) = &mut self.decompression {
+                        run.total_bytes = total_bytes;
+                    }
+                }
+                archive::ExtractEvent::Progress { delta, files } => {
+                    if let Some(run) = &mut self.decompression {
+                        run.done_bytes += delta;
+                        run.files = files;
+                    }
+                }
+                archive::ExtractEvent::Finished { result, cancelled } => {
+                    extract_finished = Some((result, cancelled));
                 }
             }
         }
+
+        if let Some(run) = &mut self.compression {
+            run.speed.sample(run.done_bytes);
+        }
+        if let Some(run) = &mut self.decompression {
+            run.speed.sample(run.done_bytes);
+        }
+        if let Some((result, cancelled)) = extract_finished {
+            self.finish_decompression(result, cancelled);
+        } else if extract_lost {
+            if let Some(run) = self.decompression.take() {
+                let _ = run;
+                self.summary = Some("la descompresión terminó sin avisar".to_string());
+            }
+        }
+        if let Some((result, cancelled)) = archive_finished {
+            self.finish_compression(result, cancelled);
+        } else if archive_lost {
+            if let Some(run) = self.compression.take() {
+                let _ = run;
+                self.summary = Some("la compresión terminó sin avisar".to_string());
+            }
+        }
+        if let Some(cancelled) = finished {
+            self.finish_transfer(cancelled);
+        } else if worker_lost {
+            // Un worker que muere sin mandar `Finished` no debe dejar la UI
+            // esperando ni reintentar en loop: se marca lo pendiente como fallido.
+            if let Some(run) = self.transfer.take() {
+                let now = SystemTime::now();
+                for item in &mut self.queue {
+                    if matches!(item.state, JobState::Pending | JobState::Running) {
+                        item.state = JobState::Failed;
+                        item.error = Some("el worker terminó sin avisar".to_string());
+                        item.finished_at = Some(now);
+                    }
+                }
+                self.reload_pane(0);
+                self.reload_pane(1);
+                self.finalize_session(run.mode);
+            }
+        }
+    }
+
+    fn finish_transfer(&mut self, cancelled: bool) {
+        let Some(run) = self.transfer.take() else {
+            return;
+        };
+
+        if cancelled {
+            let now = SystemTime::now();
+            for item in &mut self.queue {
+                if matches!(item.state, JobState::Pending | JobState::Running) {
+                    item.state = JobState::Cancelled;
+                    item.finished_at = Some(now);
+                }
+            }
+        }
+
+        self.reload_pane(0);
+        self.reload_pane(1);
+        self.summary = None;
+
+        // Lo agregado mientras corría la tanda sigue solo, sin apretar nada.
+        if !cancelled && self.queue.iter().any(|item| !item.state.is_terminal()) {
+            self.begin_batch(run.mode);
+            return;
+        }
+        self.finalize_session(run.mode);
+    }
+
+    /// Cierra la tanda completa: resumen, errores y cola con horas de fin.
+    fn finalize_session(&mut self, mode: Mode) {
+        let elapsed = self
+            .session_started
+            .take()
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
 
         let done = self
             .queue
             .iter()
             .filter(|item| item.state == JobState::Done)
             .count();
+        let skipped = self
+            .queue
+            .iter()
+            .filter(|item| item.state == JobState::Skipped)
+            .count();
+        let cancelled = self
+            .queue
+            .iter()
+            .any(|item| item.state == JobState::Cancelled);
+        let done_bytes: u64 = self
+            .queue
+            .iter()
+            .filter(|item| item.state == JobState::Done)
+            .map(|item| item.size)
+            .sum();
         let failed: Vec<(String, String)> = self
             .queue
             .iter()
@@ -1011,24 +1661,22 @@ impl App {
             .collect();
 
         let mut summary = format!(
-            "{}: {} archivos en {}",
-            run.mode.verb(),
+            "{}: {} archivos ({}) en {}",
+            mode.verb(),
             done,
+            format_bytes(done_bytes),
             format_eta(elapsed)
         );
+        if skipped > 0 {
+            summary.push_str(&format!(" · {skipped} salteados"));
+        }
         if !failed.is_empty() {
             summary.push_str(&format!(" · {} con error", failed.len()));
-        }
-        if skipped > 0 {
-            summary.push_str(&format!(" · {skipped} especiales omitidos"));
         }
         if cancelled {
             summary.push_str(" · cancelado");
         }
         self.summary = Some(summary);
-
-        self.reload_pane(0);
-        self.reload_pane(1);
 
         if !failed.is_empty() {
             let mut lines = vec![format!("{} elemento(s) fallaron:", failed.len())];
@@ -1045,16 +1693,6 @@ impl App {
                 title: "Errores".to_string(),
                 lines,
             });
-        }
-
-        // Lo terminado no se reintenta; lo fallido queda en la cola.
-        if cancelled || !failed.is_empty() {
-            self.queue
-                .retain(|item| !matches!(item.state, JobState::Done | JobState::Skipped));
-            self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
-        } else {
-            self.queue.clear();
-            self.queue_cursor = 0;
         }
     }
 }
@@ -1088,6 +1726,11 @@ fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             kind: EntryKind::Parent,
             size: None,
             modified: None,
+            modified_full: None,
+            permissions: None,
+            owner: None,
+            group: None,
+            link_target: None,
         });
     }
     entries.extend(fs::list_dir(cwd, show_hidden)?);
@@ -1403,6 +2046,36 @@ mod tests {
         assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "carpeta");
     }
 
+    fn ctrl_d(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    }
+
+    fn wait_decompression(app: &mut App) {
+        for _ in 0..300 {
+            app.tick();
+            if app.decompression.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la descompresión no terminó a tiempo");
+    }
+
+    fn ctrl_z(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    }
+
+    fn wait_compression(app: &mut App) {
+        for _ in 0..300 {
+            app.tick();
+            if app.compression.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la compresión no terminó a tiempo");
+    }
+
     fn wait_finish(app: &mut App) {
         for _ in 0..200 {
             app.tick();
@@ -1428,6 +2101,22 @@ mod tests {
     }
 
     #[test]
+    fn cancelar_conflictos_deja_la_cola_en_pausa() {
+        let (dir, mut app) = setup();
+        std::fs::write(dir.path().join("derecha/uno.txt"), b"viejo").unwrap();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::F(5));
+        assert!(matches!(app.dialog, Some(Dialog::Conflict { .. })));
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert!(app.transfer.is_none());
+        assert_eq!(app.pending_count(), 1);
+        assert!(app.message_text().unwrap().contains("en pausa"));
+    }
+
+    #[test]
     fn reintenta_los_fallidos_en_vez_de_limpiar_la_cola() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
@@ -1448,6 +2137,238 @@ mod tests {
         wait_finish(&mut app);
         assert_eq!(app.queue.len(), 1);
         assert_eq!(app.queue[0].state, JobState::Failed);
+    }
+
+    #[test]
+    fn agregar_durante_la_transferencia_se_procesa_solo() {
+        let (dir, mut app) = setup();
+        let pos = |app: &App, name: &str| {
+            app.panes[0]
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap()
+        };
+        app.panes[0].cursor = pos(&app, "uno.txt");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_some());
+
+        // Sin dejar correr el ciclo: el segundo elemento entra a la cola
+        // mientras la primera tanda está en el worker.
+        std::fs::write(app.panes[0].cwd.join("otros.txt"), b"otros").unwrap();
+        app.reload_pane(0);
+        app.panes[0].cursor = pos(&app, "otros.txt");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.queue.len(), 2);
+
+        wait_finish(&mut app);
+        assert!(app.queue.iter().all(|item| item.state == JobState::Done));
+        assert!(app.queue.iter().all(|item| item.finished_at.is_some()));
+        assert!(dir.path().join("derecha/uno.txt").exists());
+        assert!(dir.path().join("derecha/otros.txt").exists());
+    }
+
+    #[test]
+    fn lo_terminado_conserva_la_hora_hasta_la_proxima_tanda() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::F(5));
+        wait_finish(&mut app);
+
+        assert_eq!(app.queue[0].state, JobState::Done);
+        assert!(app.queue[0].finished_at.is_some());
+
+        // La próxima tanda manual descarta lo terminado y arranca de nuevo.
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::F(5));
+        assert!(app.queue.iter().all(|item| item.state != JobState::Done));
+        wait_finish(&mut app);
+    }
+
+    #[test]
+    fn ctrl_z_sin_pendientes_avisa() {
+        let (_dir, mut app) = setup();
+        ctrl_z(&mut app);
+        assert!(app.dialog.is_none());
+        assert!(app.message_text().unwrap().contains("pendientes"));
+    }
+
+    #[test]
+    fn ctrl_z_comprime_lo_pendiente_en_la_zona_elegida() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Enter);
+        ctrl_z(&mut app);
+        assert!(matches!(app.dialog, Some(Dialog::Compress { .. })));
+
+        for ch in "respaldo-test".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter); // el foco pasa a la zona
+        press(&mut app, KeyCode::Char('2')); // Zona 2
+
+        assert!(app.dialog.is_none());
+        assert!(app.compression.is_some());
+
+        wait_compression(&mut app);
+        let archivo = dir.path().join("derecha/respaldo-test.tar.zst");
+        assert!(archivo.exists());
+        assert!(app
+            .summary
+            .as_ref()
+            .unwrap()
+            .contains("Comprimido: 1 archivos"));
+
+        // El archivo se puede leer y contiene el elemento de la cola.
+        let reader = zstd::Decoder::new(std::fs::File::open(&archivo).unwrap()).unwrap();
+        let mut tar = tar::Archive::new(reader);
+        let nombres: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(nombres.contains(&"uno.txt".to_string()));
+    }
+
+    #[test]
+    fn ctrl_g_comprime_en_gzip() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Enter);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Compress {
+                format: archive::Format::Gzip,
+                ..
+            })
+        ));
+
+        for ch in "copia".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        let archivo = dir.path().join("izquierda/copia.tar.gz");
+        assert!(archivo.exists());
+        let reader = flate2::read::GzDecoder::new(std::fs::File::open(&archivo).unwrap());
+        let mut tar = tar::Archive::new(reader);
+        let nombres: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(nombres.contains(&"uno.txt".to_string()));
+    }
+
+    #[test]
+    fn enter_alterna_el_foco_del_nombre_a_la_zona() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
+        ctrl_z(&mut app);
+
+        let focus = |app: &App| match &app.dialog {
+            Some(Dialog::Compress { focus, .. }) => *focus,
+            _ => panic!("sin diálogo de compresión"),
+        };
+        assert_eq!(focus(&app), CompressFocus::Name);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(focus(&app), CompressFocus::Zone);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(focus(&app), CompressFocus::Name);
+
+        // Con foco en el nombre, los dígitos forman parte del nombre.
+        press(&mut app, KeyCode::Char('1'));
+        match &app.dialog {
+            Some(Dialog::Compress { input, .. }) => assert_eq!(input, "1"),
+            _ => panic!("sin diálogo"),
+        }
+    }
+
+    #[test]
+    fn no_compila_mientras_hay_transferencia() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_some());
+
+        ctrl_z(&mut app);
+        assert!(app.dialog.is_none());
+        assert!(app.compression.is_none());
+        assert!(app.message_text().unwrap().contains("transferencia"));
+        wait_finish(&mut app);
+    }
+
+    #[test]
+    fn ctrl_d_avisa_si_no_es_un_archivo_comprimido() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        ctrl_d(&mut app);
+        assert!(app.dialog.is_none());
+        assert!(app.message_text().unwrap().contains("formato no soportado"));
+    }
+
+    #[test]
+    fn ctrl_d_descomprime_en_la_zona_elegida() {
+        use std::io::Write as _;
+
+        let (dir, mut app) = setup();
+        let gz = dir.path().join("izquierda/nota.txt.gz");
+        {
+            let file = std::fs::File::create(&gz).unwrap();
+            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::new(6));
+            encoder.write_all(b"hola gzip").unwrap();
+            encoder.finish().unwrap();
+        }
+        app.reload_pane(0);
+        app.panes[0].cursor = app.panes[0]
+            .entries
+            .iter()
+            .position(|entry| entry.name == "nota.txt.gz")
+            .unwrap();
+
+        ctrl_d(&mut app);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Decompress {
+                kind: archive::Kind::Gzip,
+                ..
+            })
+        ));
+        press(&mut app, KeyCode::Char('2'));
+        assert!(app.decompression.is_some());
+
+        wait_decompression(&mut app);
+        assert_eq!(
+            std::fs::read(dir.path().join("derecha/nota.txt")).unwrap(),
+            b"hola gzip"
+        );
+        assert!(app
+            .summary
+            .as_ref()
+            .unwrap()
+            .contains("Descomprimido: 1 elementos"));
+    }
+
+    #[test]
+    fn no_descomprime_mientras_hay_transferencia() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_some());
+
+        ctrl_d(&mut app);
+        assert!(app.dialog.is_none());
+        assert!(app.decompression.is_none());
+        assert!(app.message_text().unwrap().contains("operación en curso"));
+        wait_finish(&mut app);
     }
 
     #[test]

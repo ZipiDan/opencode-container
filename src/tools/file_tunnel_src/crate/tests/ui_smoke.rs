@@ -157,6 +157,23 @@ fn z_maximiza_el_panel_activo_y_oculta_el_resto() {
 }
 
 #[test]
+fn el_panel_maximizado_muestra_mas_atributos() {
+    let (_dir, mut app) = setup(2);
+    let normal = render(&app, 120, 30);
+    assert!(!normal.contains("Permisos"));
+
+    press(&mut app, KeyCode::Char('z'));
+    let maxima = render(&app, 120, 30);
+    assert!(maxima.contains("Permisos"));
+    assert!(maxima.contains("Dueño"));
+    assert!(maxima.contains("Modificado"));
+    assert!(
+        maxima.contains("-rw-r--r--"),
+        "faltan los permisos del archivo:\n{maxima}"
+    );
+}
+
+#[test]
 fn maximizada_oculta_los_paneles() {
     let (_dir, mut app) = setup(1);
     let normal = render(&app, 100, 30);
@@ -208,6 +225,95 @@ fn la_ayuda_documenta_tab_o_y_h() {
     assert!(screen.contains("ir a la cola"));
     assert!(screen.contains("maximizar / restaurar"));
     assert!(screen.contains("h / F1"));
+}
+
+#[test]
+fn la_cola_muestra_la_hora_de_fin() {
+    let (_dir, mut app) = setup(2);
+    app.panes[0].cursor = 1; // archivo00.txt
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::F(5));
+    for _ in 0..200 {
+        app.tick();
+        if app.transfer.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.queue[0].finished_at.is_some());
+
+    let screen = render(&app, 110, 30);
+    assert!(screen.contains("Terminado"));
+    let ahora = file_tunnel_core::fs::time::format_mtime(std::time::SystemTime::now());
+    assert!(
+        screen.contains(&ahora[..10]),
+        "falta la fecha de fin en la cola:\n{screen}"
+    );
+}
+
+#[test]
+fn el_dialogo_de_compresion_muestra_nombre_y_zonas() {
+    let (_dir, mut app) = setup(1);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Enter);
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+
+    let screen = render(&app, 110, 34);
+    assert!(screen.contains("Comprimir cola (zstd)"));
+    assert!(screen.contains("Nombre del archivo"));
+    assert!(screen.contains("Zona 1"));
+    assert!(screen.contains("Zona 2"));
+    assert!(screen.contains("Se creará: respaldo-"));
+
+    press(&mut app, KeyCode::Enter); // el foco pasa a la zona
+    let screen = render(&app, 110, 34);
+    assert!(screen.contains("Destino ◂"));
+}
+
+#[test]
+fn el_dialogo_de_compresion_cambia_de_formato() {
+    let (_dir, mut app) = setup(1);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Enter);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    let screen = render(&app, 110, 34);
+    assert!(screen.contains("Comprimir cola (gzip)"));
+    assert!(screen.contains("Se creará: respaldo-"));
+    assert!(screen.contains("Zona 1"));
+}
+
+#[test]
+fn el_dialogo_de_descompresion_muestra_formato_y_zonas() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    let gz = left.join("nota.txt.gz");
+    {
+        let file = std::fs::File::create(&gz).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::new(6));
+        encoder.write_all(b"hola").unwrap();
+        encoder.finish().unwrap();
+    }
+
+    let mut app = App::new(config(&left, &right)).unwrap();
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|entry| entry.name == "nota.txt.gz")
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+
+    let screen = render(&app, 110, 34);
+    assert!(screen.contains("Descomprimir"));
+    assert!(screen.contains("Formato: gzip (archivo único)"));
+    assert!(screen.contains("No sobrescribe"));
+    assert!(screen.contains("Zona 1"));
+    assert!(screen.contains("Zona 2"));
 }
 
 #[test]

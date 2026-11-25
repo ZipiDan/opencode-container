@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs::copy::{self, Options};
 
@@ -74,9 +74,10 @@ pub enum TransferEvent {
     ItemDone {
         index: usize,
         outcome: Outcome,
+        /// Momento en que el worker terminó ese elemento.
+        finished_at: SystemTime,
     },
     Finished {
-        skipped: usize,
         cancelled: bool,
     },
 }
@@ -101,14 +102,10 @@ pub fn spawn(jobs: Vec<Job>, verify: bool) -> Handle {
 
 fn run_jobs(jobs: Vec<Job>, verify: bool, tx: Sender<TransferEvent>, cancel: Arc<AtomicBool>) {
     let options = Options { verify };
-    let mut skipped_total = 0usize;
 
     for job in jobs {
         if cancel.load(Ordering::SeqCst) {
-            let _ = tx.send(TransferEvent::Finished {
-                skipped: skipped_total,
-                cancelled: true,
-            });
+            let _ = tx.send(TransferEvent::Finished { cancelled: true });
             return;
         }
 
@@ -116,6 +113,7 @@ fn run_jobs(jobs: Vec<Job>, verify: bool, tx: Sender<TransferEvent>, cancel: Arc
             let _ = tx.send(TransferEvent::ItemDone {
                 index: job.index,
                 outcome: Outcome::Skipped,
+                finished_at: SystemTime::now(),
             });
             continue;
         }
@@ -149,11 +147,11 @@ fn run_jobs(jobs: Vec<Job>, verify: bool, tx: Sender<TransferEvent>, cancel: Arc
         };
 
         match result {
-            Ok(report) => {
-                skipped_total += report.skipped;
+            Ok(_report) => {
                 let _ = tx.send(TransferEvent::ItemDone {
                     index: job.index,
                     outcome: Outcome::Done,
+                    finished_at: SystemTime::now(),
                 });
             }
             Err(message) => {
@@ -161,25 +159,21 @@ fn run_jobs(jobs: Vec<Job>, verify: bool, tx: Sender<TransferEvent>, cancel: Arc
                     let _ = tx.send(TransferEvent::ItemDone {
                         index: job.index,
                         outcome: Outcome::Cancelled,
+                        finished_at: SystemTime::now(),
                     });
-                    let _ = tx.send(TransferEvent::Finished {
-                        skipped: skipped_total,
-                        cancelled: true,
-                    });
+                    let _ = tx.send(TransferEvent::Finished { cancelled: true });
                     return;
                 }
                 let _ = tx.send(TransferEvent::ItemDone {
                     index: job.index,
                     outcome: Outcome::Failed(message),
+                    finished_at: SystemTime::now(),
                 });
             }
         }
     }
 
-    let _ = tx.send(TransferEvent::Finished {
-        skipped: skipped_total,
-        cancelled: false,
-    });
+    let _ = tx.send(TransferEvent::Finished { cancelled: false });
 }
 
 #[cfg(test)]
@@ -241,10 +235,7 @@ mod tests {
         assert_eq!(done, 2);
         assert!(matches!(
             events.last(),
-            Some(TransferEvent::Finished {
-                cancelled: false,
-                ..
-            })
+            Some(TransferEvent::Finished { cancelled: false })
         ));
         assert_eq!(
             std::fs::read(dir.path().join("copia-uno.txt")).unwrap(),

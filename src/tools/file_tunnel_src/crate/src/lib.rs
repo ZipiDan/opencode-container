@@ -9,6 +9,7 @@
 //! mismo trait, sin tocar `ui/`.
 
 pub mod app;
+pub mod archive;
 pub mod cli;
 pub mod format;
 pub mod fs;

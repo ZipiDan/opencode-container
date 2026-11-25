@@ -14,8 +14,8 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, Dialog};
-use crate::format::{format_bytes, sanitize};
+use crate::app::{App, CompressFocus, Dialog};
+use crate::format::{format_bytes, sanitize, truncate_middle};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(dialog) = &app.dialog else {
@@ -48,8 +48,24 @@ fn content(dialog: &Dialog, app: &App) -> (&'static str, Vec<Line<'static>>, u16
     match dialog {
         Dialog::Help => ("Ayuda", help_lines(), 78),
         Dialog::Mkdir { input, error } => ("Nueva carpeta", mkdir_lines(input, error), 62),
+        Dialog::Compress {
+            format,
+            input,
+            focus,
+            error,
+        } => (
+            match format {
+                crate::archive::Format::Zstd => "Comprimir cola (zstd)",
+                crate::archive::Format::Gzip => "Comprimir cola (gzip)",
+            },
+            compress_lines(app, *format, input, *focus, error),
+            80,
+        ),
         Dialog::ConfirmDelete { path, is_dir } => {
             ("Confirmar borrado", confirm_delete_lines(path, *is_dir), 74)
+        }
+        Dialog::Decompress { path, kind } => {
+            ("Descomprimir", decompress_lines(app, path, *kind), 80)
         }
         Dialog::Conflict { indexes, pos } => (
             "Conflicto de destino",
@@ -83,7 +99,10 @@ fn help_lines() -> Vec<Line<'static>> {
         ("F8", "borrar (pide confirmación)"),
         ("Ctrl-H", "mostrar u ocultar archivos ocultos"),
         ("o", "ir a la cola · maximizar / restaurar"),
-        ("z", "maximizar / restaurar la zona activa"),
+        ("z", "maximizar / restaurar (atributos extra en paneles)"),
+        ("Ctrl-z", "comprimir la cola en .tar.zst"),
+        ("Ctrl-g", "comprimir la cola en .tar.gz"),
+        ("Ctrl-d", "descomprimir el archivo bajo el cursor"),
         ("h / F1", "esta ayuda"),
         ("Esc", "cancelar transferencia · salir de la cola"),
         ("F10 / q", "salir"),
@@ -93,6 +112,10 @@ fn help_lines() -> Vec<Line<'static>> {
         lines.push(key_line(key, description));
     }
     lines.push(Line::from(""));
+    lines.push(Line::styled(
+        "Podés seguir agregando mientras copia: sigue solo al terminar la tanda.",
+        Style::default().fg(Color::DarkGray),
+    ));
     lines.push(Line::styled(
         "Los conflictos de destino se preguntan antes de empezar.",
         Style::default().fg(Color::DarkGray),
@@ -115,6 +138,136 @@ fn mkdir_lines(input: &str, error: &Option<String>) -> Vec<Line<'static>> {
     }
     lines.push(Line::styled(
         "Enter crea · Esc cancela",
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines
+}
+
+fn compress_lines(
+    app: &App,
+    format: crate::archive::Format,
+    input: &str,
+    focus: CompressFocus,
+    error: &Option<String>,
+) -> Vec<Line<'static>> {
+    let final_name = crate::archive::output_name(input, format);
+    let mut lines = vec![
+        Line::from("Nombre del archivo (vacío usa el sugerido):"),
+        Line::from(""),
+    ];
+
+    let name_style = if focus == CompressFocus::Name {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let cursor = if focus == CompressFocus::Name {
+        "▏"
+    } else {
+        ""
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            if focus == CompressFocus::Name {
+                "> "
+            } else {
+                "  "
+            },
+            name_style,
+        ),
+        Span::styled(format!("{}{cursor}", sanitize(input)), name_style),
+    ]));
+    lines.push(Line::styled(
+        format!("Se creará: {final_name}"),
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines.push(Line::from(""));
+
+    let zone_style = if focus == CompressFocus::Zone {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    lines.push(Line::styled(
+        format!(
+            "Destino{}",
+            if focus == CompressFocus::Zone {
+                " ◂"
+            } else {
+                ""
+            }
+        ),
+        zone_style,
+    ));
+    for (index, pane) in app.panes.iter().enumerate() {
+        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), 48);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" [{}] ", index + 1), zone_style),
+            Span::styled(format!("{:<7}", pane.zone.title()), zone_style),
+            Span::styled(path, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            sanitize(error),
+            Style::default().fg(Color::Red),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "Enter cambia de campo · 1/2 elige la zona · Esc cancela",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines
+}
+
+fn decompress_lines(
+    app: &App,
+    path: &std::path::Path,
+    kind: crate::archive::Kind,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(format!(
+            "Archivo: {}",
+            sanitize(&path.display().to_string())
+        )),
+        Line::styled(
+            format!("Formato: {}", kind.describe()),
+            Style::default().fg(Color::Gray),
+        ),
+        Line::styled(
+            "No sobrescribe: lo que ya exista se omite.",
+            Style::default().fg(Color::DarkGray),
+        ),
+        Line::from(""),
+        Line::styled("Destino:", Style::default().fg(Color::Cyan)),
+    ];
+
+    for (index, pane) in app.panes.iter().enumerate() {
+        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), 48);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" [{}] ", index + 1),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<7}", pane.zone.title()),
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(path, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::styled(
+        "1/2 elige la zona · Esc cancela",
         Style::default().fg(Color::DarkGray),
     ));
     lines

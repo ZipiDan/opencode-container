@@ -275,7 +275,10 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   permisos, dueño:grupo, fecha con segundos y destino del symlink), `Ctrl-Z`/`Ctrl-G`
   comprimen la cola pendiente en `.tar.zst`/`.tar.gz` (diálogo nombre + Zona 1/2),
   `Ctrl-D` descomprime el archivo bajo el cursor (`.tar.*` extrae, `.gz`/`.zst`
-  archivo único) eligiendo Zona 1/2,
+  archivo único) eligiendo Zona 1/2, `p` alterna la cola entre pendientes y
+  procesados (con foco en la cola), `F8` en pendientes elimina **masivamente** todos los
+  archivos de la cola (confirmación con cantidad, borrado en segundo plano); en
+  procesados no aplica (Del quita una entrada),
   `Enter`/`Insert` agregan a la cola, `Del` quita, `F5`/`C` copian, `F6`/`M`
   mueven, `F7` crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos,
   `h`/`F1` ayuda, `F10`/`q` sale, `Esc` cancela o sale de la cola.
@@ -285,9 +288,13 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   recreados; mover usa `rename` y cae a copia+borrado (EXDEV/mezcla); archivos
   especiales omitidos e informados; `--verify` SHA-256 opcional.
 - **Cola en segundo plano**: se pueden agregar elementos mientras el worker
-  procesa; al terminar una tanda arranca la siguiente con lo pendiente. Cada
-  fila muestra la hora de fin (`Terminado`); lo terminado se descarta al iniciar
-  una tanda manual nueva.
+  procesa; al terminar una tanda arranca la siguiente con lo pendiente. La cola
+  tiene dos vistas (`p`): pendientes y procesados; cada fila procesada muestra
+  la operación (`copiado`, `movido`, `comprimido zstd/gzip`, …) y la hora de
+  fin. Lo comprimido deja de estar pendiente y pasa al historial; `F8` en
+  pendientes es otro procesamiento masivo: elimina del disco todos los
+  pendientes (diálogo con elementos/archivos/bytes), en segundo plano, y cada
+  uno pasa al historial como `eliminado`. En procesados `F8` no aplica.
 - **Compresión `Ctrl-Z`/`Ctrl-G`**: empaqueta los pendientes en `.tar.zst`
   (zstd 6) o `.tar.gz` (gzip 6, `flate2`+`miniz_oxide`, Rust puro) con nombre y
   Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en

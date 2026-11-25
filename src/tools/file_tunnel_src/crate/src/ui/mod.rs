@@ -164,7 +164,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let zones = layout_zones(area, app.queue.len(), app.maximized);
+    let zones = layout_zones(area, app.visible_count(), app.maximized);
     header::render(frame, zones.header, app);
     if matches!(app.maximized, None | Some(Focus::Left)) {
         pane::render(

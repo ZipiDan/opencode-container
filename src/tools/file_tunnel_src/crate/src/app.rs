@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::archive;
 use crate::cli::Config;
+use crate::delete;
 use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
 use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
@@ -61,17 +62,6 @@ pub enum JobState {
 }
 
 impl JobState {
-    pub fn label(self) -> &'static str {
-        match self {
-            JobState::Pending => "pendiente",
-            JobState::Running => "en curso",
-            JobState::Done => "listo",
-            JobState::Skipped => "salteado",
-            JobState::Failed => "error",
-            JobState::Cancelled => "cancelado",
-        }
-    }
-
     fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -151,6 +141,60 @@ impl Pane {
     }
 }
 
+/// Operación que produjo (o va a producir) un elemento de la cola.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Copy,
+    Move,
+    CompressZstd,
+    CompressGzip,
+    Delete,
+}
+
+impl Operation {
+    fn gerund(self) -> &'static str {
+        match self {
+            Operation::Copy => "copiando",
+            Operation::Move => "moviendo",
+            Operation::CompressZstd | Operation::CompressGzip => "comprimiendo",
+            Operation::Delete => "eliminando",
+        }
+    }
+
+    fn past(self) -> &'static str {
+        match self {
+            Operation::Copy => "copiado",
+            Operation::Move => "movido",
+            Operation::CompressZstd => "comprimido zstd",
+            Operation::CompressGzip => "comprimido gzip",
+            Operation::Delete => "eliminado",
+        }
+    }
+}
+
+/// Vista de la cola: lo que falta procesar o el historial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueView {
+    Pending,
+    Processed,
+}
+
+impl QueueView {
+    pub fn label(self) -> &'static str {
+        match self {
+            QueueView::Pending => "pendientes",
+            QueueView::Processed => "procesados",
+        }
+    }
+
+    fn matches(self, state: JobState) -> bool {
+        match self {
+            QueueView::Pending => matches!(state, JobState::Pending | JobState::Running),
+            QueueView::Processed => !matches!(state, JobState::Pending | JobState::Running),
+        }
+    }
+}
+
 pub struct QueueItem {
     pub source: PathBuf,
     pub target: PathBuf,
@@ -159,9 +203,24 @@ pub struct QueueItem {
     pub files: usize,
     pub action: Action,
     pub state: JobState,
+    pub operation: Operation,
     pub error: Option<String>,
     /// Momento en que el worker terminó este elemento; `None` mientras espera.
     pub finished_at: Option<SystemTime>,
+}
+
+impl QueueItem {
+    /// Texto de la columna Estado: para procesados describe la operación.
+    pub fn status_label(&self) -> &'static str {
+        match self.state {
+            JobState::Pending => "pendiente",
+            JobState::Running => self.operation.gerund(),
+            JobState::Done => self.operation.past(),
+            JobState::Skipped => "salteado",
+            JobState::Failed => "error",
+            JobState::Cancelled => "cancelado",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +248,11 @@ pub enum Dialog {
     ConfirmDelete {
         path: PathBuf,
         is_dir: bool,
+    },
+    ConfirmBulkDelete {
+        items: usize,
+        files: usize,
+        bytes: u64,
     },
     Conflict {
         indexes: Vec<usize>,
@@ -310,11 +374,18 @@ pub struct CompressionRun {
     pub current_name: String,
     pub speed: SpeedSampler,
     pub archive_name: String,
+    pub items: Vec<usize>,
+    pub operation: Operation,
     pub cancelled: bool,
 }
 
 impl CompressionRun {
-    fn new(handle: archive::Handle, archive_name: String) -> Self {
+    fn new(
+        handle: archive::Handle,
+        archive_name: String,
+        items: Vec<usize>,
+        operation: Operation,
+    ) -> Self {
         Self {
             rx: handle.rx,
             cancel: handle.cancel,
@@ -326,6 +397,8 @@ impl CompressionRun {
             current_name: String::new(),
             speed: SpeedSampler::new(),
             archive_name,
+            items,
+            operation,
             cancelled: false,
         }
     }
@@ -344,6 +417,44 @@ impl CompressionRun {
         }
         let remaining = (self.total_bytes - self.done_bytes) as f64 / self.speed.bps;
         Some(Duration::from_secs_f64(remaining))
+    }
+}
+
+pub struct DeletionRun {
+    rx: std::sync::mpsc::Receiver<delete::Event>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub started: Instant,
+    pub total: usize,
+    pub done: usize,
+    pub ok: usize,
+    pub errors: Vec<(String, String)>,
+    pub bytes: u64,
+    pub current: String,
+    pub cancelled: bool,
+}
+
+impl DeletionRun {
+    fn new(handle: delete::Handle, total: usize, bytes: u64) -> Self {
+        Self {
+            rx: handle.rx,
+            cancel: handle.cancel,
+            started: Instant::now(),
+            total,
+            done: 0,
+            ok: 0,
+            errors: Vec::new(),
+            bytes,
+            current: String::new(),
+            cancelled: false,
+        }
+    }
+
+    pub fn ratio(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f64 / self.total as f64).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -398,6 +509,7 @@ pub struct App {
     pub focus: Focus,
     pub queue: Vec<QueueItem>,
     pub queue_cursor: usize,
+    pub queue_view: QueueView,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -405,6 +517,7 @@ pub struct App {
     pub transfer: Option<TransferRun>,
     pub compression: Option<CompressionRun>,
     pub decompression: Option<DecompressionRun>,
+    pub deletion: Option<DeletionRun>,
     pub show_hidden: bool,
     pub verify: bool,
     pub summary: Option<String>,
@@ -415,6 +528,8 @@ pub struct App {
     queue_return: Option<Focus>,
     /// Inicio de la tanda completa (puede abarcar varias batches seguidas).
     session_started: Option<Instant>,
+    /// Marca de pared de esa misma tanda, para separar el historial previo.
+    session_wall: Option<SystemTime>,
 }
 
 impl App {
@@ -429,11 +544,13 @@ impl App {
             focus: Focus::Left,
             queue: Vec::new(),
             queue_cursor: 0,
+            queue_view: QueueView::Pending,
             maximized: None,
             dialog: None,
             transfer: None,
             compression: None,
             decompression: None,
+            deletion: None,
             show_hidden: config.show_hidden,
             verify: config.verify,
             summary: None,
@@ -442,6 +559,7 @@ impl App {
             pending_mode: None,
             queue_return: None,
             session_started: None,
+            session_wall: None,
         };
         app.reload_pane(0);
         app.reload_pane(1);
@@ -487,6 +605,165 @@ impl App {
             .count()
     }
 
+    /// Índices reales de la cola visibles en la vista activa.
+    pub fn visible_queue_indices(&self) -> Vec<usize> {
+        self.queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| self.queue_view.matches(item.state))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| self.queue_view.matches(item.state))
+            .count()
+    }
+
+    pub fn visible_bytes(&self) -> u64 {
+        self.queue
+            .iter()
+            .filter(|item| self.queue_view.matches(item.state))
+            .map(|item| item.size)
+            .sum()
+    }
+
+    fn clamp_queue_cursor(&mut self) {
+        self.queue_cursor = self
+            .queue_cursor
+            .min(self.visible_count().saturating_sub(1));
+    }
+
+    fn toggle_queue_view(&mut self) {
+        self.queue_view = match self.queue_view {
+            QueueView::Pending => QueueView::Processed,
+            QueueView::Processed => QueueView::Pending,
+        };
+        self.queue_cursor = 0;
+    }
+
+    /// F8 en la cola de pendientes: borrado masivo de todos los pendientes,
+    /// como F5/F6 procesan toda la cola de una vez.
+    fn ask_bulk_delete(&mut self) {
+        if self.is_busy() {
+            self.set_message("hay una operación en curso: esperá o cancelá con Esc");
+            return;
+        }
+        if self.queue_view != QueueView::Pending {
+            self.set_message(
+                "F8 elimina la cola de pendientes; en procesados usá Del para quitar una entrada",
+            );
+            return;
+        }
+        let pending: Vec<&QueueItem> = self
+            .queue
+            .iter()
+            .filter(|item| item.state == JobState::Pending)
+            .collect();
+        if pending.is_empty() {
+            self.set_message("no hay pendientes para eliminar");
+            return;
+        }
+        let items = pending.len();
+        let files = pending.iter().map(|item| item.files).sum();
+        let bytes = pending.iter().map(|item| item.size).sum();
+        self.dialog = Some(Dialog::ConfirmBulkDelete {
+            items,
+            files,
+            bytes,
+        });
+    }
+
+    fn start_deletion(&mut self) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("hay una operación en curso".to_string());
+        }
+        let pending: Vec<usize> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.state == JobState::Pending)
+            .map(|(index, _)| index)
+            .collect();
+        if pending.is_empty() {
+            return Err("no hay pendientes para eliminar".to_string());
+        }
+        let items = pending
+            .iter()
+            .map(|&index| delete::Item {
+                index,
+                path: self.queue[index].source.clone(),
+            })
+            .collect();
+        let bytes = pending.iter().map(|&index| self.queue[index].size).sum();
+
+        let handle = delete::spawn(items);
+        self.deletion = Some(DeletionRun::new(handle, pending.len(), bytes));
+        self.summary = None;
+        self.dialog = None;
+        Ok(())
+    }
+
+    fn cancel_deletion(&mut self) {
+        let Some(run) = &self.deletion else {
+            return;
+        };
+        run.cancel.store(true, Ordering::SeqCst);
+        self.set_message("cancelando borrado…");
+    }
+
+    fn finish_deletion(&mut self, cancelled: bool) {
+        let Some(run) = self.deletion.take() else {
+            return;
+        };
+        self.reload_pane(0);
+        self.reload_pane(1);
+        self.clamp_queue_cursor();
+
+        let mut text = format!(
+            "Eliminado: {} elementos ({}) en {}",
+            run.ok,
+            format_bytes(run.bytes),
+            format_eta(run.started.elapsed())
+        );
+        if !run.errors.is_empty() {
+            text.push_str(&format!(" · {} con error", run.errors.len()));
+        }
+        if cancelled {
+            text.push_str(" · cancelado");
+        }
+        self.summary = Some(text);
+
+        if !run.errors.is_empty() {
+            let mut lines = vec![format!(
+                "{} elemento(s) no se pudieron borrar:",
+                run.errors.len()
+            )];
+            for (source, error) in run.errors.iter().take(8) {
+                lines.push(source.clone());
+                lines.push(format!("  {error}"));
+            }
+            if run.errors.len() > 8 {
+                lines.push(format!("… y {} más", run.errors.len() - 8));
+            }
+            lines.push(String::new());
+            lines.push("Enter o Esc para cerrar".to_string());
+            self.dialog = Some(Dialog::Error {
+                title: "Error de borrado".to_string(),
+                lines,
+            });
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.transfer.is_some()
+            || self.compression.is_some()
+            || self.decompression.is_some()
+            || self.deletion.is_some()
+    }
+
     pub fn message_text(&self) -> Option<&str> {
         self.message.as_ref().map(|(text, _)| text.as_str())
     }
@@ -513,6 +790,8 @@ impl App {
                 self.cancel_compression();
             } else if self.decompression.is_some() {
                 self.cancel_decompression();
+            } else if self.deletion.is_some() {
+                self.cancel_deletion();
             } else {
                 self.should_quit = true;
             }
@@ -533,6 +812,11 @@ impl App {
                 self.dialog = Some(Dialog::Help)
             }
             KeyCode::Char('o') => self.activate_queue(),
+            KeyCode::Char('p') => {
+                if self.focus == Focus::Queue {
+                    self.toggle_queue_view();
+                }
+            }
             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_compress_dialog(archive::Format::Zstd)
             }
@@ -564,7 +848,13 @@ impl App {
                     error: None,
                 })
             }
-            KeyCode::F(8) => self.ask_delete(),
+            KeyCode::F(8) => {
+                if self.focus == Focus::Queue {
+                    self.ask_bulk_delete();
+                } else {
+                    self.ask_delete();
+                }
+            }
             _ => {}
         }
     }
@@ -580,6 +870,10 @@ impl App {
         }
         if self.decompression.is_some() {
             self.set_message("descompresión en curso: Esc para cancelar");
+            return;
+        }
+        if self.deletion.is_some() {
+            self.set_message("borrado en curso: Esc para cancelar");
             return;
         }
         self.should_quit = true;
@@ -626,9 +920,12 @@ impl App {
         self.maximized = None;
     }
 
-    /// Restaura el tamaño normal y vuelve al panel de origen.
+    /// Restaura el tamaño normal, vuelve al panel de origen y deja la cola en
+    /// la vista de pendientes: al volver a entrar siempre se ve lo que falta.
     fn leave_queue(&mut self) {
         self.maximized = None;
+        self.queue_view = QueueView::Pending;
+        self.queue_cursor = 0;
         self.focus = self.queue_return.unwrap_or(Focus::Left);
     }
 
@@ -645,6 +942,10 @@ impl App {
             self.cancel_decompression();
             return;
         }
+        if self.deletion.is_some() {
+            self.cancel_deletion();
+            return;
+        }
         if self.focus == Focus::Queue {
             self.leave_queue();
             return;
@@ -656,10 +957,11 @@ impl App {
 
     fn move_focus(&mut self, delta: isize) {
         if self.focus == Focus::Queue {
-            if self.queue.is_empty() {
+            let count = self.visible_count();
+            if count == 0 {
                 return;
             }
-            let last = self.queue.len() as isize - 1;
+            let last = count as isize - 1;
             self.queue_cursor = (self.queue_cursor as isize + delta).clamp(0, last) as usize;
             return;
         }
@@ -673,7 +975,7 @@ impl App {
             self.queue_cursor = if start {
                 0
             } else {
-                self.queue.len().saturating_sub(1)
+                self.visible_count().saturating_sub(1)
             };
             return;
         }
@@ -760,9 +1062,9 @@ impl App {
 
         if toggle {
             if let Some(position) = self.queue.iter().position(|item| item.source == entry.path) {
-                // Quitar mientras el worker recorre la cola rompería los
-                // índices de los eventos; sólo se permite en reposo.
-                if self.transfer.is_some() {
+                // Quitar mientras hay una operación rompería los índices de
+                // los eventos o de la compresión; sólo se permite en reposo.
+                if self.is_busy() {
                     self.set_message("no se puede quitar de la cola mientras se procesa");
                     return;
                 }
@@ -799,6 +1101,7 @@ impl App {
             files,
             action: Action::Overwrite,
             state: JobState::Pending,
+            operation: Operation::Copy,
             error: None,
             finished_at: None,
         });
@@ -814,11 +1117,14 @@ impl App {
     }
 
     fn remove_queue_item(&mut self) {
-        if self.focus != Focus::Queue || self.queue.is_empty() || self.transfer.is_some() {
+        if self.focus != Focus::Queue || self.is_busy() {
             return;
         }
-        let item = self.queue.remove(self.queue_cursor);
-        self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
+        let Some(index) = self.visible_queue_indices().get(self.queue_cursor).copied() else {
+            return;
+        };
+        let item = self.queue.remove(index);
+        self.clamp_queue_cursor();
         self.set_message(format!("quitado de la cola: {}", item.source.display()));
     }
 
@@ -827,33 +1133,32 @@ impl App {
             self.set_message("ya hay una transferencia en curso; podés seguir agregando a la cola");
             return;
         }
-        if self.compression.is_some() || self.decompression.is_some() {
+        if self.compression.is_some() || self.decompression.is_some() || self.deletion.is_some() {
             self.set_message("hay una operación en curso: esperá o cancelá con Esc");
             return;
         }
-        // Tanda manual nueva: lo ya terminado cumplió y no se vuelve a copiar.
-        self.queue
-            .retain(|item| !matches!(item.state, JobState::Done | JobState::Skipped));
-        self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
-
-        if self.queue.is_empty() {
-            self.enqueue_selected(false);
-            if self.queue.is_empty() {
-                self.set_message("no hay nada para transferir");
-                return;
-            }
-        }
         // Los fallidos o cancelados se reintentan; los conflictos se vuelven a
-        // preguntar porque el destino pudo cambiar.
+        // preguntar porque el destino pudo cambiar. El historial no se toca.
         for item in &mut self.queue {
             if matches!(item.state, JobState::Failed | JobState::Cancelled) {
                 item.state = JobState::Pending;
                 item.error = None;
                 item.finished_at = None;
             }
-            item.action = Action::Overwrite;
+            if !item.state.is_terminal() {
+                item.action = Action::Overwrite;
+            }
+        }
+
+        if self.pending_count() == 0 {
+            self.enqueue_selected(false);
+            if self.pending_count() == 0 {
+                self.set_message("no hay nada para transferir");
+                return;
+            }
         }
         self.session_started = Some(Instant::now());
+        self.session_wall = Some(SystemTime::now());
         self.begin_batch(mode);
     }
 
@@ -898,6 +1203,13 @@ impl App {
             .filter(|(_, item)| !item.state.is_terminal())
             .map(|(index, _)| index)
             .collect();
+        let operation = match mode {
+            Mode::Copy => Operation::Copy,
+            Mode::Move => Operation::Move,
+        };
+        for &index in &active {
+            self.queue[index].operation = operation;
+        }
         let jobs: Vec<transfer::Job> = active
             .iter()
             .map(|&index| {
@@ -944,8 +1256,8 @@ impl App {
             self.set_message("transferencia en curso: esperá o cancelá");
             return;
         }
-        if self.compression.is_some() || self.decompression.is_some() {
-            self.set_message("ya hay una compresión o descompresión en curso");
+        if self.compression.is_some() || self.decompression.is_some() || self.deletion.is_some() {
+            self.set_message("ya hay una operación en curso");
             return;
         }
         if self.pending_count() == 0 {
@@ -969,18 +1281,27 @@ impl App {
         if self.transfer.is_some() {
             return Err("hay una transferencia en curso".to_string());
         }
-        if self.compression.is_some() || self.decompression.is_some() {
-            return Err("ya hay una compresión o descompresión en curso".to_string());
+        if self.compression.is_some() || self.decompression.is_some() || self.deletion.is_some() {
+            return Err("ya hay una operación en curso".to_string());
         }
-        let sources: Vec<PathBuf> = self
+        let items: Vec<usize> = self
             .queue
             .iter()
-            .filter(|item| item.state == JobState::Pending)
-            .map(|item| item.source.clone())
+            .enumerate()
+            .filter(|(_, item)| item.state == JobState::Pending)
+            .map(|(index, _)| index)
             .collect();
-        if sources.is_empty() {
+        if items.is_empty() {
             return Err("no hay elementos pendientes en la cola".to_string());
         }
+        let sources: Vec<PathBuf> = items
+            .iter()
+            .map(|&index| self.queue[index].source.clone())
+            .collect();
+        let operation = match format {
+            archive::Format::Zstd => Operation::CompressZstd,
+            archive::Format::Gzip => Operation::CompressGzip,
+        };
 
         let name = archive::output_name(input, format);
         if name == "." || name == ".." || name.contains('/') || name.is_empty() {
@@ -996,7 +1317,7 @@ impl App {
             output: target,
             format,
         });
-        self.compression = Some(CompressionRun::new(handle, name));
+        self.compression = Some(CompressionRun::new(handle, name, items, operation));
         self.summary = None;
         self.dialog = None;
         Ok(())
@@ -1011,7 +1332,7 @@ impl App {
     }
 
     fn open_decompress_dialog(&mut self) {
-        if self.transfer.is_some() || self.compression.is_some() || self.decompression.is_some() {
+        if self.is_busy() {
             self.set_message("hay una operación en curso: esperá o cancelá con Esc");
             return;
         }
@@ -1041,7 +1362,7 @@ impl App {
         path: PathBuf,
         kind: archive::Kind,
     ) -> Result<(), String> {
-        if self.transfer.is_some() || self.compression.is_some() || self.decompression.is_some() {
+        if self.is_busy() {
             return Err("hay una operación en curso".to_string());
         }
         let destination = self.panes[zone].cwd.clone();
@@ -1127,6 +1448,21 @@ impl App {
 
         match result {
             Ok(summary) => {
+                // Lo comprimido deja de estar pendiente: pasa al historial con
+                // su operación y su hora, igual que copiados y movidos.
+                let now = SystemTime::now();
+                for &index in &run.items {
+                    if let Some(item) = self.queue.get_mut(index) {
+                        if matches!(item.state, JobState::Pending | JobState::Running) {
+                            item.state = JobState::Done;
+                            item.operation = run.operation;
+                            item.finished_at = Some(now);
+                            item.error = None;
+                        }
+                    }
+                }
+                self.clamp_queue_cursor();
+
                 let mut text = format!(
                     "Comprimido: {} archivos ({} → {}) en {} · {}",
                     summary.files,
@@ -1314,6 +1650,15 @@ impl App {
                 }
                 _ => self.dialog = None,
             },
+            Dialog::ConfirmBulkDelete { .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.dialog = None;
+                    if let Err(message) = self.start_deletion() {
+                        self.set_message(message);
+                    }
+                }
+                _ => self.dialog = None,
+            },
             Dialog::Conflict { indexes, pos } => {
                 self.handle_conflict_key(indexes, pos, key);
             }
@@ -1405,6 +1750,21 @@ impl App {
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         worker_lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut delete_events = Vec::new();
+        let mut delete_lost = false;
+        if let Some(run) = &self.deletion {
+            loop {
+                match run.rx.try_recv() {
+                    Ok(event) => delete_events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        delete_lost = true;
                         break;
                     }
                 }
@@ -1532,6 +1892,65 @@ impl App {
         if let Some(run) = &mut self.transfer {
             run.sample_speed();
         }
+        let mut delete_finished = None;
+        for event in delete_events {
+            match event {
+                delete::Event::Started { total } => {
+                    if let Some(run) = &mut self.deletion {
+                        run.total = total;
+                    }
+                }
+                delete::Event::ItemStarted { index } => {
+                    if let Some(item) = self.queue.get_mut(index) {
+                        item.state = JobState::Running;
+                    }
+                    if let Some(run) = &mut self.deletion {
+                        run.current = self
+                            .queue
+                            .get(index)
+                            .map(|item| item.source.display().to_string())
+                            .unwrap_or_default();
+                    }
+                }
+                delete::Event::ItemDone {
+                    index,
+                    result,
+                    finished_at,
+                } => {
+                    if let Some(run) = &mut self.deletion {
+                        run.done += 1;
+                        match &result {
+                            Ok(()) => run.ok += 1,
+                            Err(error) => run.errors.push((
+                                self.queue
+                                    .get(index)
+                                    .map(|item| item.source.display().to_string())
+                                    .unwrap_or_default(),
+                                error.clone(),
+                            )),
+                        }
+                    }
+                    if let Some(item) = self.queue.get_mut(index) {
+                        item.finished_at = Some(finished_at);
+                        match result {
+                            Ok(()) => {
+                                item.state = JobState::Done;
+                                item.operation = Operation::Delete;
+                                item.error = None;
+                            }
+                            Err(error) => {
+                                item.state = JobState::Failed;
+                                item.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                delete::Event::Finished { cancelled } => {
+                    delete_finished = Some(cancelled);
+                }
+            }
+        }
+
         let mut extract_finished = None;
         for event in extract_events {
             match event {
@@ -1558,6 +1977,14 @@ impl App {
         if let Some(run) = &mut self.decompression {
             run.speed.sample(run.done_bytes);
         }
+        if let Some(cancelled) = delete_finished {
+            self.finish_deletion(cancelled);
+        } else if delete_lost {
+            if let Some(run) = self.deletion.take() {
+                let _ = run;
+                self.summary = Some("el borrado terminó sin avisar".to_string());
+            }
+        }
         if let Some((result, cancelled)) = extract_finished {
             self.finish_decompression(result, cancelled);
         } else if extract_lost {
@@ -1574,6 +2001,7 @@ impl App {
                 self.summary = Some("la compresión terminó sin avisar".to_string());
             }
         }
+        self.clamp_queue_cursor();
         if let Some(cancelled) = finished {
             self.finish_transfer(cancelled);
         } else if worker_lost {
@@ -1629,30 +2057,37 @@ impl App {
             .take()
             .map(|started| started.elapsed())
             .unwrap_or_default();
+        // Sólo cuenta lo terminado en esta tanda: el historial previo queda en
+        // la vista de procesados pero no infla el resumen.
+        let wall = self.session_wall.take();
+        let in_session = |item: &QueueItem| {
+            wall.is_none_or(|wall| item.finished_at.is_some_and(|finished| finished >= wall))
+        };
 
         let done = self
             .queue
             .iter()
-            .filter(|item| item.state == JobState::Done)
+            .filter(|item| item.state == JobState::Done && in_session(item))
             .count();
         let skipped = self
             .queue
             .iter()
-            .filter(|item| item.state == JobState::Skipped)
+            .filter(|item| item.state == JobState::Skipped && in_session(item))
             .count();
         let cancelled = self
             .queue
             .iter()
-            .any(|item| item.state == JobState::Cancelled);
+            .any(|item| item.state == JobState::Cancelled && in_session(item));
         let done_bytes: u64 = self
             .queue
             .iter()
-            .filter(|item| item.state == JobState::Done)
+            .filter(|item| item.state == JobState::Done && in_session(item))
             .map(|item| item.size)
             .sum();
         let failed: Vec<(String, String)> = self
             .queue
             .iter()
+            .filter(|item| in_session(item))
             .filter_map(|item| {
                 item.error
                     .as_ref()
@@ -1677,6 +2112,7 @@ impl App {
             summary.push_str(" · cancelado");
         }
         self.summary = Some(summary);
+        self.clamp_queue_cursor();
 
         if !failed.is_empty() {
             let mut lines = vec![format!("{} elemento(s) fallaron:", failed.len())];
@@ -1820,6 +2256,25 @@ mod tests {
         press(&mut app, KeyCode::Char('o'));
         assert_eq!(app.focus, Focus::Queue);
         assert!(!app.is_maximized(Focus::Queue));
+    }
+
+    #[test]
+    fn salir_de_la_cola_vuelve_a_la_vista_de_pendientes() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.queue_view, QueueView::Processed);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.queue_view, QueueView::Pending);
+
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.queue_view, QueueView::Processed);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.queue_view, QueueView::Pending);
     }
 
     #[test]
@@ -2050,6 +2505,17 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
     }
 
+    fn wait_deletion(app: &mut App) {
+        for _ in 0..300 {
+            app.tick();
+            if app.deletion.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("el borrado no terminó a tiempo");
+    }
+
     fn wait_decompression(app: &mut App) {
         for _ in 0..300 {
             app.tick();
@@ -2170,21 +2636,100 @@ mod tests {
     }
 
     #[test]
-    fn lo_terminado_conserva_la_hora_hasta_la_proxima_tanda() {
-        let (_dir, mut app) = setup();
+    fn lo_terminado_queda_en_procesados_hasta_que_se_quita() {
+        let (dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::F(5));
         wait_finish(&mut app);
 
         assert_eq!(app.queue[0].state, JobState::Done);
+        assert_eq!(app.queue[0].operation, Operation::Copy);
         assert!(app.queue[0].finished_at.is_some());
+        assert_eq!(app.visible_count(), 0, "en pendientes ya no aparece");
 
-        // La próxima tanda manual descarta lo terminado y arranca de nuevo.
+        // p cambia a procesados; Del quita la entrada sin tocar el archivo.
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.visible_count(), 1);
+        press(&mut app, KeyCode::Delete);
+        assert!(app.queue.is_empty());
+        assert!(dir.path().join("derecha/uno.txt").exists());
+    }
+
+    #[test]
+    fn f8_en_pendientes_borra_todo_masivamente() {
+        let (dir, mut app) = setup();
+        std::fs::write(dir.path().join("izquierda/dos.txt"), b"dos").unwrap();
+        app.reload_pane(0);
+        let pos = |app: &App, name: &str| {
+            app.panes[0]
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap()
+        };
+        app.panes[0].cursor = pos(&app, "uno.txt");
+        press(&mut app, KeyCode::Enter);
+        app.panes[0].cursor = pos(&app, "dos.txt");
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('o')); // foco en la cola
+        press(&mut app, KeyCode::F(8));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmBulkDelete { items: 2, .. })
+        ));
+
+        press(&mut app, KeyCode::Char('y'));
+        wait_deletion(&mut app);
+        assert!(!dir.path().join("izquierda/uno.txt").exists());
+        assert!(!dir.path().join("izquierda/dos.txt").exists());
+        assert_eq!(app.pending_count(), 0);
+        assert!(app
+            .queue
+            .iter()
+            .all(|item| item.state == JobState::Done && item.operation == Operation::Delete));
+        assert!(app.summary.as_ref().unwrap().contains("Eliminado: 2"));
+    }
+
+    #[test]
+    fn f8_en_procesados_avisa_que_solo_aplica_a_pendientes() {
+        let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::F(5));
-        assert!(app.queue.iter().all(|item| item.state != JobState::Done));
         wait_finish(&mut app);
+
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::F(8));
+        assert!(app.dialog.is_none());
+        assert!(app.message_text().unwrap().contains("pendientes"));
+    }
+
+    #[test]
+    fn lo_comprimido_deja_de_estar_pendiente_y_pasa_a_procesados() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Enter);
+        ctrl_z(&mut app);
+        for ch in "pack".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        assert_eq!(app.queue[0].state, JobState::Done);
+        assert_eq!(app.queue[0].operation, Operation::CompressZstd);
+        assert!(app.queue[0].finished_at.is_some());
+        assert_eq!(app.visible_count(), 0, "pendientes quedó vacío");
+
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.visible_count(), 1, "aparece en procesados");
+        assert!(app.queue[0].status_label().contains("comprimido zstd"));
     }
 
     #[test]
@@ -2255,6 +2800,7 @@ mod tests {
 
         let archivo = dir.path().join("izquierda/copia.tar.gz");
         assert!(archivo.exists());
+        assert_eq!(app.queue[0].operation, Operation::CompressGzip);
         let reader = flate2::read::GzDecoder::new(std::fs::File::open(&archivo).unwrap());
         let mut tar = tar::Archive::new(reader);
         let nombres: Vec<String> = tar

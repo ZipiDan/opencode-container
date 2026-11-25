@@ -67,6 +67,15 @@ fn content(dialog: &Dialog, app: &App) -> (&'static str, Vec<Line<'static>>, u16
         Dialog::Decompress { path, kind } => {
             ("Descomprimir", decompress_lines(app, path, *kind), 80)
         }
+        Dialog::ConfirmBulkDelete {
+            items,
+            files,
+            bytes,
+        } => (
+            "Eliminar archivos",
+            bulk_delete_lines(*items, *files, *bytes),
+            78,
+        ),
         Dialog::Conflict { indexes, pos } => (
             "Conflicto de destino",
             conflict_lines(app, indexes, *pos),
@@ -93,11 +102,12 @@ fn help_lines() -> Vec<Line<'static>> {
         ("Enter", "agregar a la cola"),
         ("Insert", "agregar o quitar de la cola"),
         ("Del", "quitar de la cola (foco en cola)"),
+        ("p", "cola: pendientes ↔ procesados"),
         ("F5 / c", "copiar la cola"),
         ("F6 / m", "mover la cola"),
         ("F7", "crear carpeta"),
-        ("F8", "borrar (pide confirmación)"),
-        ("Ctrl-H", "mostrar u ocultar archivos ocultos"),
+        ("F8", "eliminar archivos (panel o cola pendiente)"),
+        ("Ctrl-h", "mostrar u ocultar archivos ocultos"),
         ("o", "ir a la cola · maximizar / restaurar"),
         ("z", "maximizar / restaurar (atributos extra en paneles)"),
         ("Ctrl-z", "comprimir la cola en .tar.zst"),
@@ -225,6 +235,32 @@ fn compress_lines(
         ));
     }
     lines
+}
+
+fn bulk_delete_lines(items: usize, files: usize, bytes: u64) -> Vec<Line<'static>> {
+    vec![
+        Line::styled(
+            "Se eliminarán TODOS los elementos pendientes de la cola:",
+            Style::default().fg(Color::Yellow),
+        ),
+        Line::from(""),
+        Line::from(format!(
+            "  {items} elementos · {files} archivos · {}",
+            format_bytes(bytes)
+        )),
+        Line::from(""),
+        Line::styled(
+            "Esta acción no se puede deshacer.",
+            Style::default().fg(Color::Red),
+        ),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[y]", Style::default().fg(Color::Cyan)),
+            Span::raw(" eliminar archivos        "),
+            Span::styled("[Esc]", Style::default().fg(Color::Cyan)),
+            Span::raw(" cancelar"),
+        ]),
+    ]
 }
 
 fn decompress_lines(

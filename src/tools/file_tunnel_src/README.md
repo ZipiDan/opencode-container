@@ -17,7 +17,7 @@ sola ventana, con recuadros redondeados.
 ## Uso
 
 ```bash
-file_tunnel                      # Zona 1 = $PWD, Zona 2 = $HOME
+file_tunnel                      # Zona 1 y Zona 2 = $PWD
 file_tunnel /datos /mnt/backup   # carpetas iniciales
 file_tunnel --verify /datos /mnt/backup   # SHA-256 al copiar
 file_tunnel --hidden             # arranca mostrando ocultos
@@ -30,7 +30,7 @@ file_tunnel --dump-ui 100x30     # dibuja la pantalla en stdout y sale (dev)
 |------|-----------|
 | Cabecera | Una línea por panel con su carpeta actual (recortada al medio si no entra) |
 | Paneles | Zona 1 y Zona 2, con `../` arriba, carpetas primero y archivos con tamaño y fecha. Maximizados (`z`) agregan permisos, dueño:grupo, fecha con segundos y destino de los symlinks |
-| Cola | Origen, destino congelado, tamaño, estado y hora de fin. Vacía ocupa una línea; crece con los elementos hasta el 20% del alto, y con `o` se maximiza |
+| Cola | Vista de **pendientes** o **procesados** (`p`): origen, destino congelado, tamaño, operación y hora de fin. Vacía ocupa una línea; crece con los elementos hasta el 20% del alto, y con `o` se maximiza |
 | Estado | Una línea: porcentaje, velocidad en MB/s y Mb/s, archivos y ETA |
 
 El panel con foco se marca con borde cian y `▸` en la cabecera.
@@ -47,6 +47,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Tab` / `Shift-Tab` | Zona 1 ↔ Zona 2 |
 | `o` | Ir a la cola; de nuevo maximiza y restaura |
 | `z` | Maximizar / restaurar la zona activa (panel o cola) |
+| `p` | Cola: alternar entre pendientes y procesados (con foco en la cola) |
 | `Ctrl-Z` | Comprimir la cola pendiente en un `.tar.zst` (zstd) |
 | `Ctrl-G` | Comprimir la cola pendiente en un `.tar.gz` (gzip) |
 | `Ctrl-D` | Descomprimir el archivo comprimido bajo el cursor |
@@ -56,7 +57,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `F5` / `c` | Copiar la cola |
 | `F6` / `m` | Mover la cola |
 | `F7` | Crear carpeta en el panel activo |
-| `F8` | Borrar el elemento actual (pide confirmación) |
+| `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica |
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
 | `Esc` | Cerrar diálogo, cancelar la transferencia o salir de la cola |
@@ -64,6 +65,23 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 
 `F5`/`F6` con la cola vacía agregan primero el elemento bajo el cursor, para
 copiar o mover de un tirón.
+
+La cola tiene dos vistas: **pendientes** (lo que falta procesar) y
+**procesados** (historial). `p` alterna entre ambas cuando la cola tiene foco;
+los atajos `o`, `p`, `F8` y `Del` se muestran en el título. El alto de la zona
+sigue a la vista activa: si no quedan elementos en la vista, vuelve a una sola
+línea aunque el historial tenga filas. Al salir de la cola (`Tab` o `Esc`), la
+vista vuelve siempre a **pendientes**.
+Cada fila procesada indica la operación y su hora de fin: `copiado`, `movido`,
+`comprimido zstd`, `comprimido gzip`, `error`, etc.
+
+Con foco en la cola, `F8` en la vista **pendientes** es un procesamiento masivo
+más, como F5/F6: elimina del disco **todos** los elementos pendientes. La
+confirmación muestra cuántos elementos, archivos y bytes se van a borrar; al
+aceptar corre en segundo plano (`Eliminando x/y`) y cada elemento pasa al
+historial como `eliminado` con su hora. `Esc` cancela entre elementos. En la
+vista **procesados**, `F8` no aplica: usá `Del` para quitar una entrada del
+historial.
 
 La cola crece con su contenido: vacía se queda en una sola línea centrada; cada
 elemento agrega una fila hasta llegar al 20% del alto. Con foco en la cola, `o`
@@ -86,7 +104,7 @@ con segundos y, en los symlinks, el destino (`enlace@ → destino`).
 `flate2` con `miniz_oxide`, Rust puro sin libz del sistema). Ambos usan el mismo
 diálogo:
 
-- **Nombre**: vacío usa `respaldo-AAAA-MM-DD` con la extensión del formato
+- **Nombre**: vacío usa `backup-AAAA-MM-DD` con la extensión del formato
   (`.tar.zst` o `.tar.gz`); si falta la extensión, se agrega. No admite `/` ni
   `.`/`..`.
 - **Destino**: `1` para Zona 1 o `2` para Zona 2 (la carpeta actual del panel).
@@ -102,6 +120,10 @@ nombre.
 
 En ambos casos el tar se escribe en el mismo proceso (crate `tar`), sin
 herramientas del sistema: solo hacen falta el binario y sus crates embebidas.
+Al terminar bien, los elementos comprimidos dejan de estar pendientes: pasan a
+la vista de procesados con la operación (`comprimido zstd`/`comprimido gzip`) y
+la hora, igual que los copiados y movidos. Si la compresión falla o se cancela,
+siguen pendientes.
 
 El tar incluye carpetas (recursivo), archivos y symlinks con sus permisos, uid,
 gid y mtime. Los archivos especiales se omiten. Si dos orígenes traen el mismo

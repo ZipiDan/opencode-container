@@ -149,6 +149,46 @@ fn print_help() {
     println!("  --token <txt>            Token base32 (32 bytes)");
     println!("  --token-file <ruta>      Token leído de un archivo");
     println!();
+    println!("EJEMPLOS:");
+    println!();
+    println!("  Puerto (equivalente a ssh -L)");
+    println!("    En el server: fija el destino y entrega el token.");
+    println!("      port_tunnel --server --bind 192.168.5.0/24 --port 4599 \\");
+    println!("          --target 127.0.0.1:5432 --token-out /tmp/token.txt");
+    println!();
+    println!("    En el cliente (copiá el token): publica el puerto local.");
+    println!("      port_tunnel --client --endpoint 192.168.5.43:4599 \\");
+    println!("          --token-file /tmp/token.txt --listen 127.0.0.1:15432");
+    println!("      psql -h 127.0.0.1 -p 15432");
+    println!();
+    println!("    --bind es el ORIGEN autorizado (la IP o red del cliente), no la");
+    println!("    dirección donde escucha el server. Un cliente de otra red se rechaza");
+    println!("    antes del handshake.");
+    println!();
+    println!("  Exec con agent (un comando por paquete)");
+    println!("    1) Server: fija el comando; imprime el token.");
+    println!("         port_tunnel --server --bind 192.168.5.0/24 --port 4599 \\");
+    println!("             --exec \"/usr/local/bin/notificar --canal ops\" \\");
+    println!("             --token-out /tmp/token.txt");
+    println!();
+    println!("    2) Agent: hace el handshake UNA vez y abre el socket local (queda en");
+    println!("       primer plano; imprime el export para las otras terminales).");
+    println!("         port_tunnel --agent --endpoint 192.168.5.43:4599 \\");
+    println!("             --token-file /tmp/token.txt");
+    println!("         # export PORT_TUNNEL_AGENT=/run/user/1000/port_tunnel/192.168.5.43_4599.sock");
+    println!();
+    println!("    3) Cliente: un paquete por invocación, sin token ni ticket (los tiene el agent).");
+    println!("         export PORT_TUNNEL_AGENT=/run/user/1000/port_tunnel/192.168.5.43_4599.sock");
+    println!(
+        "         port_tunnel --client --endpoint 192.168.5.43:4599 --data \"disco 91% en /srv\""
+    );
+    println!(
+        "         printf 'a\\nb\\n' | port_tunnel --client --endpoint 192.168.5.43:4599 --stdin"
+    );
+    println!();
+    println!("    El token es de un solo uso: lo consume el agent al arrancar. Si el agent");
+    println!("    muere, hay que reiniciar el server para obtener uno nuevo.");
+    println!();
     println!("El payload de exec viaja como UN argumento literal: si el comando necesita");
     println!("shell, el operador debe poner un script propio en --exec. Los datos que");
     println!("cruzan el modo puerto no se muestran en pantalla ni se escriben al log.");

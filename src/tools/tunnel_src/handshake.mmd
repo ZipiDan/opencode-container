@@ -1,40 +1,39 @@
 %% SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 %% SPDX-License-Identifier: CC-BY-SA-4.0
 %%
-%% Handshake de rosh_tunnel: token de un solo uso -> ticket de sesión con rotación.
-%% Fuente: crate/src/net.rs, server.rs, client.rs, ticket.rs
+%% Handshake de rosh_tunnel / port_tunnel: token de un solo uso -> ticket de
+%% sesión que vive en RAM del agent (no rota, no se escribe a disco).
+%% Fuente: crate/src/net.rs, src/agent.rs, bin/*/agent.rs, bin/*/client.rs
+%%{init: {"sequence": {"mirrorActors": false, "wrap": true, "diagramMarginX": 8}}}%%
 sequenceDiagram
     autonumber
-    participant S as rosh_tunnel --server
-    participant C as rosh_tunnel --client
+    participant S as server
+    participant A as agent
+    participant C as client
 
-    Note over S: Genera token de 32 B<br/>(/dev/urandom), lo muestra<br/>en base32 Crockford.<br/>Ventana --enroll-timeout (300 s)
+    Note over S: token de 32 B<br/>--enroll-timeout 300 s
+    Note over A: --token-file<br/>enrola al arrancar
+    A->>S: TCP connect
+    A->>S: preamble (21 B, en claro)
+    Note over A,S: Noise_NNpsk0<br/>prologue = dominio + preamble
+    A->>S: msg1 (efímero + PSK)
+    Note over S: una sola PSK<br/>el secreto no rota
+    S->>A: msg2 (autentica al server)
 
-    C->>S: TCP connect (timeout 10 s)
-    Note over C: Orden de credenciales:<br/>1º ticket si existe (MODE_RESUME)<br/>2º token (MODE_TOKEN)
-
-    C->>S: Preamble en claro (21 B)<br/>MAGIC "RST1" + modo + client_id (16 B)
-
-    rect rgb(235, 244, 255)
-    Note over C,S: Noise_NNpsk0_25519_ChaChaPoly_SHA256<br/>prologue = "rosh_tunnel/0.1" + preamble
-    C->>S: msg1 (DH efímero con la PSK mezclada)
-    Note over S: Prueba msg1 contra cada PSK candidata<br/>(actual + anterior en gracia de 10 s)<br/>sin mutar estado — falla silenciosa si no autentica
-    S->>C: msg2 (autentica el server ante el cliente)
-    Note over C,S: Ambos → modo transporte.<br/>Autenticación mutua ANTES de cualquier dato.
+    alt TOKEN (primera vez)
+        Note over S: consume_token()
+        S->>A: WELCOME {client_id, secret}
+        Note over A: sólo RAM
+    else RESUME (cada comando)
+        A->>S: msg1 con HKDF(secret)
+        S->>A: WELCOME (mismo secret)
+        Note over A: nada que persistir
     end
 
-    alt modo TOKEN (primera conexión)
-        Note over S: CAS consume_token():<br/>sólo uno de los handshakes<br/>concurrentes gana
-        S->>C: Frame::Welcome { client_id nuevo, secret nuevo } (cifrado)
-        Note over S: Ticket en memoria (vida 1 h)<br/>Si WELCOME no salió: token devuelto a available
-        Note over C: Guarda ticket en archivo 0600<br/>(tmp + rename atómico, O_EXCL)
-    else modo RESUME (reconexión)
-        Note over C: PSK = HKDF-SHA256(secret, salt=client_id,<br/>info="rosh_tunnel/resume/v1")
-        S->>C: Frame::Welcome { mismo client_id, secret NUEVO } (cifrado)
-        Note over S: rotate(): secreto anterior queda<br/>válido sólo 10 s (gracia)
-        Note over C: Sobrescribe ticket 0600
-    end
-
-    C->>S: Frame::Exec(cmd)
-    Note over S: fork+exec de landlock_rosh (jaula nueva por comando)
-    S-->>C: Stdout / Stderr / Exit(code)
+    Note over C,A: socket 0600<br/>SO_PEERCRED<br/>saludo del dominio
+    C->>A: pedido
+    A->>S: conexión nueva por comando
+    Note over S: fork+exec del comando
+    S-->>A: stdout / stderr / exit
+    A-->>C: mismas tramas
+    Note over C,A: si muere el agent,<br/>token nuevo

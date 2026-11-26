@@ -24,11 +24,12 @@ use crate::ticket::TicketStore;
 /// Handshakes concurrentes admitidos (antes de autenticar). Acota el DoS de
 /// enrolamiento: un peer sin credencial no puede ocupar todos los slots de
 /// conexiones ni bloquear al cliente legítimo.
-const MAX_HANDSHAKE_SLOTS: usize = 8;
-/// Y como máximo cuatro por IP: con una conexión por comando, un cliente
-/// legítimo que lanza varios comandos en paralelo hace varios handshakes a la
-/// vez, y todos vienen de la misma IP.
-const MAX_HANDSHAKES_PER_IP: usize = 4;
+const MAX_HANDSHAKE_SLOTS: usize = 16;
+/// Y como máximo diez por IP: con una conexión por comando, un cliente legítimo
+/// que lanza varios comandos en paralelo hace varios handshakes a la vez, y
+/// todos vienen de la misma IP. Tiene que alcanzar para `--max-connections`/
+/// `--max-exec` (10) o una ráfaga legítima se rechaza sin reintento.
+const MAX_HANDSHAKES_PER_IP: usize = 10;
 
 /// Estado del token. No hay estado intermedio "reclamado": el token se prueba
 /// sin mutar nada y se consume con un CAS **después** de que el handshake
@@ -118,13 +119,13 @@ impl AuthState {
             self.tickets.lock().unwrap().create(client_id, secret);
             return Ok(());
         }
-        // Sin rotación no hay nada que escribir: sólo se confirma que la
-        // entrada sigue viva (pudo vencer entre el handshake y el WELCOME).
-        if self.tickets.lock().unwrap().secret(&client_id).is_some() {
-            Ok(())
-        } else {
-            Err("credencial rechazada: ticket desconocido o vencido".to_string())
-        }
+        // `prepare` ya validó la entrada para esta misma conexión. Volver a
+        // consultar acá sólo agrega una carrera: con `--session-lifetime` corto,
+        // el ticket podía vencer entre el handshake y el `WELCOME`, el server
+        // descartaba la entrada y el cliente se quedaba con un secreto que nadie
+        // conocía (sin re-enrolado: túnel muerto).
+        let _ = client_id;
+        Ok(())
     }
 }
 
@@ -208,9 +209,15 @@ mod tests {
     }
 
     #[test]
-    fn commit_de_ticket_desconocido_falla() {
+    fn el_gate_de_reanudacion_es_prepare() {
+        // `commit` no revalida: el control vive en `prepare` (que es quien mira
+        // el store). Revalidar en `commit` abría una carrera con el vencimiento.
         let auth = AuthState::new([1u8; 32], None, ROSH.resume_info);
-        assert!(auth.commit(false, [9u8; 16], [2u8; 32]).is_err());
+        assert!(
+            auth.prepare(&pre(MODE_RESUME, [9u8; 16]), false).is_err(),
+            "un id desconocido no pasa el gate"
+        );
+        assert!(auth.commit(false, [9u8; 16], [2u8; 32]).is_ok());
     }
 
     #[test]

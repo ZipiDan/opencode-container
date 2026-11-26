@@ -13,28 +13,21 @@
 //!
 //! Rotar tampoco aportaba seguridad: la frescura criptográfica de cada conexión
 //! viene de los efímeros X25519 del handshake (dos sesiones con el mismo PSK
-//! cifran distinto), no del secreto. Y contra una copia robada del ticket, quien
-//! tenga la copia entra y deja afuera al dueño: el control real es el archivo
-//! `0600`, el filtro de origen y cortar el server.
+//! cifran distinto), no del secreto.
+//!
+//! El secreto **nunca se escribe a disco**: lo guarda el agent en RAM
+//! (`tunnel_core::agent::CredencialRam`). Los controles reales son el socket
+//! `0600` en directorio `0700` (mismo uid), el filtro de origen del server y
+//! cortar el server para revocar.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use crate::codec::{hex_decode, hex_encode};
 use crate::domain::Domain;
-
-/// Vida absoluta por defecto de un ticket (1 h). `None` = sin límite.
-///
-/// Ojo: sin camino de re-enrolado, un ticket vencido es terminal. En 1:1 el
-/// operador suele pasar `0` (sin vencimiento) y revocar cortando el server.
-pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
 
 struct Entry {
     secret: [u8; 32],
@@ -107,72 +100,6 @@ pub fn derive_resume_psk(secret: &[u8; 32], client_id: &[u8; 16], info: &[u8]) -
     out
 }
 
-/// Ticket del lado cliente (lo usa `rosh_tunnel`, que sí persiste el suyo).
-pub struct ClientTicket {
-    pub client_id: [u8; 16],
-    pub secret: [u8; 32],
-}
-
-impl ClientTicket {
-    pub fn load(path: &Path) -> Option<ClientTicket> {
-        let text = fs::read_to_string(path).ok()?;
-        let mut client_id = None;
-        let mut secret = None;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("client_id=") {
-                let raw = hex_decode(v).ok()?;
-                if raw.len() != 16 {
-                    return None;
-                }
-                let mut id = [0u8; 16];
-                id.copy_from_slice(&raw);
-                client_id = Some(id);
-            } else if let Some(v) = line.strip_prefix("secret=") {
-                let raw = hex_decode(v).ok()?;
-                if raw.len() != 32 {
-                    return None;
-                }
-                let mut s = [0u8; 32];
-                s.copy_from_slice(&raw);
-                secret = Some(s);
-            }
-        }
-        Some(ClientTicket {
-            client_id: client_id?,
-            secret: secret?,
-        })
-    }
-
-    /// Escritura atómica (tmp + rename) con 0600: si el proceso muere a mitad,
-    /// nunca queda un ticket truncado.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(dir) = path.parent() {
-            // 0700: el ticket es una credencial; el directorio no se comparte.
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        // Temporal con nombre aleatorio y O_EXCL: un nombre predecible permitía
-        // que un symlink plantado ahí se siguiera y se truncara el destino.
-        let sufijo = hex_encode(&crate::codec::random_bytes(8)?);
-        let tmp = path.with_extension(format!("{}.{sufijo}.tmp", std::process::id()));
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        writeln!(f, "version=1").map_err(|e| e.to_string())?;
-        writeln!(f, "client_id={}", hex_encode(&self.client_id)).map_err(|e| e.to_string())?;
-        writeln!(f, "secret={}", hex_encode(&self.secret)).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-        drop(f);
-        fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
-    }
-}
-
 /// Nombre de archivo seguro para un endpoint: `10.1.2.3:4599` no puede llevar
 /// `:` ni `/`, así que todo lo que no sea `[A-Za-z0-9.-]` se vuelve `_`.
 fn endpoint_slug(endpoint: &str) -> String {
@@ -220,15 +147,6 @@ mod tests {
     use super::*;
 
     const INFO: &[u8] = b"test/resume/v1";
-
-    #[test]
-    fn state_path_de_rosh_no_cambia() {
-        let ruta = state_path(&crate::domain::ROSH, "10.1.2.3:4599").unwrap();
-        assert!(
-            ruta.ends_with("rosh_tunnel/10.1.2.3_4599.ticket"),
-            "{ruta:?}"
-        );
-    }
 
     #[test]
     fn socket_path_segun_xdg_runtime_dir() {
@@ -284,21 +202,6 @@ mod tests {
         let mut store = TicketStore::new(None, INFO);
         assert!(store.candidates(&[1u8; 16]).is_empty());
         assert_eq!(store.secret(&[1u8; 16]), None);
-    }
-
-    #[test]
-    fn ticket_archivo_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("rosh_tunnel_test_{}", std::process::id()));
-        let path = dir.join("t.ticket");
-        let t = ClientTicket {
-            client_id: [4u8; 16],
-            secret: [8u8; 32],
-        };
-        t.save(&path).unwrap();
-        let loaded = ClientTicket::load(&path).expect("ticket legible");
-        assert_eq!(loaded.client_id, t.client_id);
-        assert_eq!(loaded.secret, t.secret);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

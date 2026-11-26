@@ -105,7 +105,7 @@ escribe a disco**: vive en la RAM del agent (ver *Tickets*).
 
 ## Protocolo
 
-Diagrama del handshake completo (token → ticket → rotación): `handshake.mmd`,
+Diagrama del handshake completo (token → ticket → reanudación): `handshake.mmd`,
 renderizado en `handshake.png` (`mermaid2png`, local).
 
 **Preámbulo (en claro, 21 bytes):** `RST1` + modo (`token`/`ticket`) + id de
@@ -358,7 +358,10 @@ se va a ejecutar.
 
 **Qué garantiza**
 
-- Sólo quien tenga el token (una vez) o un ticket derivado puede pedir comandos.
+- Sólo quien tenga el token (una vez) o un ticket derivado puede **enrolar**. Una
+  vez enrolado, el **agent** es el dueño de esa capacidad y la ejerce por encargo
+  de cualquier proceso **del mismo uid** que abra su socket (ver *Qué NO
+  garantiza*).
 - Autenticación mutua: un server impostor no puede completar el handshake sin el
   secreto, y no aprende el token de un handshake fallido.
 - Confidencialidad e integridad del canal (ChaCha20-Poly1305). El DH efímero da
@@ -379,7 +382,10 @@ se va a ejecutar.
 | Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.4.0 |
 | Salida del comando | Canales acotados (512 KiB de salida **totales** —stdout+stderr comparten cola— y 128 KiB de stdin, en bloques de 32 KiB): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
 | Stdin que nadie lee | Si el comando no consume stdin, se corta a los **15 s** y el hilo de la conexión queda libre. Un comando que desprenda un descendiente con `setsid` y retenga stdin deja un hilo escritor desprendido (y el `ERROR` puede no llegar a un cliente bloqueado escribiendo) |
-| Handshakes sin credencial | Cupo global de 4 y **2 por IP**: un peer sin credencial no puede ocupar todos los lugares. Detrás del mismo NAT, dos peers pueden demorar el handshake hasta 10 s |
+| Handshakes sin credencial | Cupo global de 16 y **10 por IP**: un peer sin credencial no puede ocupar todos los lugares. Detrás del mismo NAT, un peer puede demorar el handshake hasta 10 s |
+| Procesos del mismo uid | Con el agent, cualquier proceso del usuario puede pedir comandos sin conocer token ni ticket: el socket `0600` es la única frontera. En un contenedor que corre como root, eso es **todos** los procesos |
+| Integridad del salto local | El cliente comprueba dueño, permisos y saludo del agent, pero **no lo autentica criptográficamente**: un impostor del mismo uid en esa ruta puede leer el payload y falsificar la salida |
+| Disponibilidad del agent | El agent no acota la sesión: si lo matan (o se cae), la credencial se va con él y hay que reiniciar el server para un token nuevo |
 | Red | Landlock es filesystem: `systemctl`, `kill`, `ip`/`iptables` y escrituras en `/tmp` no están cubiertos (ver límites de `landlock_rosh`) |
 | Metadatos | El canal no oculta que hay una conexión TCP ni cuánto dura |
 | `--log-only` / `--rwdir` | Si el operador los pasa, el modelo de seguridad cambia. El túnel los avisa en pantalla, pero no los bloquea: son decisión del operador |
@@ -482,8 +488,10 @@ versión de la libc ni el kernel moderno.
 ```bash
 cd src/tools/tunnel_src/crate
 ./build_static.sh            # -> src/tools/{rosh_tunnel,port_tunnel} (static-pie)
-cargo test                   # 88 tests unitarios
+cargo test                   # 134 tests unitarios (73 núcleo + 21 port + 40 rosh)
 bash tests/e2e.sh            # extremo a extremo con un stub de landlock_rosh
+bash tests/e2e_port.sh       # puerto + exec con agent
+bash tests/estres_agent.sh   # saturación del agent (2000 + 1600 comandos)
 
 cd ../bench
 ./run.sh                     # banco de compresión por trama (crate aparte)

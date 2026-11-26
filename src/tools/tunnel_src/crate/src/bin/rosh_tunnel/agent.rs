@@ -15,7 +15,6 @@
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use tunnel_core::agent as nucleo;
@@ -32,8 +31,6 @@ use crate::wire::Frame;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sondeo del relay: el cliente local y el túnel se atienden en un solo hilo.
 const POLL: Duration = Duration::from_millis(20);
-/// Vuelta del `accept` cuando no hay pedidos (con pedido despierta antes).
-const ESPERA_ACCEPT: Duration = Duration::from_millis(100);
 
 struct Estado {
     endpoint: String,
@@ -102,64 +99,60 @@ pub fn run(cfg: AgentConfig) -> i32 {
 
     imprimir_banner(&cfg, &ruta, &addr);
 
-    loop {
-        if crate::stop_requested() {
-            log.say("interrumpido");
-            return 130;
-        }
-        if !nucleo::esperar_conexion(
-            std::os::unix::io::AsRawFd::as_raw_fd(&listener),
-            ESPERA_ACCEPT,
-        ) {
-            continue;
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let estado = Arc::clone(&estado);
-                thread::spawn(move || atender(&estado, stream));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => log.event(Event::Error {
-                peer: ruta.display().to_string(),
-                msg: e.to_string(),
-            }),
-        }
-    }
+    let estado_atender = Arc::clone(&estado);
+    nucleo::servir_pedidos(
+        &listener,
+        &ruta,
+        &log,
+        crate::stop_requested,
+        move |local| atender(&estado_atender, local),
+    )
 }
 
-fn atender(estado: &Estado, mut local: UnixStream) {
-    // El saludo llega enseguida; sin timeout, un peer mudo colgaría el hilo.
-    let _ = local.set_read_timeout(Some(CONNECT_TIMEOUT));
-    if let Err(e) = preparar(estado, &mut local) {
-        escribir_error(&mut local, e);
-        return;
-    }
+fn atender(estado: &Estado, local: UnixStream) {
     // Sondeo fino para el relay; margen amplio para un cliente que no drena.
     let mut canal = match nucleo::LocalCanal::nuevo(local, POLL, CONNECT_TIMEOUT) {
         Ok(c) => c,
         Err(_) => return,
     };
+    if let Err(e) = preparar(estado, &mut canal) {
+        let _ = responder_error(&mut canal, e);
+        return;
+    }
     if let Err(e) = atender_tramas(estado, &mut canal) {
         estado.log.event(Event::Error {
             peer: estado.endpoint.clone(),
             msg: e.clone(),
         });
-        if let Ok(bytes) = Frame::Error(e).encode() {
-            let _ = canal.escribir(&bytes);
-        }
+        let _ = responder_error(&mut canal, e);
     }
 }
 
+/// Espera del saludo del cliente local.
+const SALUDO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// uid par + saludo mutuo, antes de interpretar tramas.
-fn preparar(estado: &Estado, local: &mut UnixStream) -> Result<(), String> {
-    match nucleo::uid_del_par(local) {
+fn preparar(estado: &Estado, canal: &mut nucleo::LocalCanal) -> Result<(), String> {
+    match canal.uid_del_par() {
         Some(uid) if uid == nucleo::uid_efectivo() => {}
         Some(uid) => return Err(format!("pedido del uid {uid}: no lo atiendo")),
         // Sin credenciales del par no hay forma de saber quién pide: se cierra.
         None => return Err("no pude verificar el uid del par".to_string()),
     }
-    nucleo::verificar_saludo(local, &ROSH)?;
-    nucleo::responder_saludo(local, &ROSH, &estado.endpoint, &estado.client_id)
+    let saludo = canal.leer_con_plazo(SALUDO_TIMEOUT, crate::stop_requested)?;
+    nucleo::verificar_saludo(&saludo, &ROSH)?;
+    canal.escribir(&nucleo::saludo_agent(
+        &ROSH,
+        &estado.endpoint,
+        &estado.client_id,
+    ))
+}
+
+fn responder_error(canal: &mut nucleo::LocalCanal, msg: String) -> Result<(), String> {
+    match Frame::Error(msg).encode() {
+        Ok(bytes) => canal.escribir(&bytes),
+        Err(_) => Ok(()),
+    }
 }
 
 fn atender_tramas(estado: &Estado, canal: &mut nucleo::LocalCanal) -> Result<(), String> {
@@ -170,12 +163,6 @@ fn atender_tramas(estado: &Estado, canal: &mut nucleo::LocalCanal) -> Result<(),
     chan.set_read_timeout(POLL)?;
     nucleo::relay(&mut chan, canal, estado.timeout)?;
     Ok(())
-}
-
-fn escribir_error(local: &mut UnixStream, msg: String) {
-    if let Ok(bytes) = Frame::Error(msg).encode() {
-        let _ = tunnel_core::net::write_framed(local, &bytes);
-    }
 }
 
 fn imprimir_banner(cfg: &AgentConfig, ruta: &std::path::Path, addr: &SocketAddr) {

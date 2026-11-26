@@ -28,6 +28,9 @@ use tunnel_core::wire::Wire;
 
 use crate::wire::Frame;
 
+/// Espera del saludo del agent: un socket que acepta y no habla no cuelga.
+const SALUDO_TIMEOUT: Duration = Duration::from_secs(10);
+
 const AYUDA_TOKEN: &str =
     "el token es de un solo uso: si el server ya lo consumió, reinicialo para obtener uno nuevo";
 
@@ -119,7 +122,7 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
         eprintln!("[port_tunnel] {e}");
         return 2;
     }
-    let mut local = match UnixStream::connect(&socket) {
+    let local = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
@@ -129,10 +132,16 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
             return 2;
         }
     };
-    let _ = local.set_read_timeout(Some(cfg.exec.timeout));
-    let _ = local.set_write_timeout(Some(cfg.exec.timeout));
+    // El saludo es corto; recién después corre el plazo del comando.
+    let mut canal = match nucleo::LocalCanal::nuevo(local, sesion::POLL, cfg.exec.timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[port_tunnel] {e}");
+            return 2;
+        }
+    };
 
-    match pedir_comando(&mut local, &cfg.endpoint, payload, cfg.exec.timeout) {
+    match pedir_comando(&mut canal, &cfg.endpoint, payload, cfg.exec.timeout) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("[port_tunnel] {e}");
@@ -142,16 +151,18 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
 }
 
 fn pedir_comando(
-    local: &mut UnixStream,
+    canal: &mut nucleo::LocalCanal,
     endpoint: &str,
     payload: Vec<u8>,
     timeout: Duration,
 ) -> Result<i32, String> {
-    nucleo::enviar_saludo(local, &DOMAIN)?;
-    net::write_framed(local, &Frame::ExecData(payload).encode()?)?;
+    canal.escribir(&nucleo::saludo_cliente(&DOMAIN))?;
+    canal.escribir(&Frame::ExecData(payload).encode()?)?;
 
     // Saludo del agent: si no coincide el endpoint, hay otro túnel en esa ruta.
-    let (del_agent, _client_id) = nucleo::leer_saludo_agent(local, &DOMAIN)?;
+    // Se lee con plazo y consultando la parada: un agent mudo no cuelga.
+    let saludo = canal.leer_con_plazo(SALUDO_TIMEOUT, crate::stop_requested)?;
+    let (del_agent, _client_id) = nucleo::leer_saludo_agent(&saludo, &DOMAIN)?;
     if del_agent != endpoint {
         return Err(format!(
             "el agent atiende {del_agent}, no {endpoint}: revisá PORT_TUNNEL_AGENT"
@@ -162,7 +173,19 @@ fn pedir_comando(
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     loop {
-        let frame = Frame::decode(&net::read_framed(local)?)?;
+        let Some(bytes) = canal.try_leer()? else {
+            if crate::stop_requested() {
+                return Ok(130);
+            }
+            if Instant::now() >= limite {
+                return Err(format!(
+                    "timeout esperando la respuesta ({}s)",
+                    timeout.as_secs()
+                ));
+            }
+            continue;
+        };
+        let frame = Frame::decode(&bytes)?;
         match frame {
             Frame::ExecStdout(d) => {
                 let mut out = stdout.lock();

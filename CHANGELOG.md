@@ -36,6 +36,20 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `codec`, `wire`) y dos bins. `rosh_tunnel` conserva versión, CLI, tramas,
   preamble, prologue y ruta de ticket.
 
+### Security
+
+- **Gate 2026-11-26 (`APPROVED-WITH-NOTES`)** sobre `rosh_tunnel` 0.4.0 y
+  `port_tunnel` 0.2.0 (`documents/reports/cyberseguridad-2026-11-26-gate-tuneles-agent.md`).
+  Remediado: el tope de pedidos locales del agent (32) acota el DoS local (400
+  sockets mudos: de 401 hilos/8,8 MB a 33 hilos/5,0 MB), el saludo del agent se
+  lee con plazo y consultando la parada (un agent mudo ya no cuelga al cliente ni
+  ignora Ctrl+C: 25 ms), `commit` de reanudación ya no revalida (una carrera con
+  `--session-lifetime` corto dejaba el túnel muerto), cupos de handshake 16/10
+  (antes 8/4: una ráfaga legítima de 10 comandos podía rechazarse), y se borró el
+  código que todavía sabía escribir un ticket a disco. Documentado como riesgo
+  aceptado: el agent delega la capacidad a todo el mismo uid y el cliente no lo
+  autentica criptográficamente.
+
 ### Fixed
 
 - **`port_tunnel` / `tunnel_core`: desfase de credenciales que dejaba el túnel
@@ -73,7 +87,8 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   handshake una vez con el token, guarda el ticket en RAM y atiende los comandos
   de los clientes efímeros por un socket Unix (`--agent-socket` >
   `$PORT_TUNNEL_AGENT` > `$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`, `0600`
-  en directorio `0700`, `SO_PEERCRED`, saludo `PTA1`+versión+endpoint). Un ticket
+  en directorio `0700`, `SO_PEERCRED`, saludo con el magic del dominio + versión
+  + endpoint, tope de 32 pedidos locales). Un ticket
   robado no sirve de nada; el precio es que si el agent muere hay que reiniciar
   el server para un token nuevo. El modo puerto sigue siendo directo (token →
   ticket en RAM del proceso).

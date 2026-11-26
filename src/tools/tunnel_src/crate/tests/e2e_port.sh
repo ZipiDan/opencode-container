@@ -473,11 +473,17 @@ comprobar "--env sí lo propaga" grep -q 'PT_SECRETO=si-viaja' <<<"$salida"
 
 echo "== modos incompatibles =="
 parar_server
-arrancar_server --exec "/bin/echo" || exit 1
-arrancar_agent || exit 1
-cliente m1 --listen "127.0.0.1:$LP1" >/dev/null 2>"$TMP/m1.err"
+# Sin agent: el token sigue libre, así el cliente de puerto autentica y el
+# rechazo que se prueba es el del modo, no el del token consumido.
+rm -f "$TMP/token"
+"$OBJETIVO" --server --bind 127.0.0.1 --port "$P" --enroll-timeout 60 \
+    --token-out "$TMP/token" --exec "/bin/echo" --quiet >/dev/null 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 100); do [ -s "$TMP/token" ] && break; sleep 0.05; done
+cliente --token-file "$TMP/token" --listen "127.0.0.1:$LP1" >/dev/null 2>"$TMP/m1.err"
 comprobar "cliente puerto contra server exec falla" test $? -ne 0
-comprobar "explica el modo distinto" grep -qi 'modo' "$TMP/m1.err"
+comprobar "explica el modo distinto" grep -q 'el server está en modo exec' "$TMP/m1.err"
+comprobar "y no es un error de flags" bash -c "! grep -qi 'flag desconocido' '$TMP/m1.err'"
 
 echo "== server exec sigue vivo entre clientes =="
 comprobar "el server sigue escuchando" kill -0 "$SRV_PID"

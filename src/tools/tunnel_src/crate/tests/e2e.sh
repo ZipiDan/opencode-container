@@ -371,9 +371,12 @@ SRV_PID=""
 comprobar "sin conexión el server sale != 0" test "$codigo" -ne 0
 comprobar "avisa que nadie se conectó" grep -q 'nadie se conectó' "$TMP/s3.err"
 
-echo "== ticket borrado con --forget =="
-"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --forget >/dev/null 2>&1
-comprobar "--forget borra el ticket" test ! -e "$TMP/cliente1.ticket"
+echo "== sin agent, el cliente falla y lo explica =="
+parar_agent
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'echo nada' >/dev/null 2>"$TMP/nagent.err"
+comprobar "sin agent el cliente falla" test $? -ne 0
+comprobar "y avisa del agent" grep -qi 'agent' "$TMP/nagent.err"
+comprobar "no hay ningún ticket en disco" bash -c "! find '$TMP' -name '*.ticket' | grep -q ."
 
 echo
 if [ "$fallos" -eq 0 ]; then

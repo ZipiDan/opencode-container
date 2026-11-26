@@ -24,7 +24,7 @@
 //! binario: acá viajan opacas.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -42,6 +42,12 @@ use crate::wire::{Wire, MAX_NOISE_MESSAGE};
 const SALUDO_LEN: usize = 5;
 /// Tope de lectura por vuelta del canal local.
 const CHUNK: usize = 8 * 1024;
+/// Pedidos locales simultáneos: un mismo-uid que abra sockets sin saludar no
+/// puede inflar el agent con un hilo (y sus buffers) por conexión.
+pub const MAX_PEDIDOS_LOCALES: usize = 32;
+/// Vuelta del `accept` cuando no hay pedidos (con pedido despierta antes).
+const ESPERA_ACCEPT: Duration = Duration::from_millis(100);
+
 
 /// Variable de entorno con la que el agent publica su socket. Cada binario
 /// define la suya (dominio distinto, una credencial no cruza de programa).
@@ -216,66 +222,115 @@ pub fn esperar_conexion(fd: RawFd, timeout: Duration) -> bool {
 
 fn magic_de(domain: &Domain) -> [u8; 4] {
     // El magic del agent es el del dominio con el último byte en 'A': así un
-    // socket de un programa no se confunde con el de otro ni con el de un tunnel.
+    // socket de un programa no se confunde con el de otro ni con el del túnel.
     [domain.magic[0], domain.magic[1], domain.magic[2], b'A']
 }
 
-/// Saludo del cliente local: magic + versión.
-pub fn enviar_saludo(local: &mut UnixStream, domain: &Domain) -> Result<(), String> {
-    local
-        .write_all(&magic_de(domain))
-        .and_then(|_| local.write_all(&[domain.agent_version]))
-        .map_err(|e| format!("saludo local: {e}"))
+/// Saludo del cliente local: magic + versión (una trama).
+pub fn saludo_cliente(domain: &Domain) -> Vec<u8> {
+    let mut out = magic_de(domain).to_vec();
+    out.push(domain.agent_version);
+    out
 }
 
-/// Verifica el saludo que llega (cliente local en el agent, agent en el cliente).
-pub fn verificar_saludo(local: &mut UnixStream, domain: &Domain) -> Result<(), String> {
-    let mut buf = [0u8; SALUDO_LEN];
-    local
-        .read_exact(&mut buf)
-        .map_err(|e| format!("saludo local: {e}"))?;
-    if buf[..4] != magic_de(domain) {
+/// Saludo del agent: magic + versión + endpoint + `client_id` (una trama).
+pub fn saludo_agent(domain: &Domain, endpoint: &str, client_id: &[u8; 16]) -> Vec<u8> {
+    let mut out = saludo_cliente(domain);
+    out.extend_from_slice(endpoint.as_bytes());
+    out.extend_from_slice(client_id);
+    out
+}
+
+/// Verifica magic y versión de un saludo ya leído.
+pub fn verificar_saludo(datos: &[u8], domain: &Domain) -> Result<(), String> {
+    if datos.len() < SALUDO_LEN {
+        return Err("saludo local truncado".to_string());
+    }
+    if datos[..4] != magic_de(domain) {
         return Err(format!("{} no es un socket de este programa", domain.app));
     }
-    if buf[4] != domain.agent_version {
+    if datos[4] != domain.agent_version {
         return Err(format!(
             "protocolo local v{} y esto habla v{}: actualizá el binario",
-            buf[4], domain.agent_version
+            datos[4], domain.agent_version
         ));
     }
     Ok(())
 }
 
-/// Respuesta del agent: su propio saludo, el endpoint que atiende (para no
-/// mandarle comandos al agent de otro túnel) y el `client_id` de la sesión, que
-/// el cliente necesita para sus propios registros.
-pub fn responder_saludo(
-    local: &mut UnixStream,
-    domain: &Domain,
-    endpoint: &str,
-    client_id: &[u8; 16],
-) -> Result<(), String> {
-    enviar_saludo(local, domain)?;
-    net::write_framed(local, endpoint.as_bytes())?;
-    net::write_framed(local, client_id)
-}
-
-/// Saludo del agent: `(endpoint, client_id)`.
-pub fn leer_saludo_agent(
-    local: &mut UnixStream,
-    domain: &Domain,
-) -> Result<(String, [u8; 16]), String> {
-    verificar_saludo(local, domain)?;
-    let raw = net::read_framed(local)?;
-    let endpoint =
-        String::from_utf8(raw).map_err(|_| "el endpoint del agent no es UTF-8".to_string())?;
-    let id = net::read_framed(local)?;
-    if id.len() != 16 {
+/// Lee el saludo del agent ya recibido: `(endpoint, client_id)`.
+pub fn leer_saludo_agent(datos: &[u8], domain: &Domain) -> Result<(String, [u8; 16]), String> {
+    verificar_saludo(datos, domain)?;
+    let resto = &datos[SALUDO_LEN..];
+    if resto.len() < 16 {
         return Err("el saludo del agent no trae client_id".to_string());
     }
+    let (endpoint, id) = resto.split_at(resto.len() - 16);
+    let endpoint = std::str::from_utf8(endpoint)
+        .map_err(|_| "el endpoint del agent no es UTF-8".to_string())?
+        .to_string();
     let mut client_id = [0u8; 16];
-    client_id.copy_from_slice(&id);
+    client_id.copy_from_slice(id);
     Ok((endpoint, client_id))
+}
+
+/// Acepta pedidos del socket y atiende cada uno en su hilo, con tope y parada
+/// ordenada. Los dos binarios comparten este ciclo.
+///
+/// Devuelve el código de salida del agent (130 si lo cortaron).
+pub fn servir_pedidos(
+    listener: &UnixListener,
+    ruta: &Path,
+    log: &crate::log::Logger,
+    parar: impl Fn() -> bool,
+    atender: impl Fn(UnixStream) + Send + Sync + 'static,
+) -> i32 {
+    let atender = std::sync::Arc::new(atender);
+    let activos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        if parar() {
+            log.say("interrumpido");
+            return 130;
+        }
+        if !esperar_conexion(listener.as_raw_fd(), ESPERA_ACCEPT) {
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let activos_n = activos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if activos_n >= MAX_PEDIDOS_LOCALES {
+                    activos.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    log.event(crate::log::Event::Error {
+                        peer: ruta.display().to_string(),
+                        msg: "demasiados pedidos locales simultáneos".to_string(),
+                    });
+                    drop(stream);
+                    continue;
+                }
+                let atender = std::sync::Arc::clone(&atender);
+                let activos = std::sync::Arc::clone(&activos);
+                std::thread::spawn(move || {
+                    let _cupo = Cupo(activos);
+                    atender(stream);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => log.event(crate::log::Event::Error {
+                peer: ruta.display().to_string(),
+                msg: e.to_string(),
+            }),
+        }
+    }
+}
+
+/// Libera el cupo al terminar el hilo (RAII: también si entra en pánico).
+struct Cupo(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Cupo {
+    fn drop(&mut self) {
+        self.0
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 // -------------------------------------------------------------- credencial
@@ -513,8 +568,37 @@ impl LocalCanal {
         net::write_framed(&mut self.stream, trama)
     }
 
+    /// Siguiente trama completa, esperando hasta `plazo`. Consulta `parar` en
+    /// cada vuelta: Ctrl+C corta el saludo aunque el agent no hable.
+    pub fn leer_con_plazo(
+        &mut self,
+        plazo: Duration,
+        parar: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, String> {
+        let limite = Instant::now() + plazo;
+        loop {
+            if let Some(trama) = self.try_leer()? {
+                return Ok(trama);
+            }
+            if parar() {
+                return Err("interrumpido".to_string());
+            }
+            if Instant::now() >= limite {
+                return Err(format!(
+                    "timeout esperando el saludo del agent ({}s)",
+                    plazo.as_secs()
+                ));
+            }
+        }
+    }
+
     pub fn par_cerro(&self) -> bool {
         par_cerro(&self.stream)
+    }
+
+    /// uid del otro extremo (lo verifica el agent antes de leer nada).
+    pub fn uid_del_par(&self) -> Option<u32> {
+        uid_del_par(&self.stream)
     }
 }
 
@@ -588,6 +672,7 @@ mod tests {
 
     #[test]
     fn canal_local_lee_tramas_por_partes() {
+        use std::io::Write;
         use std::os::unix::net::UnixStream as US;
         let (a, mut b) = US::pair().unwrap();
         let mut canal =
@@ -613,24 +698,25 @@ mod tests {
 
     #[test]
     fn saludo_va_y_vuelve() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let mut cliente = a;
-        let mut agent = b;
-        enviar_saludo(&mut cliente, &ROSH).unwrap();
-        verificar_saludo(&mut agent, &ROSH).unwrap();
-        responder_saludo(&mut agent, &ROSH, "10.0.0.5:4599", &[4u8; 16]).unwrap();
-        let (endpoint, id) = leer_saludo_agent(&mut cliente, &ROSH).unwrap();
+        let datos = saludo_agent(&ROSH, "10.0.0.5:4599", &[4u8; 16]);
+        let (endpoint, id) = leer_saludo_agent(&datos, &ROSH).unwrap();
         assert_eq!(endpoint, "10.0.0.5:4599");
         assert_eq!(id, [4u8; 16]);
+        verificar_saludo(&saludo_cliente(&ROSH), &ROSH).unwrap();
     }
 
     #[test]
     fn saludo_de_otro_dominio_se_rechaza() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let mut cliente = a;
-        let mut agent = b;
-        enviar_saludo(&mut cliente, &crate::domain::PORT).unwrap();
-        assert!(verificar_saludo(&mut agent, &ROSH).is_err());
+        assert!(verificar_saludo(&saludo_cliente(&crate::domain::PORT), &ROSH).is_err());
+    }
+
+    #[test]
+    fn saludo_truncado_o_de_otra_version_falla() {
+        assert!(verificar_saludo(b"RST", &ROSH).is_err());
+        let mut v = saludo_cliente(&ROSH);
+        v[4] = 99;
+        assert!(verificar_saludo(&v, &ROSH).is_err());
+        assert!(leer_saludo_agent(&saludo_cliente(&ROSH), &ROSH).is_err());
     }
 
     #[test]

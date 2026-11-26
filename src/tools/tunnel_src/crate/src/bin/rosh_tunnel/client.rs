@@ -30,6 +30,8 @@ use crate::wire::Frame;
 const POLL: Duration = Duration::from_millis(20);
 /// Margen para un agent que no drena.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Espera del saludo del agent: un socket que acepta y no habla no cuelga.
+const SALUDO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Canal con el agent local: misma forma que el canal cifrado de antes, así la
 /// lógica de ejecución y de transferencia no se duplica.
@@ -41,20 +43,23 @@ struct CanalRosh {
 impl CanalRosh {
     fn conectar(ruta: &Path, endpoint: &str) -> Result<(CanalRosh, [u8; 16]), String> {
         nucleo::verificar_socket(ruta)?;
-        let mut local = UnixStream::connect(ruta).map_err(|e| {
+        let local = UnixStream::connect(ruta).map_err(|e| {
             format!(
                 "no pude hablar con el agent en {}: {e}. ¿Lo levantaste (`rosh_tunnel --agent …`)?",
                 ruta.display()
             )
         })?;
-        nucleo::enviar_saludo(&mut local, &ROSH)?;
-        let (del_agent, client_id) = nucleo::leer_saludo_agent(&mut local, &ROSH)?;
+        let mut canal = nucleo::LocalCanal::nuevo(local, POLL, WRITE_TIMEOUT)?;
+        canal.escribir(&nucleo::saludo_cliente(&ROSH))?;
+        // Se lee con plazo y consultando la parada: un agent mudo no cuelga y
+        // Ctrl+C corta el saludo.
+        let saludo = canal.leer_con_plazo(SALUDO_TIMEOUT, crate::stop_requested)?;
+        let (del_agent, client_id) = nucleo::leer_saludo_agent(&saludo, &ROSH)?;
         if del_agent != endpoint {
             return Err(format!(
                 "el agent atiende {del_agent}, no {endpoint}: revisá la variable del socket"
             ));
         }
-        let canal = nucleo::LocalCanal::nuevo(local, POLL, WRITE_TIMEOUT)?;
         Ok((
             CanalRosh {
                 canal,

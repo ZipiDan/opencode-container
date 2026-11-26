@@ -261,7 +261,9 @@ modo puerto la tiene el proceso cliente; en modo exec la tiene el **agent**
 ticket en RAM y abre un socket Unix (`--agent-socket` > `$PORT_TUNNEL_AGENT` >
 `$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`) donde los clientes efímeros piden
 comandos. Socket `0600` en directorio `0700`, `SO_PEERCRED` (mismo uid), saludo
-`PTA1`+versión+endpoint y verificación de dueño/permisos en el cliente. Cada
+la del dominio + `A` (`PTNA`/`RSTA`) + versión + endpoint y verificación de
+dueño/permisos en el cliente; el cliente **no autentica criptográficamente** al
+agent, la frontera es el mismo uid. Cada
 pedido abre su propia conexión al server y los handshakes se serializan con un
 mutex: paralelismo real sin multiplexar tramas. Un ticket robado no sirve; el
 precio es que si el agent muere hay que reiniciar el server para un token nuevo.

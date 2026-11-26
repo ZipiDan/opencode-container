@@ -106,8 +106,12 @@ printf 'linea1\nlinea2\n' | port_tunnel --client --endpoint 10.0.0.5:4599 --stdi
   `$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`.
 - `0600` el socket y `0700` el directorio; el agent rechaza pedidos de otro uid
   (`SO_PEERCRED`) y el cliente verifica dueño, tipo y permisos antes de conectar.
-- Saludo local `PTA1` + versión + endpoint: un socket de otro túnel o de una
-  versión vieja se detecta y no se le manda nada.
+- Saludo local: una trama con el magic del dominio (`PTNA`), versión, endpoint y
+  `client_id`. Un socket de otro túnel o de una versión vieja se detecta y no se le
+  manda nada. El cliente **no autentica criptográficamente** al agent: la
+  frontera es el mismo uid (socket `0600` en directorio `0700`).
+- Tope de 32 pedidos locales simultáneos: un cliente que abre sockets y no saluda
+  no infla el agent.
 - **Si el agent muere**, la credencial se pierde con él: hay que reiniciar el
   server (token nuevo) y volver a levantar el agent. Es el precio de no tener
   nada en disco.

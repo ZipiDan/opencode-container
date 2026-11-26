@@ -3,7 +3,7 @@
 
 [package]
 name = "tunnel_suite"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Núcleo compartido y binarios rosh_tunnel/port_tunnel: canales autenticados por token de un solo uso"

@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.3.0 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `rosh_tunnel` 0.4.0 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
-> Este directorio también aloja **`port_tunnel` 0.1.0** (bypass TCP simétrico y
+> Este directorio también aloja **`port_tunnel` 0.2.0** (bypass TCP simétrico y
 > exec por paquete) sobre el mismo núcleo `tunnel_core`. Ver
 > [`PORT_TUNNEL.md`](PORT_TUNNEL.md).
 
@@ -51,7 +51,7 @@ rosh_tunnel --server --bind 10.1.2.14
 ```
 
 ```
-rosh_tunnel 0.3.0 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
+rosh_tunnel 0.4.0 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
   pre-flight: OK (jaula operativa)
 
 escuchando en 10.1.2.14:4599   origen permitido: 10.1.2.14   max=10
@@ -376,7 +376,7 @@ se va a ejecutar.
 |---|---|
 | Cliente comprometido | Obtiene un shell **read-only** en el server, con la jaula que el operador haya decidido. Nada más: no hay escalada por el túnel |
 | Token filtrado | Da acceso mientras el server esté arriba. El token vive 5 minutos de ventana y se quema al primer uso |
-| Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.3.0 |
+| Ticket filtrado | Acceso hasta el corte del server o hasta `--session-lifetime`; no hay revocación individual en 0.4.0 |
 | Salida del comando | Canales acotados (512 KiB de salida **totales** —stdout+stderr comparten cola— y 128 KiB de stdin, en bloques de 32 KiB): un cliente que deja de leer frena el comando por contrapresión, no llena la RAM del server |
 | Stdin que nadie lee | Si el comando no consume stdin, se corta a los **15 s** y el hilo de la conexión queda libre. Un comando que desprenda un descendiente con `setsid` y retenga stdin deja un hilo escritor desprendido (y el `ERROR` puede no llegar a un cliente bloqueado escribiendo) |
 | Handshakes sin credencial | Cupo global de 4 y **2 por IP**: un peer sin credencial no puede ocupar todos los lugares. Detrás del mismo NAT, dos peers pueden demorar el handshake hasta 10 s |

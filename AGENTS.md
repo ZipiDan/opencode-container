@@ -219,8 +219,10 @@ For agents it scans recursively, skips README files, and rejects duplicate agent
 viajan en la imagen (`/usr/local/bin/...`). `rosh_tunnel` es el canal para
 ejecutar comandos bajo `landlock_rosh`
 sin configurar SSH ni VPN: un binario estático con `--server`/`--client`,
-autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con
-tickets de sesión que rotan y viven sólo en memoria. Es un proceso en primer
+autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con un
+ticket de sesión que vive sólo en memoria y **no rota** (rotarlo obligaba al
+cliente a persistir el secreto nuevo y cualquier guardado perdido cortaba el
+túnel sin recuperación). Es un proceso en primer
 plano, no un servicio: imprime el token, espera la conexión dentro de una ventana
 (`--enroll-timeout`, 300 s) y se corta con Ctrl+C; si nadie se conecta, sale con
 error. **No aplica la jaula**: hace `fork`+`exec` de `landlock_rosh` con el
@@ -240,18 +242,30 @@ zstd, en un paquete compartido (static-pie, ~1.2 MB cada uno).
 
 `port_tunnel` (v0.1.0) es la extensión genérica sobre el mismo `tunnel_core`:
 mismo token/ticket, Noise y compresión, pero **sin** `landlock_rosh` ni
-`--lrosh-*`. Dos modos mutuamente excluyentes, disponibles en cliente y server:
+`--lrosh-*`. Tres modos de primer nivel (`--server`, `--client`, `--agent`):
 **puerto** (`--listen [ip:]puerto` y `--target [ip:]puerto`, bypass TCP simétrico
 multiplexado con half-close, buffers acotados y `--max-streams`) y **exec**
-(`--exec "cmd args..."` en el server; cada paquete del cliente lanza un proceso
-nuevo con el payload como **un argumento literal**, sin shell, con
-`--exec-timeout`, `--max-exec`, `--max-output` y entorno limpio; el cliente
-devuelve stdout/stderr/exit). El modo se negocia con `HELLO` tras el `WELCOME`.
+(`--exec "cmd args..."` en el server; cada paquete lanza un proceso nuevo con el
+payload como **un argumento literal**, sin shell, con `--exec-timeout`,
+`--max-exec` —default 10, igual que `--max-connections` porque hay una conexión
+por comando—, `--max-output` y entorno limpio; el cliente devuelve
+stdout/stderr/exit). El modo se negocia con `HELLO` tras el `WELCOME`.
+
+La credencial **nunca se escribe a disco** (no hay `--state` ni `--forget`): en
+modo puerto la tiene el proceso cliente; en modo exec la tiene el **agent**
+(`--agent --endpoint … --token-file …`), que hace el handshake una vez, guarda el
+ticket en RAM y abre un socket Unix (`--agent-socket` > `$PORT_TUNNEL_AGENT` >
+`$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`) donde los clientes efímeros piden
+comandos. Socket `0600` en directorio `0700`, `SO_PEERCRED` (mismo uid), saludo
+`PTA1`+versión+endpoint y verificación de dueño/permisos en el cliente. Cada
+pedido abre su propia conexión al server y los handshakes se serializan con un
+mutex: paralelismo real sin multiplexar tramas. Un ticket robado no sirve; el
+precio es que si el agent muere hay que reiniciar el server para un token nuevo.
 Dominio propio (`PTN1`, `port_tunnel/0.1`, `port_tunnel/resume/v1`,
-`$XDG_STATE_HOME/port_tunnel/`): una credencial no cruza de programa. En modo
+`port_tunnel/` en `XDG_RUNTIME_DIR`): una credencial no cruza de programa. En modo
 puerto hay una sola sesión activa por server; el destino lo fija el operador, no
 es un proxy SOCKS. Documentación: `src/tools/tunnel_src/PORT_TUNNEL.md`. Tests:
-`cd src/tools/tunnel_src/crate && cargo test && bash tests/e2e.sh && bash tests/e2e_port.sh`.
+`cd src/tools/tunnel_src/crate && cargo test && bash tests/e2e.sh && bash tests/e2e_port.sh && bash tests/estres_agent.sh`.
 El banco de compresión por trama (ratio, CPU por GB, throughput efectivo de
 gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 `src/tools/tunnel_src/bench/` como crate aparte: `./run.sh`.

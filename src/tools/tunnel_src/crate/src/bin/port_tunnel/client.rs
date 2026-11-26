@@ -1,56 +1,45 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Modo cliente de `port_tunnel`: autentica con ticket o token, negocia el modo
-//! y ejecuta el rol local (listener/destino de puertos o un paquete de exec).
+//! Modo cliente de `port_tunnel`.
+//!
+//! - **puerto**: conexión directa al server con el token; el secreto del ticket
+//!   que devuelve el `WELCOME` se queda en RAM y no se persiste, así que el
+//!   túnel corre mientras el proceso vive.
+//! - **exec**: el cliente efímero no toca la red ni la credencial; le pide el
+//!   comando al agent por su socket local. La credencial vive en la RAM del
+//!   agent (ver `agent.rs`).
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use tunnel_core::codec;
-use tunnel_core::domain::PORT as DOMAIN;
 use tunnel_core::log::{Event, Logger};
-use tunnel_core::net::{self, Channel, Preamble, MODE_RESUME, MODE_TOKEN};
-use tunnel_core::ticket::{derive_resume_psk, ClientTicket};
+use tunnel_core::net;
 
+use crate::agent;
 use crate::cli::{validate_exec_payload, ClientConfig, Mode, DEFAULT_PORT, MAX_EXEC_ARG};
 use crate::relay::{self, PortRelay, Role};
+use crate::sesion::{self, Credencial};
+use tunnel_core::wire::Wire;
+
 use crate::wire::Frame;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(20);
+const AYUDA_TOKEN: &str =
+    "el token es de un solo uso: si el server ya lo consumió, reinicialo para obtener uno nuevo";
 
 pub fn run(cfg: ClientConfig) -> i32 {
-    let log = Logger::new(false, cfg.log_path.clone());
-    let state_path = match cfg.state_path.clone() {
-        Some(p) => p,
-        None => match tunnel_core::ticket::state_path(&DOMAIN, &cfg.endpoint) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("[port_tunnel] {e}");
-                return 2;
-            }
-        },
-    };
-
-    if cfg.forget {
-        return match std::fs::remove_file(&state_path) {
-            Ok(()) => {
-                println!("ticket borrado: {}", state_path.display());
-                0
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                println!("no había ticket en {}", state_path.display());
-                0
-            }
-            Err(e) => {
-                eprintln!("[port_tunnel] no pude borrar {}: {e}", state_path.display());
-                2
-            }
-        };
+    match cfg.mode {
+        Mode::Exec => ejecutar_por_agent(cfg),
+        Mode::Port => correr_directo(cfg),
     }
+}
 
+/// Modo puerto: una conexión directa, autenticada con el token.
+fn correr_directo(cfg: ClientConfig) -> i32 {
+    let log = Logger::new(false, cfg.log_path.clone());
     let addr = match net::resolve_endpoint(&cfg.endpoint, DEFAULT_PORT) {
         Ok(a) => a,
         Err(e) => {
@@ -58,184 +47,143 @@ pub fn run(cfg: ClientConfig) -> i32 {
             return 2;
         }
     };
-
-    // El payload se arma antes de conectar: un stdin inválido o demasiado
-    // grande no quema el token ni abre el túnel.
-    let payload = if cfg.mode == Mode::Exec {
-        match preparar_payload(&cfg) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("[port_tunnel] {e}");
-                return 2;
-            }
-        }
-    } else {
-        None
+    let Some(token) = cfg.token else {
+        eprintln!("[port_tunnel] el modo puerto requiere --token o --token-file");
+        return 2;
     };
-    // Los recursos locales del modo puerto se preparan antes de autenticar: un
-    // puerto ocupado o un target irresoluble no deben quemar el token.
-    let puertos = if cfg.mode == Mode::Port {
-        match preparar_puertos(&cfg) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("[port_tunnel] {e}");
-                return 2;
-            }
+    // Los recursos locales se preparan antes de autenticar: un puerto ocupado o
+    // un target irresoluble no deben quemar el token.
+    let puertos = match preparar_puertos(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[port_tunnel] {e}");
+            return 2;
         }
-    } else {
-        None
     };
 
-    let (mut chan, credencial) = match conectar_autenticado(&cfg, addr, &state_path) {
+    let mut chan = match sesion::conectar(addr, &Credencial::token(token), cfg.compress_level) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
             return 2;
         }
     };
-
-    let welcome = match leer_welcome(&mut chan) {
+    let (client_id, _secret) = match sesion::leer_welcome(&mut chan) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
             return 2;
         }
     };
-    let ticket = ClientTicket {
-        client_id: welcome.0,
-        secret: welcome.1,
-    };
-    if let Err(e) = ticket.save(&state_path) {
-        eprintln!("[port_tunnel] aviso: no pude guardar el ticket: {e}");
-    }
-    let client_hex = codec::hex_encode(&ticket.client_id);
+    let client_hex = codec::hex_encode(&client_id);
     log.event(Event::Enroll {
         client: client_hex.clone(),
         peer: addr.to_string(),
-        modo: if credencial == MODE_TOKEN {
-            "token"
-        } else {
-            "ticket"
-        },
+        modo: "token",
     });
-
-    if let Err(e) = negociar_modo(&mut chan, cfg.mode) {
+    if let Err(e) = sesion::negociar_modo(&mut chan, Mode::Port) {
         eprintln!("[port_tunnel] {e}");
         return 2;
     }
-
-    match cfg.mode {
-        Mode::Exec => ejecutar(chan, payload.unwrap_or_default(), &cfg, &client_hex, &log),
-        Mode::Port => correr_puertos(
-            chan,
-            &cfg,
-            puertos.unwrap_or((None, None)),
-            &client_hex,
-            &log,
-        ),
+    // Ya negociado: el relay multiplexa con timeout corto.
+    if let Err(e) = chan.set_read_timeout(sesion::POLL) {
+        eprintln!("[port_tunnel] {e}");
+        return 2;
     }
+    if !cfg.quiet {
+        eprintln!("[port_tunnel] ticket en RAM: si el túnel cae hace falta un token nuevo");
+    }
+    correr_puertos(chan, &cfg, puertos, &client_hex, &log)
 }
 
-fn conectar_autenticado(
-    cfg: &ClientConfig,
-    addr: SocketAddr,
-    state_path: &std::path::Path,
-) -> Result<(Channel<Frame>, u8), String> {
-    let existente = ClientTicket::load(state_path);
-    let mut intentos: Vec<(u8, [u8; 32], [u8; 16])> = Vec::new();
-    if let Some(t) = &existente {
-        intentos.push((
-            MODE_RESUME,
-            derive_resume_psk(&t.secret, &t.client_id, DOMAIN.resume_info),
-            t.client_id,
-        ));
-    }
-    if let Some(token) = cfg.token {
-        intentos.push((MODE_TOKEN, token, [0u8; 16]));
-    }
-    if intentos.is_empty() {
-        return Err(format!(
-            "no hay token ni ticket para {}: pasá --token o --token-file",
-            cfg.endpoint
-        ));
-    }
-
-    let mut ultimo = String::new();
-    for (modo, psk, client_id) in intentos {
-        match conectar(addr, modo, &psk, client_id, cfg.compress_level) {
-            Ok(c) => return Ok((c, modo)),
-            Err(e) => ultimo = e,
+/// Modo exec: el cliente efímero le pasa el paquete al agent y refleja el
+/// resultado. La credencial y la conexión son del agent.
+fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
+    let payload = match preparar_payload(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[port_tunnel] {e}");
+            return 2;
         }
-    }
-    Err(format!("no pude autenticar: {ultimo}"))
-}
-
-fn conectar(
-    addr: SocketAddr,
-    modo: u8,
-    psk: &[u8; 32],
-    client_id: [u8; 16],
-    level: i32,
-) -> Result<Channel<Frame>, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("conexión a {addr}: {e}"))?;
-    stream.set_nodelay(true).ok();
-    stream
-        .set_read_timeout(Some(CONNECT_TIMEOUT))
-        .map_err(|e| format!("timeout: {e}"))?;
-
-    let pre = if modo == MODE_TOKEN {
-        Preamble::token()
-    } else {
-        Preamble::resume(client_id)
     };
-    net::write_preamble(&mut stream, &DOMAIN, &pre)?;
-    let transport = net::handshake_initiator(&mut stream, &DOMAIN, &pre, psk)?;
-    let chan = Channel::new(stream, transport, level);
-    chan.set_read_timeout(POLL)?;
-    Ok(chan)
-}
-
-fn leer_welcome(chan: &mut Channel<Frame>) -> Result<([u8; 16], [u8; 32]), String> {
-    let limite = Instant::now() + CONNECT_TIMEOUT;
-    loop {
-        match chan.try_read() {
-            Ok(Some(Frame::Welcome { client_id, secret })) => return Ok((client_id, secret)),
-            Ok(Some(Frame::Error(m))) => return Err(m),
-            Ok(Some(otra)) => return Err(format!("esperaba WELCOME y llegó {otra:?}")),
-            Ok(None) => {}
-            Err(e) if e == net::CLOSED => return Err("el server cerró la conexión".to_string()),
-            Err(e) => return Err(e),
+    let socket = match agent::ruta_socket(&cfg.endpoint, cfg.socket.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[port_tunnel] {e}");
+            return 2;
         }
-        if Instant::now() >= limite {
-            return Err("timeout esperando WELCOME".to_string());
+    };
+    if let Err(e) = agent::verificar_socket(&socket) {
+        eprintln!("[port_tunnel] {e}");
+        return 2;
+    }
+    let mut local = match UnixStream::connect(&socket) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "[port_tunnel] no pude hablar con el agent en {}: {e}",
+                socket.display()
+            );
+            return 2;
+        }
+    };
+    let _ = local.set_read_timeout(Some(cfg.exec.timeout));
+    let _ = local.set_write_timeout(Some(cfg.exec.timeout));
+
+    match pedir_comando(&mut local, &cfg.endpoint, payload, cfg.exec.timeout) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("[port_tunnel] {e}");
+            2
         }
     }
 }
 
-fn negociar_modo(chan: &mut Channel<Frame>, modo: Mode) -> Result<(), String> {
-    chan.write(&Frame::Hello(modo.wire()))?;
-    let limite = Instant::now() + CONNECT_TIMEOUT;
+fn pedir_comando(
+    local: &mut UnixStream,
+    endpoint: &str,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<i32, String> {
+    agent::enviar_saludo(local)?;
+    net::write_framed(local, &Frame::ExecData(payload).encode()?)?;
+
+    // Saludo del agent: si no coincide el endpoint, hay otro túnel en esa ruta.
+    let del_agent = agent::leer_saludo_agent(local)?;
+    if del_agent != endpoint {
+        return Err(format!(
+            "el agent atiende {del_agent}, no {endpoint}: revisá PORT_TUNNEL_AGENT"
+        ));
+    }
+
+    let limite = Instant::now() + timeout;
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
     loop {
-        match chan.try_read() {
-            Ok(Some(Frame::HelloOk(m))) if m == modo.wire() => return Ok(()),
-            Ok(Some(Frame::HelloOk(m))) => {
-                return Err(format!("el server confirmó un modo distinto ({m})"))
+        let frame = Frame::decode(&net::read_framed(local)?)?;
+        match frame {
+            Frame::ExecStdout(d) => {
+                let mut out = stdout.lock();
+                out.write_all(&d)
+                    .and_then(|_| out.flush())
+                    .map_err(|e| format!("stdout: {e}"))?;
             }
-            Ok(Some(Frame::Error(msg))) => return Err(msg),
-            Ok(Some(Frame::Ping)) => chan.write(&Frame::Pong)?,
-            Ok(Some(otra)) => return Err(format!("esperaba HELLO_OK y llegó {otra:?}")),
-            Ok(None) => {}
-            Err(e) if e == net::CLOSED => {
-                return Err("el server cerró durante el HELLO".to_string())
+            Frame::ExecStderr(d) => {
+                let mut err = stderr.lock();
+                let _ = err.write_all(&d).and_then(|_| err.flush());
             }
-            Err(e) => return Err(e),
+            Frame::ExecExit(code) => return Ok(code),
+            Frame::Error(msg) => return Err(msg),
+            otra => return Err(format!("trama inesperada del agent: {otra:?}")),
         }
         if crate::stop_requested() {
-            return Err("interrumpido".to_string());
+            return Ok(130);
         }
         if Instant::now() >= limite {
-            return Err("timeout esperando HELLO_OK".to_string());
+            return Err(format!(
+                "timeout esperando la respuesta ({}s)",
+                timeout.as_secs()
+            ));
         }
     }
 }
@@ -262,83 +210,6 @@ fn preparar_payload(cfg: &ClientConfig) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn ejecutar(
-    mut chan: Channel<Frame>,
-    payload: Vec<u8>,
-    cfg: &ClientConfig,
-    client: &str,
-    log: &Logger,
-) -> i32 {
-    log.event(Event::Start {
-        client: client.to_string(),
-        run: 0,
-        cmd: format!("exec ({} bytes)", payload.len()),
-    });
-    let inicio = Instant::now();
-    if let Err(e) = chan.write(&Frame::ExecData(payload)) {
-        eprintln!("[port_tunnel] {e}");
-        return 2;
-    }
-
-    let limite = Instant::now() + cfg.exec.timeout;
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let code = loop {
-        match chan.try_read() {
-            Ok(Some(Frame::ExecStdout(d))) => {
-                let mut out = stdout.lock();
-                if out.write_all(&d).and_then(|_| out.flush()).is_err() {
-                    return 2;
-                }
-            }
-            Ok(Some(Frame::ExecStderr(d))) => {
-                let mut err = stderr.lock();
-                let _ = err.write_all(&d).and_then(|_| err.flush());
-            }
-            Ok(Some(Frame::ExecExit(code))) => break code,
-            Ok(Some(Frame::Error(msg))) => {
-                eprintln!("[port_tunnel] {msg}");
-                return 2;
-            }
-            Ok(Some(Frame::Ping)) => {
-                if chan.write(&Frame::Pong).is_err() {
-                    return 2;
-                }
-            }
-            Ok(Some(otra)) => {
-                eprintln!("[port_tunnel] trama inesperada: {otra:?}");
-                return 2;
-            }
-            Ok(None) => {}
-            Err(e) if e == net::CLOSED => {
-                eprintln!("[port_tunnel] la conexión se cerró sin EXIT");
-                return 2;
-            }
-            Err(e) => {
-                eprintln!("[port_tunnel] {e}");
-                return 2;
-            }
-        }
-        if crate::stop_requested() {
-            return 130;
-        }
-        if Instant::now() >= limite {
-            eprintln!(
-                "[port_tunnel] timeout esperando la respuesta ({}s)",
-                cfg.exec.timeout.as_secs()
-            );
-            return 2;
-        }
-    };
-    log.event(Event::End {
-        client: client.to_string(),
-        run: 0,
-        exit: code,
-        dur: inicio.elapsed(),
-    });
-    code
-}
-
 fn preparar_puertos(
     cfg: &ClientConfig,
 ) -> Result<(Option<std::net::TcpListener>, Option<SocketAddr>), String> {
@@ -363,7 +234,7 @@ fn preparar_puertos(
 }
 
 fn correr_puertos(
-    mut chan: Channel<Frame>,
+    mut chan: tunnel_core::net::Channel<Frame>,
     cfg: &ClientConfig,
     (listener, target): (Option<std::net::TcpListener>, Option<SocketAddr>),
     client: &str,

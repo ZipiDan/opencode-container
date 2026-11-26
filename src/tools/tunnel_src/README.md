@@ -208,13 +208,16 @@ ancho de banda.
 
 - `client_id` 16 bytes + `secret` 32 bytes, emitidos dentro del canal.
 - Viven **sólo en memoria** del server: reiniciar el server invalida todos.
-- **Rotan en cada uso**: al reanudar, el server manda un secreto nuevo y el
-  anterior queda válido `10 s` (gracia para reintentos y reconexiones en
-  paralelo).
+- **No rotan**: el secreto se fija al enrolar y vale toda la sesión. Rotarlo en
+  cada conexión obligaba al cliente a persistir el secreto nuevo después de cada
+  `WELCOME`; un guardado que no llegaba a disco (o dos procesos en paralelo)
+  dejaba al cliente una generación atrás y el túnel moría sin recuperación,
+  porque el token ya estaba consumido. La frescura de cada conexión viene de los
+  efímeros X25519 del handshake, no del secreto.
 - **El ticket es un secreto portador, no un factor poseído**: quien tenga una
-  copia entra mientras el server viva, y como cada reanudación emite uno nuevo,
-  alternando copia y dueño la cadena no se corta sola. `--session-lifetime`
-  (default 1 h) pone el corte absoluto; la revocación real es cortar el server.
+  copia entra mientras el server viva. `--session-lifetime` (default 1 h en
+  `rosh_tunnel`, `0` en `port_tunnel`) pone el corte; la revocación real es
+  cortar el server.
 - Del lado cliente se guardan en `$XDG_STATE_HOME/rosh_tunnel/<endpoint>.ticket`
   con modo `0600` y escritura atómica (`tmp` + `rename`). Sin archivo no habría
   reanudación, porque cada comando es un proceso nuevo.

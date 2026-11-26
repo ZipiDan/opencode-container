@@ -32,6 +32,12 @@ echo "== build =="
 }
 
 TMP="$(mktemp -d /tmp/port_tunnel_e2e.XXXXXX)"
+# Estado de la credencial: el agent vive en XDG_RUNTIME_DIR (tmpfs, 0700) y no
+# se escribe ningún ticket en XDG_STATE_HOME.
+export XDG_RUNTIME_DIR="$TMP/run"
+export XDG_STATE_HOME="$TMP/state"
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
+chmod 700 "$XDG_RUNTIME_DIR"
 BASE=$((4900 + RANDOM % 400))
 P=$BASE
 ECHO=$((BASE + 1))
@@ -44,12 +50,14 @@ LP3B=$((BASE + 7))
 
 SRV_PID=""
 CLI_PID=""
+AGENT_PID=""
 PY_PID=""
 PIDS=()
 
 limpiar() {
     for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null; done
     [ -n "$CLI_PID" ] && kill "$CLI_PID" 2>/dev/null
+    [ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
     [ -n "$PY_PID" ] && kill "$PY_PID" 2>/dev/null
     wait 2>/dev/null
@@ -171,6 +179,7 @@ SH
 chmod +x "$TMP/env.sh"
 
 arrancar_server() { # arrancar_server <extra...>
+    parar_agent
     rm -f "$TMP/token"
     "$OBJETIVO" --server --bind 127.0.0.1 --port "$P" --enroll-timeout 60 \
         --token-out "$TMP/token" --log "$TMP/srv.log" "$@" \
@@ -193,20 +202,56 @@ parar_server() {
     rm -f "$TMP/token"
 }
 
-cliente() { # cliente <state> <extra...>
-    local state="$1"
-    shift
-    "$OBJETIVO" --client --endpoint "127.0.0.1:$P" --state "$TMP/$state.ticket" "$@"
+cliente() { # cliente <extra...>
+    "$OBJETIVO" --client --endpoint "127.0.0.1:$P" "$@"
 }
 
-arrancar_cliente() { # arrancar_cliente <state> <extra...>
-    local state="$1"
+arrancar_cliente() { # arrancar_cliente <nombre> <extra...>
+    local nombre="$1"
     shift
-    rm -f "$TMP/$state.out" "$TMP/$state.err"
-    cliente "$state" "$@" > "$TMP/$state.out" 2> "$TMP/$state.err" &
+    rm -f "$TMP/$nombre.out" "$TMP/$nombre.err"
+    # Directo al binario: al mandar al fondo una función, `$!` es el subshell y
+    # el kill deja huérfano al cliente (que sigue con el puerto tomado).
+    "$OBJETIVO" --client --endpoint "127.0.0.1:$P" "$@" \
+        > "$TMP/$nombre.out" 2> "$TMP/$nombre.err" &
     CLI_PID=$!
     PIDS+=("$CLI_PID")
     sleep 0.5
+}
+
+ruta_socket() {
+    echo "$XDG_RUNTIME_DIR/port_tunnel/127.0.0.1_$P.sock"
+}
+
+parar_agent() {
+    [ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null
+    [ -n "$AGENT_PID" ] && wait "$AGENT_PID" 2>/dev/null
+    AGENT_PID=""
+}
+
+paralelos() { # paralelos <n> <prefijo>
+    local n="$1" pref="$2" pids=() fallos=0 i pd
+    for i in $(seq "$n"); do
+        "$OBJETIVO" --client --endpoint "127.0.0.1:$P" --data "$pref$i" \
+            > "$TMP/$pref$i.out" 2>/dev/null &
+        pids+=($!)
+    done
+    for pd in "${pids[@]}"; do wait "$pd" || fallos=$((fallos + 1)); done
+    [ "$fallos" -eq 0 ]
+}
+
+arrancar_agent() {
+    parar_agent
+    rm -f "$TMP/agent.out" "$TMP/agent.err"
+    "$OBJETIVO" --agent --endpoint "127.0.0.1:$P" --token-file "$TMP/token" --quiet \
+        --log "$TMP/agent.log" > "$TMP/agent.out" 2> "$TMP/agent.err" &
+    AGENT_PID=$!
+    PIDS+=("$AGENT_PID")
+    for _ in $(seq 1 100); do
+        [ -S "$(ruta_socket)" ] && return 0
+        sleep 0.05
+    done
+    echo "el agent no arrancó:"; cat "$TMP/agent.err"; return 1
 }
 
 parar_cliente() {
@@ -278,19 +323,37 @@ comprobar "la marca no aparece en la salida del cliente" \
 comprobar "la marca no aparece en el log del server" \
     bash -c "! grep -q '$MARCA' '$TMP/srv.log'"
 
-echo "== puerto: ticket reanuda sin token =="
+echo "== puerto: sin ticket en disco, el token es de un solo uso =="
 parar_cliente
-# La sesión anterior guardó ticket; el server sigue vivo.
-arrancar_cliente p7 --listen "127.0.0.1:$LP1"
-comprobar "reanudación con ticket" python3 "$TMP/probe.py" "$LP1" "ticket-"
-parar_cliente
+# El cliente de puerto consume el token; un segundo intento con el mismo
+# token falla con mensaje claro (ya no hay archivo de ticket que reanude).
+esperar_puerto_libre() { # esperar_puerto_libre <puerto>
+    local i
+    for i in $(seq 1 30); do
+        ss -ltn 2>/dev/null | grep -q ":$1 " || return 0
+        sleep 0.1
+    done
+    echo "el puerto $1 sigue tomado"
+    return 1
+}
+esperar_puerto_libre "$LP1"
+cliente --token-file "$TMP/token" --listen "127.0.0.1:$LP1" >/dev/null 2>"$TMP/p7.err"
+comprobar "token consumido falla" test $? -ne 0
+comprobar "explica que el token es de un solo uso" \
+    bash -c "grep -qi 'un solo uso' '$TMP/p7.err' || { echo '--- p7.err ---'; cat '$TMP/p7.err'; ss -ltn | grep ':$LP1 '; false; }"
+comprobar "no se escribió ningún ticket" test ! -e "$XDG_STATE_HOME/port_tunnel"
 
 echo "== puerto: listener ocupado no quema el token =="
-python3 -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',$LP1)); s.listen(); time.sleep(15)" &
+# Token nuevo: el de antes ya se consumió (es de un solo uso).
+parar_server
+arrancar_server --target "127.0.0.1:$ECHO" || exit 1
+LP_OCC=$((BASE + 8))
+python3 -c "import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(15)" "$LP_OCC" &
 OCCUPY=$!
 PIDS+=("$OCCUPY")
-sleep 0.3
-cliente p8 --token-file "$TMP/token" --listen "127.0.0.1:$LP1" >/dev/null 2>&1
+sleep 0.5
+comprobar "el puerto de prueba quedó tomado" kill -0 "$OCCUPY"
+cliente --token-file "$TMP/token" --listen "127.0.0.1:$LP_OCC" >/dev/null 2>&1
 comprobar "listen ocupado falla antes de autenticar" test $? -ne 0
 kill "$OCCUPY" 2>/dev/null
 wait "$OCCUPY" 2>/dev/null
@@ -301,49 +364,78 @@ parar_server
 
 echo "== exec: salida, args fijos y exit code =="
 arrancar_server --exec "/bin/echo pref" || exit 1
-salida="$(cliente e1 --token-file "$TMP/token" --data "hola")"
+arrancar_agent || exit 1
+salida="$(cliente --data "hola")"
 codigo=$?
 comprobar "stdout de exec" grep -q '^pref hola$' <<<"$salida"
 comprobar "exit code 0" test "$codigo" -eq 0
-comprobar "el ticket quedó guardado 0600" test "$(stat -c %a "$TMP/e1.ticket")" = "600"
+comprobar "no se escribe credencial a disco" \
+    bash -c "! find '$TMP' -name '*.ticket' | grep -q ."
 
-salida="$(cliente e1 --data "segunda")"
-comprobar "segunda ejecución con ticket" grep -q '^pref segunda$' <<<"$salida"
+salida="$(cliente --data "segunda")"
+comprobar "segunda ejecución reanudando (ticket en RAM)" grep -q '^pref segunda$' <<<"$salida"
+comprobar "el agent reanudó en modo ticket" grep -q 'modo=ticket' "$TMP/srv.log"
 
-cliente reuse --token-file "$TMP/token" --data "x" >/dev/null 2>&1
-comprobar "el token reusado falla" test $? -ne 0
+echo "== exec: agent =="
+comprobar "el socket es 0600" test "$(stat -c %a "$(ruta_socket)")" = "600"
+comprobar "el directorio del socket es 0700" \
+    test "$(stat -c %a "$XDG_RUNTIME_DIR/port_tunnel")" = "700"
+comprobar "6 comandos en paralelo por el agent" paralelos 6 par
+comprobar "cada uno devolvió su propio payload" \
+    bash -c 'for i in 1 2 3 4 5 6; do [ "$(cat "'"$TMP"'/par$i.out")" = "pref par$i" ] || exit 1; done' 
+
+parar_agent
+comprobar "sin agent el cliente falla y lo explica" bash -c '
+    "'"$OBJETIVO"'" --client --endpoint 127.0.0.1:'"$P"' --data x >/dev/null 2>"'"$TMP"'/noagent.err"
+    test $? -ne 0 && grep -qi "agent" "'"$TMP"'/noagent.err"'
+
+comprobar "un agent nuevo no puede reusar el token" bash -c '
+    "'"$OBJETIVO"'" --agent --endpoint 127.0.0.1:'"$P"' --token-file "'"$TMP"'/token" --quiet \
+        --agent-socket "'"$TMP"'/otro.sock" >/dev/null 2>"'"$TMP"'/agent2.err"
+    test $? -ne 0 && grep -qi "un solo uso" "'"$TMP"'/agent2.err"'
+
+# La credencial vive en RAM: reiniciar el agent exige server nuevo (token nuevo).
+parar_server
+arrancar_server --exec "/bin/echo pref" || exit 1
+arrancar_agent || exit 1
+comprobar "server+agent nuevos vuelven a ejecutar" \
+    grep -q '^pref ok$' <<<"$(cliente --data ok)"
 
 echo "== exec: payload es UN argumento literal, sin shell =="
 parar_server
 arrancar_server --exec "$TMP/argv.sh" || exit 1
+arrancar_agent || exit 1
 HOSTIL="a; touch $TMP/pwned \$(id)"
-salida="$(cliente e2 --token-file "$TMP/token" --data "$HOSTIL")"
+salida="$(cliente --data "$HOSTIL")"
 comprobar "argc=1" grep -q '^argc=1$' <<<"$salida"
 comprobar "el argumento llegó literal" grep -qF "arg1=$HOSTIL" <<<"$salida"
 comprobar "no se ejecutó el comando inyectado" test ! -e "$TMP/pwned"
 
-printf 'linea1\nlinea2\n' | cliente e2 --stdin > "$TMP/stdin.out" 2>/dev/null
+printf 'linea1\nlinea2\n' | cliente --stdin > "$TMP/stdin.out" 2>/dev/null
 comprobar "stdin multilínea es un solo argumento" grep -q '^argc=1$' "$TMP/stdin.out"
 comprobar "el stdin conserva el salto de línea" grep -q '^arg1=linea1$' "$TMP/stdin.out"
 
 echo "== exec: exit code remoto =="
 parar_server
 arrancar_server --exec "/bin/sh -c 'exit 7'" || exit 1
-cliente e3 --token-file "$TMP/token" --data "x" >/dev/null 2>&1
+arrancar_agent || exit 1
+cliente --data "x" >/dev/null 2>&1
 comprobar "propaga exit 7" test $? -eq 7
 
 echo "== exec: límites y validación =="
 parar_server
 arrancar_server --exec "$TMP/argv.sh" || exit 1
-printf 'a\0b' | cliente e4 --token-file "$TMP/token" --stdin >/dev/null 2>&1
+arrancar_agent || exit 1
+printf 'a\0b' | cliente --stdin >/dev/null 2>&1
 comprobar "NUL en el payload se rechaza" test $? -ne 0
-yes x | head -c 65537 | cliente e4 --token-file "$TMP/token" --stdin >/dev/null 2>&1
+yes x | head -c 65537 | cliente --stdin >/dev/null 2>&1
 comprobar "payload mayor al tope se rechaza" test $? -ne 0
 
 parar_server
 arrancar_server --exec "$TMP/slow.sh" --exec-timeout 1 || exit 1
+arrancar_agent || exit 1
 inicio=$(date +%s)
-cliente e5 --token-file "$TMP/token" --data "x" >/dev/null 2>&1
+cliente --data "x" >/dev/null 2>&1
 codigo=$?
 fin=$(date +%s)
 comprobar "timeout devuelve error" test "$codigo" -ne 0
@@ -354,31 +446,36 @@ comprobar "no quedó el proceso colgado" no_hay_sleep_vivo
 
 parar_server
 arrancar_server --exec "$TMP/slow.sh" --exec-timeout 0 || exit 1
-cliente e9 --token-file "$TMP/token" --data "x" --timeout 1 >/dev/null 2>&1
+arrancar_agent || exit 1
+cliente --data "x" --timeout 1 >/dev/null 2>&1
 comprobar "el cliente que corta devuelve timeout" test $? -ne 0
 sleep 0.5
 comprobar "el corte del cliente mata el comando" no_hay_sleep_vivo
 
 parar_server
 arrancar_server --exec "$TMP/bigout.sh" --max-output 1024 || exit 1
-cliente e6 --token-file "$TMP/token" --data "x" >/dev/null 2>&1
+arrancar_agent || exit 1
+cliente --data "x" >/dev/null 2>&1
 comprobar "salida sobre el tope devuelve error" test $? -ne 0
 
 echo "== exec: entorno limpio y --env =="
 parar_server
 PT_SECRETO="no-debe-verse-$$" arrancar_server --exec "$TMP/env.sh" || exit 1
-salida="$(cliente e7 --token-file "$TMP/token" --data "x")"
+arrancar_agent || exit 1
+salida="$(cliente --data "x")"
 comprobar "un secreto del server no llega al comando" bash -c "! grep -q PT_SECRETO <<<'$salida'"
 comprobar "el comando recibe PATH" grep -q '^PATH=' <<<"$salida"
 parar_server
 PT_SECRETO="si-viaja-$$" arrancar_server --exec "$TMP/env.sh" --env PT_SECRETO || exit 1
-salida="$(cliente e8 --token-file "$TMP/token" --data "x")"
+arrancar_agent || exit 1
+salida="$(cliente --data "x")"
 comprobar "--env sí lo propaga" grep -q 'PT_SECRETO=si-viaja' <<<"$salida"
 
 echo "== modos incompatibles =="
 parar_server
 arrancar_server --exec "/bin/echo" || exit 1
-cliente m1 --token-file "$TMP/token" --listen "127.0.0.1:$LP1" >/dev/null 2>"$TMP/m1.err"
+arrancar_agent || exit 1
+cliente m1 --listen "127.0.0.1:$LP1" >/dev/null 2>"$TMP/m1.err"
 comprobar "cliente puerto contra server exec falla" test $? -ne 0
 comprobar "explica el modo distinto" grep -qi 'modo' "$TMP/m1.err"
 

@@ -24,11 +24,15 @@ use crate::wire::{MODE_EXEC, MODE_PORT};
 pub const DEFAULT_PORT: u16 = 4599;
 pub const DEFAULT_ENROLL_SECS: u64 = 300;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 10;
-pub const DEFAULT_SESSION_LIFETIME_SECS: u64 = 3600;
+/// Sin vencimiento por defecto: sin camino de re-enrolado, un ticket vencido es
+/// terminal. La revocación real es cortar el server.
+pub const DEFAULT_SESSION_LIFETIME_SECS: u64 = 0;
 pub const DEFAULT_MAX_STREAMS: usize = 64;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_MAX_EXEC: usize = 4;
+/// Igual a `DEFAULT_MAX_CONNECTIONS`: con una conexión por comando, un tope
+/// menor deja conexiones vivas que no pueden ejecutar nada.
+pub const DEFAULT_MAX_EXEC: usize = 10;
 pub const DEFAULT_MAX_OUTPUT: usize = 1024 * 1024;
 pub const DEFAULT_CLIENT_TIMEOUT_SECS: u64 = 60;
 
@@ -167,7 +171,7 @@ impl ServerExec {
     fn defaults() -> ServerExec {
         ServerExec {
             argv: Vec::new(),
-            timeout: Some(Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS)),
+            timeout: duracion_opcional(DEFAULT_EXEC_TIMEOUT_SECS),
             max_exec: DEFAULT_MAX_EXEC,
             max_output: DEFAULT_MAX_OUTPUT,
             show_data: false,
@@ -212,8 +216,9 @@ pub struct ServerConfig {
 pub struct ClientConfig {
     pub endpoint: String,
     pub token: Option<[u8; 32]>,
-    pub state_path: Option<PathBuf>,
-    pub forget: bool,
+    /// Socket del agent (si falta, `$PORT_TUNNEL_AGENT` y después la ruta
+    /// derivada de `XDG_RUNTIME_DIR`).
+    pub socket: Option<PathBuf>,
     pub quiet: bool,
     pub log_path: Option<PathBuf>,
     pub compress_level: i32,
@@ -222,11 +227,26 @@ pub struct ClientConfig {
     pub exec: ClientExec,
 }
 
+/// Agent local: dueño de la credencial en RAM y del socket de comandos.
+///
+/// No persiste nada: si el proceso muere hay que reiniciar el server para
+/// obtener un token nuevo. Ése es el precio de que un ticket robado no valga.
+pub struct AgentConfig {
+    pub endpoint: String,
+    pub token: Option<[u8; 32]>,
+    pub socket: Option<PathBuf>,
+    pub timeout: Duration,
+    pub quiet: bool,
+    pub log_path: Option<PathBuf>,
+    pub compress_level: i32,
+}
+
 pub enum Action {
     Help,
     Version,
     Server(ServerConfig),
     Client(ClientConfig),
+    Agent(AgentConfig),
 }
 
 /// Argumentos propios del túnel; después de `--` no hay nada que interpretar
@@ -257,11 +277,15 @@ pub fn parse(raw: &[String]) -> Result<Action, String> {
     match (
         own.iter().any(|a| a == "--server"),
         own.iter().any(|a| a == "--client"),
+        own.iter().any(|a| a == "--agent"),
     ) {
-        (true, false) => parse_server(raw).map(Action::Server),
-        (false, true) => parse_client(raw).map(Action::Client),
-        (false, false) => Err("elegí un modo: --server o --client (ver --help)".to_string()),
-        (true, true) => Err("--server y --client son incompatibles".to_string()),
+        (true, false, false) => parse_server(raw).map(Action::Server),
+        (false, true, false) => parse_client(raw).map(Action::Client),
+        (false, false, true) => parse_agent(raw).map(Action::Agent),
+        (false, false, false) => {
+            Err("elegí un modo: --server, --client o --agent (ver --help)".to_string())
+        }
+        _ => Err("--server, --client y --agent son mutuamente excluyentes".to_string()),
     }
 }
 
@@ -303,7 +327,9 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
         idle_timeout: None,
         max_connections: DEFAULT_MAX_CONNECTIONS,
         token_out: None,
-        session_lifetime: Some(Duration::from_secs(DEFAULT_SESSION_LIFETIME_SECS)),
+        // 0 = sin vencimiento. Se deriva del default para que ambos no se
+        // desincronicen (un `Some(0 s)` haría nacer vencido todo ticket).
+        session_lifetime: duracion_opcional(DEFAULT_SESSION_LIFETIME_SECS),
         compress_level: tunnel_core::compress::MAX_LEVEL,
         quiet: false,
         log_path: None,
@@ -350,7 +376,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
                 let secs: u64 = v
                     .parse()
                     .map_err(|_| format!("--idle-timeout inválido: {v}"))?;
-                cfg.idle_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+                cfg.idle_timeout = duracion_opcional(secs);
             }
             "--max-connections" => {
                 let v = value_of(raw, &mut i, inline, name)?;
@@ -371,7 +397,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
                 let secs: u64 = v
                     .parse()
                     .map_err(|_| format!("--session-lifetime inválido: {v}"))?;
-                cfg.session_lifetime = (secs > 0).then(|| Duration::from_secs(secs));
+                cfg.session_lifetime = duracion_opcional(secs);
             }
             "--compress-max-level" => {
                 let v = value_of(raw, &mut i, inline, name)?;
@@ -441,7 +467,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
                 let secs: u64 = v
                     .parse()
                     .map_err(|_| format!("--exec-timeout inválido: {v}"))?;
-                cfg.exec.timeout = (secs > 0).then(|| Duration::from_secs(secs));
+                cfg.exec.timeout = duracion_opcional(secs);
             }
             "--max-exec" => {
                 let v = value_of(raw, &mut i, inline, name)?;
@@ -491,8 +517,7 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     let mut cfg = ClientConfig {
         endpoint: String::new(),
         token: None,
-        state_path: None,
-        forget: false,
+        socket: None,
         quiet: false,
         log_path: None,
         compress_level: tunnel_core::compress::MAX_LEVEL,
@@ -529,11 +554,10 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
                     std::fs::read_to_string(&v).map_err(|e| format!("--token-file {v}: {e}"))?;
                 cfg.token = Some(decode_token(&texto)?);
             }
-            "--state" => {
+            "--agent-socket" => {
                 let v = value_of(raw, &mut i, inline, name)?;
-                cfg.state_path = Some(PathBuf::from(v));
+                cfg.socket = Some(PathBuf::from(v));
             }
-            "--forget" => cfg.forget = true,
             "--log" => {
                 let v = value_of(raw, &mut i, inline, name)?;
                 cfg.log_path = Some(PathBuf::from(v));
@@ -604,9 +628,6 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     if cfg.endpoint.is_empty() {
         return Err("--client requiere --endpoint host:puerto".to_string());
     }
-    if cfg.forget {
-        return Ok(cfg);
-    }
     if data.is_some() && stdin {
         return Err("--data y --stdin son incompatibles".to_string());
     }
@@ -616,9 +637,96 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     let has_exec = data.is_some() || stdin;
     cfg.mode = resolver_modo(explicit_mode, has_port, has_exec, "client")?;
     if cfg.mode == Mode::Exec {
+        // El token lo usa el agent, que es el dueño de la credencial.
+        if cfg.token.is_some() {
+            return Err(
+                "modo exec no usa --token/--token-file: el token se le pasa al agent \
+                 (port_tunnel --agent --endpoint ... --token-file ...)"
+                    .to_string(),
+            );
+        }
         cfg.exec.data = data;
         cfg.exec.stdin = stdin;
         cfg.port_opts = PortOpts::defaults();
+    } else if cfg.token.is_none() {
+        // Sin archivo de ticket, el modo puerto se autentica con el token.
+        return Err(
+            "modo puerto requiere --token o --token-file (el server lo imprime al arrancar)"
+                .to_string(),
+        );
+    }
+    Ok(cfg)
+}
+
+/// El agent no ejecuta nada por sí mismo: sólo abre el socket, guarda la
+/// credencial en RAM y corre un comando del server por cada pedido local.
+fn parse_agent(raw: &[String]) -> Result<AgentConfig, String> {
+    let mut cfg = AgentConfig {
+        endpoint: String::new(),
+        token: None,
+        socket: None,
+        timeout: Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECS),
+        quiet: false,
+        log_path: None,
+        compress_level: tunnel_core::compress::MAX_LEVEL,
+    };
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        if arg == "--agent" {
+            i += 1;
+            continue;
+        }
+        let (name, inline) = split_inline(arg);
+        match name {
+            "--endpoint" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.endpoint = v;
+            }
+            "--token" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.token = Some(decode_token(&v)?);
+            }
+            "--token-file" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                let texto =
+                    std::fs::read_to_string(&v).map_err(|e| format!("--token-file {v}: {e}"))?;
+                cfg.token = Some(decode_token(&texto)?);
+            }
+            "--agent-socket" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.socket = Some(PathBuf::from(v));
+            }
+            "--timeout" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                let secs: u64 = v.parse().map_err(|_| format!("--timeout inválido: {v}"))?;
+                if secs == 0 {
+                    return Err("--timeout debe ser >= 1".to_string());
+                }
+                cfg.timeout = Duration::from_secs(secs);
+            }
+            "--compress-max-level" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.compress_level = nivel(&v)?;
+            }
+            "--log" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.log_path = Some(PathBuf::from(v));
+            }
+            "--quiet" | "--no-log" => cfg.quiet = true,
+            other => return Err(format!("flag desconocido en modo agent: {other}")),
+        }
+        i += 1;
+    }
+
+    if cfg.endpoint.is_empty() {
+        return Err("--agent requiere --endpoint host:puerto".to_string());
+    }
+    if cfg.token.is_none() {
+        return Err(
+            "el agent necesita el token la primera vez: --token o --token-file".to_string(),
+        );
     }
     Ok(cfg)
 }
@@ -654,6 +762,11 @@ fn resolver_modo(
         }
     }
     Ok(inferido)
+}
+
+/// Duración opcional: `0` significa "sin límite" en todos los flags de tiempo.
+fn duracion_opcional(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Techo de compresión: `0` desactiva, el resto se acota a `MAX_LEVEL`.
@@ -790,6 +903,23 @@ mod tests {
     }
 
     #[test]
+    fn defaults_del_server() {
+        let cfg = server(&["--server", "--exec", "true"]);
+        // Regresión: `Some(0 s)` deja todo ticket nacido vencido y el túnel no
+        // reanuda nunca. El default tiene que ser None.
+        assert_eq!(cfg.session_lifetime, None);
+        assert_eq!(cfg.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(
+            cfg.exec.max_exec, DEFAULT_MAX_EXEC,
+            "un tope menor que las conexiones deja conexiones que no ejecutan"
+        );
+        assert_eq!(
+            cfg.exec.timeout,
+            Some(Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS))
+        );
+    }
+
+    #[test]
     fn server_puerto_y_target() {
         let cfg = server(&["--server", "--target", "10.0.0.5:5432", "--listen", "8080"]);
         assert_eq!(cfg.mode, Mode::Port);
@@ -832,28 +962,75 @@ mod tests {
 
     #[test]
     fn client_puerto_listen_y_target() {
+        let tok = tunnel_core::codec::token_display(&[1u8; 32]);
         let cfg = client(&[
             "--client",
             "--endpoint",
             "h:1",
             "--listen",
             "127.0.0.1:15432",
+            "--token",
+            &tok,
         ]);
         assert_eq!(cfg.mode, Mode::Port);
         assert_eq!(cfg.port_opts.listen.unwrap().port, 15432);
     }
 
     #[test]
-    fn forget_no_exige_modo() {
-        let cfg = client(&[
+    fn client_exec_no_acepta_token() {
+        // El token es del agent: pasarlo al cliente efímero confunde, no ayuda.
+        assert!(parse(&args(&[
             "--client",
             "--endpoint",
             "h:1",
-            "--forget",
-            "--state",
-            "/tmp/x",
-        ]);
-        assert!(cfg.forget);
+            "--data",
+            "x",
+            "--token-file",
+            "/dev/null"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn cliente_puerto_exige_token() {
+        assert!(parse(&args(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--listen",
+            "127.0.0.1:15432"
+        ]))
+        .is_err());
+        assert!(parse(&args(&[
+            "--client",
+            "--endpoint",
+            "h:1",
+            "--listen",
+            "127.0.0.1:15432",
+            "--token",
+            &tunnel_core::codec::token_display(&[1u8; 32])
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn agent_exige_endpoint_y_token() {
+        let tok = tunnel_core::codec::token_display(&[1u8; 32]);
+        assert!(parse(&args(&["--agent", "--token", &tok])).is_err());
+        assert!(parse(&args(&["--agent", "--endpoint", "h:1"])).is_err());
+        let cfg = match parse(&args(&["--agent", "--endpoint", "h:1", "--token", &tok])).unwrap() {
+            Action::Agent(c) => c,
+            _ => panic!("se esperaba agent"),
+        };
+        assert_eq!(cfg.endpoint, "h:1");
+        assert_eq!(cfg.timeout, Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn modos_de_primer_nivel_excluyentes() {
+        let tok = tunnel_core::codec::token_display(&[1u8; 32]);
+        assert!(parse(&args(&["--agent", "--client", "--endpoint", "h:1", "--token", &tok])).is_err());
+        assert!(parse(&args(&["--agent", "--server", "--exec", "true", "--token", &tok])).is_err());
     }
 
     #[test]

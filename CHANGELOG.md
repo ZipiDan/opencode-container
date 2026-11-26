@@ -36,8 +36,39 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `codec`, `wire`) y dos bins. `rosh_tunnel` conserva versión, CLI, tramas,
   preamble, prologue y ruta de ticket.
 
+### Fixed
+
+- **`port_tunnel` / `tunnel_core`: desfase de credenciales que dejaba el túnel
+  muerto sin recuperación.** El servidor rotaba el secreto del ticket en cada
+  conexión y el cliente debía persistir el nuevo después del `WELCOME`; si ese
+  guardado no llegaba a disco (directorio sin escritura, NFS, proceso muerto a
+  mitad, dos procesos en paralelo) el archivo quedaba una generación atrás y,
+  pasada la ventana de gracia de 10 s, toda conexión era rechazada — con el token
+  ya consumido, sin forma de re-enrolar. El secreto ahora **no rota** y el
+  `--session-lifetime` de `port_tunnel` pasa a `0` (sin vencimiento) por defecto:
+  sin camino de re-enrolado, un ticket vencido era terminal.
+- `port_tunnel`: mensajes de rechazo por causa (`token ya consumido`,
+  `ticket desconocido`) y ayuda explícita en el cliente (el token es de un solo
+  uso: reiniciar el server).
+- `MAX_HANDSHAKES_PER_IP` de 2 a 4 (con una conexión por comando, varios comandos
+  legítimos en paralelo vienen de la misma IP) y `MAX_HANDSHAKE_SLOTS` a 8.
+
 ### Changed
 
+- **`port_tunnel`: la credencial ya no se escribe a disco.** Se eliminan
+  `--state` y `--forget`. En modo exec aparece el **agent** (`--agent`): hace el
+  handshake una vez con el token, guarda el ticket en RAM y atiende los comandos
+  de los clientes efímeros por un socket Unix (`--agent-socket` >
+  `$PORT_TUNNEL_AGENT` > `$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`, `0600`
+  en directorio `0700`, `SO_PEERCRED`, saludo `PTA1`+versión+endpoint). Un ticket
+  robado no sirve de nada; el precio es que si el agent muere hay que reiniciar
+  el server para un token nuevo. El modo puerto sigue siendo directo (token →
+  ticket en RAM del proceso).
+- **`port_tunnel`**: `--max-exec` pasa de 4 a 10 (igual que
+  `--max-connections`: una conexión por comando), y el `accept` deja de dormir
+  20 ms por vuelta (`poll(2)`); el sondeo del hijo en exec baja a 2 ms. El
+  `accept` del agent usa el mismo criterio y detecta si el cliente local se fue
+  para cortar el comando remoto.
 - Fuente de los túneles movida a `src/tools/tunnel_src/`; el binario nuevo se
   publica en `src/tools/port_tunnel` y la imagen lo instala en
   `/usr/local/bin/port_tunnel`.

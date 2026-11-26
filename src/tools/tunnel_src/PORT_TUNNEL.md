@@ -4,9 +4,13 @@
 # `port_tunnel` 0.1.0 — bypass TCP o ejecución por paquete
 
 `port_tunnel` es la extensión genérica de `rosh_tunnel`. Comparte con él el
-núcleo `tunnel_core` (handshake Noise `NNpsk0`, token de un solo uso, tickets
-con rotación, canal cifrado con compresión adaptativa, filtro de origen y
-helpers de proceso), pero **no ejecuta `landlock_rosh`**.
+núcleo `tunnel_core` (handshake Noise `NNpsk0`, token de un solo uso, ticket de
+sesión, canal cifrado con compresión adaptativa, filtro de origen y helpers de
+proceso), pero **no ejecuta `landlock_rosh`**.
+
+La credencial **nunca se guarda en disco**: el ticket que el server emite en el
+`WELCOME` vive en RAM. En modo puerto la RAM es la del proceso cliente; en modo
+exec es la del **agent** (ver más abajo), que es el único dueño de la sesión.
 
 Tiene dos modos, disponibles tanto en `--client` como en `--server`:
 
@@ -76,15 +80,37 @@ que aplica contrapresión al túnel. Si un lado recibe un stream y no tiene
 ## Modo exec
 
 El comando lo fija el operador del servidor; el cliente sólo manda un paquete.
+Hay **dos piezas**: el agent (dueño de la credencial) y el cliente efímero.
 
 ```bash
 # servidor: cada paquete ejecuta este comando con el dato como último argumento
 port_tunnel --server --port 4599 --exec "/usr/local/bin/notificar --canal ops"
 
-# cliente: un paquete, una instancia
+# agent: hace el handshake una sola vez con el token y abre su socket local
+port_tunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
+# imprime el socket y deja:  export PORT_TUNNEL_AGENT=<ruta>
+
+# cliente: un paquete, una instancia (habla con el agent, no con el server)
 port_tunnel --client --endpoint 10.0.0.5:4599 --data "disco 91% en /srv"
 printf 'linea1\nlinea2\n' | port_tunnel --client --endpoint 10.0.0.5:4599 --stdin
 ```
+
+### El agent
+
+- Consume el token **una vez**, guarda el ticket en RAM y **nunca lo escribe a
+  disco**: un `.ticket` robado no sirve de nada.
+- Abre un socket Unix local por endpoint. Cada pedido abre **su propia conexión**
+  al server (una conexión por comando) y los handshakes se serializan con un
+  mutex: hay un solo lector/escritor de la credencial. El paralelismo es real.
+- Descubrimiento del socket: `--agent-socket <ruta>` > `$PORT_TUNNEL_AGENT` >
+  `$XDG_RUNTIME_DIR/port_tunnel/<endpoint>.sock`.
+- `0600` el socket y `0700` el directorio; el agent rechaza pedidos de otro uid
+  (`SO_PEERCRED`) y el cliente verifica dueño, tipo y permisos antes de conectar.
+- Saludo local `PTA1` + versión + endpoint: un socket de otro túnel o de una
+  versión vieja se detecta y no se le manda nada.
+- **Si el agent muere**, la credencial se pierde con él: hay que reiniciar el
+  server (token nuevo) y volver a levantar el agent. Es el precio de no tener
+  nada en disco.
 
 Semántica:
 
@@ -104,7 +130,7 @@ Límites del servidor:
 | Flag | Default | Efecto |
 |------|---------|--------|
 | `--exec-timeout <seg>` | 30 (0 = nunca) | Mata el grupo de procesos al vencer |
-| `--max-exec <n>` | 4 | Ejecuciones concurrentes |
+| `--max-exec <n>` | 10 | Ejecuciones concurrentes (igual que `--max-connections`: una conexión por comando) |
 | `--max-output <bytes>` | 1 MiB | Tope por stdout/stderr; al excederlo corta y devuelve error |
 | `--env <VAR[,VAR]>` | vacío | Variables del server que sí viajan |
 | `--env-all` | off | Hereda todo el entorno (peligroso) |
@@ -118,22 +144,28 @@ argumento en Linux. El comando corre en su propio grupo de procesos, con
 
 ## Autenticación y dominios
 
-El arranque es el mismo de `rosh_tunnel`:
-
 ```bash
 port_tunnel --server --port 4599 --target 127.0.0.1:5432
 # imprime un token de un solo uso y, opcionalmente, lo guarda con --token-out
 
+# modo puerto: el cliente se autentica con el token y el ticket queda en RAM
 port_tunnel --client --endpoint 10.0.0.5:4599 --token-file ./token --listen 127.0.0.1:15432
-# guarda un ticket 0600; las próximas invocaciones no necesitan el token
+
+# modo exec: el token se le pasa al agent, no al cliente
+port_tunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
 ```
 
-- Token de un solo uso + ticket con rotación y ventana de gracia.
+- Token de un solo uso. El ticket de sesión **no rota**: se fija al enrolar y
+  vale toda la sesión (o hasta `--session-lifetime`, default `0` = sin límite).
+- La frescura del cifrado la dan los efímeros X25519 de cada handshake, no el
+  ticket: dos sesiones con el mismo PSK cifran distinto.
+- Sin archivo de ticket no hay reanudación desde otro proceso: el túnel vive
+  mientras vive el proceso que tiene la credencial (cliente de puerto o agent).
 - Después del `WELCOME`, el cliente manda `HELLO` con el modo; si no coincide con
   el del servidor, se corta antes de ejecutar o reenviar nada.
 - Dominio propio (`PTN1`, `port_tunnel/0.1`, `port_tunnel/resume/v1`,
-  `$XDG_STATE_HOME/port_tunnel/`): una credencial de `port_tunnel` no autentica
-  contra un server de `rosh_tunnel` ni al revés.
+  `port_tunnel/` en `XDG_RUNTIME_DIR`): una credencial de `port_tunnel` no
+  autentica contra un server de `rosh_tunnel` ni al revés.
 - En modo puerto hay **una sola sesión activa** por servidor: el `--listen` es un
   recurso único.
 - En modo exec el servidor sigue vivo entre clientes.
@@ -146,7 +178,8 @@ port_tunnel --client --endpoint 10.0.0.5:4599 --token-file ./token --listen 127.
 cd src/tools/tunnel_src/crate
 cargo test
 CARGO_TARGET_DIR=/tmp/opencode/pt-target bash tests/e2e_port.sh
-CARGO_TARGET_DIR=/tmp/opencode/rt-target bash tests/e2e.sh   # regresión de rosh
+CARGO_TARGET_DIR=/tmp/opencode/pt-target bash tests/estres_agent.sh   # saturación
+CARGO_TARGET_DIR=/tmp/opencode/rt-target bash tests/e2e.sh            # regresión de rosh
 ```
 
 `build_static.sh` compila los dos binarios estáticos y los deja en
@@ -160,4 +193,6 @@ CARGO_TARGET_DIR=/tmp/opencode/rt-target bash tests/e2e.sh   # regresión de ros
 - No reemplaza a `landlock_rosh`: en modo exec el comando corre con los permisos
   del usuario del servidor. Si hace falta jaula, se usa `rosh_tunnel`.
 - No multiplexa varios túneles concurrentes por servidor en modo puerto.
+- No hay un agent por defecto ni servicio: se levanta a mano (o con una unidad
+  `systemd --user`) y vive lo que viva el proceso.
 - No ejecuta un comando distinto por paquete: el template es fijo.

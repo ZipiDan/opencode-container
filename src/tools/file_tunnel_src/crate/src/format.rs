@@ -87,6 +87,36 @@ pub fn truncate_middle(text: &str, max_width: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// Recorta por el inicio conservando el final (para campos de texto).
+pub fn truncate_start(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let tail = take_suffix(text, max_width - 1);
+    format!("…{tail}")
+}
+
+/// Ruta relativa para resultados de búsqueda profunda: `./sub`, `./` en la
+/// raíz y `./...final` cuando no entra.
+pub fn relative_hint(relative: &str, max_width: usize) -> String {
+    let full = if relative.is_empty() {
+        "./".to_string()
+    } else {
+        format!("./{relative}")
+    };
+    if UnicodeWidthStr::width(full.as_str()) <= max_width || max_width < 6 {
+        return full;
+    }
+    let tail = take_suffix(relative, max_width - 5);
+    format!("./...{tail}")
+}
+
 /// Reemplaza caracteres de control por `·` antes de dibujar.
 ///
 /// Un nombre de archivo creado por terceros puede traer ESC y secuencias ANSI:
@@ -168,6 +198,26 @@ mod tests {
         assert_eq!(sanitize("normal.txt"), "normal.txt");
         assert_eq!(sanitize("a\u{1b}[31mrojo"), "a·[31mrojo");
         assert_eq!(sanitize("salto\nlinea"), "salto·linea");
+    }
+
+    #[test]
+    fn la_ruta_relativa_se_acorta_con_prefijo() {
+        assert_eq!(relative_hint("", 20), "./");
+        assert_eq!(relative_hint("sub", 20), "./sub");
+        assert_eq!(relative_hint("sub/deep", 20), "./sub/deep");
+        let largo = "una/ruta/muy/larga/hasta/el/final";
+        let corta = relative_hint(largo, 20);
+        assert!(corta.starts_with("./..."));
+        assert!(corta.ends_with("final"));
+        assert_eq!(UnicodeWidthStr::width(corta.as_str()), 20);
+    }
+
+    #[test]
+    fn el_recorte_por_el_inicio_conserva_el_final() {
+        assert_eq!(truncate_start("archivo.txt", 20), "archivo.txt");
+        assert_eq!(truncate_start("archivo.txt", 7), "…vo.txt");
+        assert_eq!(truncate_start("archivo.txt", 1), "…");
+        assert_eq!(truncate_start("archivo.txt", 0), "");
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub struct Config {
     pub right: PathBuf,
     pub verify: bool,
     pub show_hidden: bool,
+    /// Archivo donde `Q` escribe la carpeta elegida (integración con el shell).
+    pub cwd_file: Option<PathBuf>,
 }
 
 pub enum Action {
@@ -30,6 +32,7 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
     let mut right: Option<PathBuf> = None;
     let mut verify = false;
     let mut show_hidden = false;
+    let mut cwd_file: Option<PathBuf> = None;
     let mut dump: Option<(u16, u16)> = None;
 
     let mut iter = args.iter();
@@ -39,6 +42,12 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
             "-V" | "--version" => return Ok(Action::Version),
             "--verify" => verify = true,
             "--hidden" => show_hidden = true,
+            "--cwd-file" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--cwd-file necesita una ruta".to_string())?;
+                cwd_file = Some(PathBuf::from(value));
+            }
             "--dump-ui" => {
                 let size = match iter.next() {
                     Some(value) => parse_size(value)?,
@@ -71,6 +80,7 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
         right: right.unwrap_or(defaults.right),
         verify,
         show_hidden,
+        cwd_file,
     }))
 }
 
@@ -98,6 +108,7 @@ pub fn default_config() -> Config {
         right: cwd,
         verify: false,
         show_hidden: false,
+        cwd_file: None,
     }
 }
 
@@ -119,6 +130,7 @@ pub fn print_help() {
     println!("OPCIONES:");
     println!("  --verify          Verifica SHA-256 después de copiar o mover");
     println!("  --hidden          Muestra archivos ocultos al arrancar");
+    println!("  --cwd-file <ruta> Con Q, escribe la carpeta elegida para hacer cd");
     println!("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)");
     println!("  -h, --help        Esta ayuda");
     println!("  -V, --version     Versión");
@@ -129,11 +141,15 @@ pub fn print_help() {
     println!("  h / F1                   ayuda");
     println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
     println!("  o                        ir a la cola; de nuevo maximiza / restaura");
+    println!("  s                        busca/filtra la zona con foco · ./ + Esc cancela");
+    println!("  S                        búsqueda profunda · ./ + Esc cancela (solo paneles)");
     println!("  z                        maximiza / restaura la zona activa");
     println!("  Ctrl-z                   comprime la cola pendiente en .tar.zst");
     println!("  Ctrl-g                   comprime la cola pendiente en .tar.gz");
+    println!("  Ctrl-i / Ctrl-p          comprime la cola pendiente en .zip");
     println!("  Ctrl-d                   descomprime el archivo bajo el cursor");
-    println!("  Enter                    agrega el elemento a la cola");
+    println!("  a                        agrega el elemento a la cola");
+    println!("  Enter                    entra a la carpeta (en archivos no hace nada)");
     println!("  Insert                   agrega o quita de la cola");
     println!("  Del                      quita de la cola (con foco en la cola)");
     println!("  p                        cola: alterna pendientes / procesados");
@@ -142,8 +158,9 @@ pub fn print_help() {
     println!("  F7                       crea carpeta");
     println!("  F8                       elimina archivos (el del panel o TODA la cola pendiente)");
     println!("  Ctrl-h                   muestra u oculta archivos ocultos");
-    println!("  Esc                      cancela la transferencia o sale de la cola");
+    println!("  Esc                      sale de la búsqueda, cancela la transferencia o sale de la cola");
     println!("  F10 / q                  sale");
+    println!("  Q                        sale dejando la carpeta de la zona para cd");
 }
 
 #[cfg(test)]
@@ -164,6 +181,18 @@ mod tests {
             }
             _ => panic!("esperaba Run"),
         }
+    }
+
+    #[test]
+    fn cwd_file_se_parsea_y_exige_ruta() {
+        match parse(&args(&["--cwd-file", "/tmp/elegido", "/tmp/a"])).unwrap() {
+            Action::Run(config) => {
+                assert_eq!(config.cwd_file, Some(PathBuf::from("/tmp/elegido")));
+                assert_eq!(config.left, PathBuf::from("/tmp/a"));
+            }
+            _ => panic!("esperaba Run"),
+        }
+        assert!(parse(&args(&["--cwd-file"])).is_err());
     }
 
     #[test]

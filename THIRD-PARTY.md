@@ -173,6 +173,11 @@ porque los binarios viajan en el repo y en la imagen.
 - **flate2**, **miniz_oxide**, **crc32fast** y **adler2** — MIT OR Apache-2.0
   (miniz_oxide también ofrece Zlib; se elige MIT). Compresión gzip en Rust puro,
   sin libz del sistema.
+- **zip** — **MIT** (zip-rs/zip2). Contenedor ZIP con método deflate.
+- **constant_time_eq** — CC0-1.0 OR MIT-0 OR Apache-2.0; se elige **MIT-0**
+  (`LICENSES/MIT-0.txt`). **indexmap**, **typed-path** y **zeroize** — Apache-2.0
+  OR MIT (se elige MIT). **memchr** — Unlicense OR MIT (se elige MIT). Son
+  dependencias obligatorias de `zip` con features mínimas.
 - **zstd** y **zstd-safe** (encoder C vendorizado en `zstd-sys`) —
   **BSD-3-Clause** (Meta Platforms, Yann Collet, Alexandre Bury), la misma
   combinación que ya viaja en los túneles. Texto en `LICENSES/BSD-3-Clause.txt`.

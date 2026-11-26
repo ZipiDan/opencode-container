@@ -58,10 +58,22 @@ fn main() {
 }
 
 fn run_tui(config: Config) -> io::Result<()> {
+    let cwd_file = config.cwd_file.clone();
     let mut app = App::new(config)?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore();
+    if let Some(directory) = app.chosen_directory.as_ref() {
+        match cwd_file {
+            Some(file) => {
+                std::fs::write(&file, format!("{}\n", directory.display()))?;
+            }
+            None => println!(
+                "file_tunnel: Q eligió {} (usá --cwd-file para integrar con el shell)",
+                directory.display()
+            ),
+        }
+    }
     result.and(restore)
 }
 
@@ -86,9 +98,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
 fn dump_ui(width: u16, height: u16) -> io::Result<()> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("el backend de test no falla");
-    let app = App::new(cli::default_config())?;
+    let mut app = App::new(cli::default_config())?;
     terminal
-        .draw(|frame| ui::draw(frame, &app))
+        .draw(|frame| ui::draw(frame, &mut app))
         .expect("el backend de test no falla");
     let mut out = io::stdout();
     writeln!(out, "{}", buffer_text(terminal.backend().buffer()))?;

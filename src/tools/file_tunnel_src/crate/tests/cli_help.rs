@@ -18,7 +18,16 @@ fn help() -> String {
 #[test]
 fn las_teclas_de_letra_se_muestran_en_minuscula() {
     let text = help();
-    for key in ["Ctrl-z", "Ctrl-g", "Ctrl-d", "Ctrl-h", "F5 / c", "F6 / m"] {
+    for key in [
+        "Ctrl-z",
+        "Ctrl-g",
+        "Ctrl-i / Ctrl-p",
+        "Ctrl-d",
+        "Ctrl-h",
+        "F5 / c",
+        "F6 / m",
+        ".zip",
+    ] {
         assert!(text.contains(key), "falta {key} en --help");
     }
     for key in ["Ctrl-Z", "Ctrl-G", "Ctrl-D", "Ctrl-H", "F5 / C", "F6 / M"] {

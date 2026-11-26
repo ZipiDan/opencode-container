@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.1.0): modo local.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.2.0): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -48,23 +48,29 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `o` | Ir a la cola; de nuevo maximiza y restaura |
 | `z` | Maximizar / restaurar la zona activa (panel o cola) |
 | `p` | Cola: alternar entre pendientes y procesados (con foco en la cola) |
+| `s` | Buscar/filtrar en la zona con foco (Zona 1, Zona 2 o Cola) |
+| `S` | Búsqueda profunda en subcarpetas (solo paneles) |
 | `Ctrl-Z` | Comprimir la cola pendiente en un `.tar.zst` (zstd) |
 | `Ctrl-G` | Comprimir la cola pendiente en un `.tar.gz` (gzip) |
+| `Ctrl-I` / `Ctrl-P` | Comprimir la cola pendiente en un `.zip` (deflate) |
 | `Ctrl-D` | Descomprimir el archivo comprimido bajo el cursor |
-| `Enter` | Agregar a la cola y bajar el cursor |
+| `a` | Agregar a la cola y bajar el cursor |
+| `Enter` | Entrar a la carpeta (sobre un archivo no hace nada) |
 | `Insert` | Agregar o quitar de la cola |
 | `Del` | Quitar el elemento elegido (con foco en la cola) |
 | `F5` / `c` | Copiar la cola |
 | `F6` / `m` | Mover la cola |
 | `F7` | Crear carpeta en el panel activo |
-| `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica |
+| `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica. El borrado del panel también queda en procesados como `eliminado` |
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
 | `Esc` | Cerrar diálogo, cancelar la transferencia o salir de la cola |
-| `F10` / `q` | Salir |
+| `F10` / `q` | Salir sin cambiar de carpeta |
+| `Q` | Salir dejando la carpeta de la zona con foco para hacer `cd` (ver abajo) |
 
 `F5`/`F6` con la cola vacía agregan primero el elemento bajo el cursor, para
-copiar o mover de un tirón.
+copiar o mover de un tirón. `Insert` agrega o quita de la cola y es la forma de
+agregar mientras hay una búsqueda activa (ahí `a` es texto de la consulta).
 
 La cola tiene dos vistas: **pendientes** (lo que falta procesar) y
 **procesados** (historial). `p` alterna entre ambas cuando la cola tiene foco;
@@ -73,7 +79,8 @@ sigue a la vista activa: si no quedan elementos en la vista, vuelve a una sola
 línea aunque el historial tenga filas. Al salir de la cola (`Tab` o `Esc`), la
 vista vuelve siempre a **pendientes**.
 Cada fila procesada indica la operación y su hora de fin: `copiado`, `movido`,
-`comprimido zstd`, `comprimido gzip`, `error`, etc.
+`comprimido zstd`, `comprimido gzip`, `comprimido zip`, `eliminado`, `error`,
+etc. Los borrados desde un panel también se registran como `eliminado`.
 
 Con foco en la cola, `F8` en la vista **pendientes** es un procesamiento masivo
 más, como F5/F6: elimina del disco **todos** los elementos pendientes. La
@@ -95,21 +102,29 @@ restaura un panel maximizado sin cambiar de zona.
 
 Con un panel maximizado y al menos 96 columnas, el listado suma atributos:
 permisos en formato `ls -l` (con setuid/setgid/sticky), `dueño:grupo`, fecha
-con segundos y, en los symlinks, el destino (`enlace@ → destino`).
+con segundos y, en los symlinks, el destino (`enlace@ → destino`). El ancho de
+`dueño:grupo` se adapta al nombre más largo (hasta 36 columnas) y las rutas de
+la búsqueda usan todo el ancho disponible de la columna de nombre, así que al
+maximizar se ven completas o con un recorte más largo.
 
 ## Comprimir la cola (zstd y gzip)
 
 `Ctrl-Z` empaqueta **los elementos pendientes de la cola** en un único
-`.tar.zst` (zstd nivel 6); `Ctrl-G` hace lo mismo en `.tar.gz` (gzip nivel 6,
-`flate2` con `miniz_oxide`, Rust puro sin libz del sistema). Ambos usan el mismo
-diálogo:
+`.tar.zst` (zstd); `Ctrl-G` en `.tar.gz` (gzip, `flate2` con `miniz_oxide`, Rust
+puro sin libz del sistema) y `Ctrl-I`/`Ctrl-P` en `.zip` (deflate, crate `zip`).
+Los tres usan el mismo diálogo:
+
+> `Ctrl-I` es el byte de `Tab` en terminales sin protocolo extendido; ahí hay
+> que usar `Ctrl-P`, que funciona en todos.
 
 - **Nombre**: vacío usa `backup-AAAA-MM-DD` con la extensión del formato
   (`.tar.zst` o `.tar.gz`); si falta la extensión, se agrega. No admite `/` ni
   `.`/`..`.
+- **Nivel**: arranca en el nivel por defecto **6**; rango 1–19 para zstd y 1–9
+  para gzip y zip. Con el foco en el nivel, `←`/`→` lo ajusta.
 - **Destino**: `1` para Zona 1 o `2` para Zona 2 (la carpeta actual del panel).
-  `Enter` alterna el foco entre el nombre y la zona; mientras el foco está en el
-  nombre, los dígitos se escriben en el nombre.
+  `Enter` recorre Nombre → Nivel → Destino; mientras el foco está en el nombre,
+  los dígitos se escriben en el nombre.
 
 Al elegir la zona se cierra el diálogo y la compresión corre en **segundo
 plano**, con avance, velocidad y ETA en la barra de estado. Se puede seguir
@@ -118,15 +133,16 @@ compresión: la tanda se fotografía al arrancar); `Esc` cancela y borra el
 temporal. Si el archivo destino ya existe, el diálogo lo informa y pide otro
 nombre.
 
-En ambos casos el tar se escribe en el mismo proceso (crate `tar`), sin
-herramientas del sistema: solo hacen falta el binario y sus crates embebidas.
+En los formatos tar el contenido se escribe en el mismo proceso (crate `tar`);
+en ZIP lo hace la crate `zip`. No hay herramientas del sistema involucradas.
 Al terminar bien, los elementos comprimidos dejan de estar pendientes: pasan a
 la vista de procesados con la operación (`comprimido zstd`/`comprimido gzip`) y
 la hora, igual que los copiados y movidos. Si la compresión falla o se cancela,
 siguen pendientes.
 
 El tar incluye carpetas (recursivo), archivos y symlinks con sus permisos, uid,
-gid y mtime. Los archivos especiales se omiten. Si dos orígenes traen el mismo
+gid y mtime. ZIP conserva permisos y symlinks, pero no uid/gid y el mtime tiene
+resolución de 2 segundos (limitación del formato). Los archivos especiales se omiten. Si dos orígenes traen el mismo
 nombre de primer nivel, el segundo entra como `nombre.1` para no pisarse al
 extraer. Se escribe en un temporal `O_EXCL` y se renombra al final.
 
@@ -135,8 +151,8 @@ extraer. Se escribe en un temporal `O_EXCL` y se renombra al final.
 Con el cursor sobre un archivo comprimido, `Ctrl-D` ofrece descomprimirlo en
 Zona 1 o Zona 2:
 
-- `.tar.zst`, `.tar.gz`, `.tgz`: **extrae el contenido** bajo la carpeta de la
-  zona elegida, respetando subcarpetas, permisos y symlinks.
+- `.tar.zst`, `.tar.gz`, `.tgz`, `.zip`: **extrae el contenido** bajo la carpeta
+  de la zona elegida, respetando subcarpetas, permisos y symlinks.
 - `.zst`, `.gz`: **descomprime a un archivo único**, con el nombre sin sufijo
   (`nota.txt.gz` → `nota.txt`); si ese nombre existe, usa `nota.txt.1`.
 
@@ -144,6 +160,72 @@ Nunca sobrescribe: las rutas que ya existen se omiten y se informan en el
 resumen. Rechaza entradas absolutas o con `..` (además del control propio de la
 crate `tar`). Corre en segundo plano con progreso, velocidad y ETA; `Esc`
 cancela. El diálogo solo pide la zona (`1`/`2`) y muestra el formato detectado.
+
+## Buscar y filtrar (`s`)
+
+`s` convierte la cabecera de **Ubicaciones** en **Buscar** y filtra en vivo el
+contenido de la zona con foco: Zona 1, Zona 2 o la Cola.
+
+- Coincidencias **en cualquier parte** del nombre y **sin distinguir
+  mayúsculas**; en la cola se busca sobre la ruta de origen.
+- Mientras se escribe, las letras van a la consulta (incluida la `a`); las
+  flechas, `PgUp`/`PgDn`, `Home`/`End` recorren solo las coincidencias. `Insert`,
+  `Del` y las teclas `F5`–`F8` siguen funcionando sobre el elemento visible.
+- Con la cola filtrada, las operaciones masivas (`F5`/`F6`, la compresión y el
+  `F8` masivo) actúan **solo sobre los pendientes visibles**; la tanda conserva
+  ese filtro hasta terminar.
+- Durante la búsqueda se oculta la fila `..`; quedan solo `./` y las
+  coincidencias.
+- La primera fila es **`./`**: con ella seleccionada, `Esc` sale de la búsqueda
+  sin moverse ni cambiar nada (se restaura la selección previa). Es la forma de
+  cancelar sin saltar a un resultado.
+- `Esc` sobre un resultado sale de la búsqueda, vuelve a mostrar todo y deja el
+  cursor en esa fila.
+- `Tab` cambia de panel sin cortar la búsqueda (sigue apuntando a la zona donde
+  empezó). Para buscar en otra zona: `Esc`, moverse y `s` de nuevo.
+
+### Búsqueda profunda (`S`)
+
+Con foco en Zona 1 o Zona 2, `S` recorre **todas las subcarpetas** desde la
+carpeta actual (foto del árbol: no sigue symlinks, respeta la opción de
+ocultos) y filtra en vivo igual que `s`. Cada resultado muestra su subcarpeta
+relativa entre paréntesis: `nota.txt (./sub/deep)`; si la ruta no entra, se
+recorta al final como `./...final`.
+
+- Las operaciones funcionan sobre el resultado seleccionado: `Enter` encola,
+  `F8` borra, `Ctrl+D` descomprime, etc.
+- Durante la búsqueda se oculta `..`; la primera fila es **`./`**: con ella
+  seleccionada, `Esc` vuelve al listado original (carpeta y cursor previos) sin
+  saltar a ningún lado.
+- `Esc` sobre un resultado **va a su ubicación**: abre la carpeta y deja el
+  cursor sobre el archivo o carpeta. Si no hay coincidencias, vuelve a la
+  carpeta raíz.
+- `→` sobre una carpeta encontrada entra a ella; `←` equivale a `Esc`.
+- No aplica a la Cola. Cualquier recarga de la carpeta (fin de una copia, un
+  borrado) cierra la vista profunda.
+- Límite interno: 50 000 resultados para no bloquear el proceso.
+
+## Salir con `Q` e integración con el shell
+
+`q` (o `F10`) sale sin cambiar nada. `Q` sale dejando indicada la carpeta de la
+zona con foco. Un proceso hijo no puede cambiar el directorio del shell que lo
+lanzó, así que `file_tunnel` escribe esa carpeta en el archivo indicado por
+`--cwd-file <ruta>` y una función de shell hace el `cd`:
+
+```bash
+ft() {
+  local tmp dir
+  tmp=$(mktemp)
+  file_tunnel "$@" --cwd-file "$tmp"
+  dir=$(cat "$tmp")
+  rm -f "$tmp"
+  [ -n "$dir" ] && cd "$dir"
+}
+```
+
+Con esa función, `ft` abre el gestor y `Q` te deja en la carpeta que estabas
+mirando; `q` te deja donde estabas. Si no se pasa `--cwd-file`, `Q` sale igual
+que `q`.
 
 ## Semántica de la transferencia
 

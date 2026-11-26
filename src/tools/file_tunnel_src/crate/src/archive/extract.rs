@@ -12,8 +12,9 @@
 //! rename. El progreso mide bytes comprimidos consumidos; la cancelación se
 //! atiende entre entradas del tar y en cada bloque del archivo único.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -34,6 +35,7 @@ pub enum Kind {
     TarGzip,
     Zstd,
     Gzip,
+    Zip,
 }
 
 impl Kind {
@@ -48,6 +50,8 @@ impl Kind {
             Some(Kind::Zstd)
         } else if name.ends_with(".gz") {
             Some(Kind::Gzip)
+        } else if name.ends_with(".zip") {
+            Some(Kind::Zip)
         } else {
             None
         }
@@ -59,6 +63,7 @@ impl Kind {
             Kind::TarGzip => "tar.gz",
             Kind::Zstd => "zstd",
             Kind::Gzip => "gzip",
+            Kind::Zip => "zip",
         }
     }
 
@@ -68,11 +73,12 @@ impl Kind {
             Kind::TarGzip => "tar.gz (extrae el contenido)",
             Kind::Zstd => "zstd (archivo único)",
             Kind::Gzip => "gzip (archivo único)",
+            Kind::Zip => "zip (extrae el contenido)",
         }
     }
 
-    pub fn is_tar(self) -> bool {
-        matches!(self, Kind::TarZstd | Kind::TarGzip)
+    pub fn is_archive(self) -> bool {
+        matches!(self, Kind::TarZstd | Kind::TarGzip | Kind::Zip)
     }
 }
 
@@ -141,8 +147,11 @@ fn extract(
     if cancel.load(Ordering::SeqCst) {
         return Err(CANCELLED.to_string());
     }
-    if job.kind.is_tar() {
-        extract_tar(job, tx, cancel)
+    if job.kind.is_archive() {
+        match job.kind {
+            Kind::Zip => extract_zip(job, tx, cancel),
+            _ => extract_tar(job, tx, cancel),
+        }
     } else {
         extract_single(job, tx, cancel)
     }
@@ -220,6 +229,225 @@ fn extract_tar(
         files: extracted,
         skipped,
     })
+}
+
+fn extract_zip(
+    job: &ExtractJob,
+    tx: &Sender<ExtractEvent>,
+    cancel: &AtomicBool,
+) -> Result<ExtractSummary, String> {
+    let bytes_in = fs::metadata(&job.source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let file = File::open(&job.source)
+        .map_err(|err| format!("no se pudo abrir {}: {err}", job.source.display()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| format!("zip: {err}"))?;
+
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|err| format!("zip: {err}"))?;
+        if !entry.is_dir() {
+            total += entry.size();
+        }
+    }
+    let _ = tx.send(ExtractEvent::Started { total_bytes: total });
+
+    let files = Arc::new(AtomicUsize::new(0));
+    let mut reporter = Reporter::new(tx.clone(), Arc::clone(&files));
+    let mut extracted = 0usize;
+    let mut skipped = 0usize;
+    let mut bytes_out = 0u64;
+    let mut directories: Vec<(PathBuf, Option<u32>, Option<std::time::SystemTime>)> = Vec::new();
+
+    for index in 0..archive.len() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| format!("zip: {err}"))?;
+        let Some(relative) = entry.enclosed_name() else {
+            skipped += 1;
+            continue;
+        };
+        let target = job.destination.join(&relative);
+        if fs::symlink_metadata(&target).is_ok() {
+            skipped += 1;
+            continue;
+        }
+
+        if entry.is_dir() {
+            ensure_dirs(&job.destination, &relative)?;
+            directories.push((
+                target,
+                entry.unix_mode(),
+                entry.last_modified().and_then(zip_mtime),
+            ));
+            extracted += 1;
+        } else if entry.is_symlink() {
+            let mut buffer = Vec::new();
+            entry
+                .read_to_end(&mut buffer)
+                .map_err(|err| format!("zip (enlace {}): {err}", relative.display()))?;
+            let link_target = PathBuf::from(String::from_utf8_lossy(&buffer).into_owned());
+            if !symlink_is_safe(&relative, &link_target) {
+                skipped += 1;
+                continue;
+            }
+            ensure_dirs(
+                &job.destination,
+                relative.parent().unwrap_or_else(|| Path::new("")),
+            )?;
+            match std::os::unix::fs::symlink(&link_target, &target) {
+                Ok(()) => extracted += 1,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => skipped += 1,
+                Err(err) => return Err(format!("no se pudo crear {}: {err}", target.display())),
+            }
+        } else {
+            ensure_dirs(
+                &job.destination,
+                relative.parent().unwrap_or_else(|| Path::new("")),
+            )?;
+            let mut output = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(err) => return Err(format!("no se pudo crear {}: {err}", target.display())),
+            };
+
+            let mut buffer = vec![0u8; BUFFER];
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    drop(output);
+                    let _ = fs::remove_file(&target);
+                    return Err(CANCELLED.to_string());
+                }
+                let read = entry
+                    .read(&mut buffer)
+                    .map_err(|err| format!("zip ({}): {err}", relative.display()))?;
+                if read == 0 {
+                    break;
+                }
+                output
+                    .write_all(&buffer[..read])
+                    .map_err(|err| format!("no se pudo escribir {}: {err}", target.display()))?;
+                bytes_out += read as u64;
+                reporter.add(read as u64);
+            }
+            output
+                .sync_all()
+                .map_err(|err| format!("no se pudo sincronizar {}: {err}", target.display()))?;
+            drop(output);
+
+            if let Some(mode) = entry.unix_mode() {
+                let _ = fs::set_permissions(&target, Permissions::from_mode(mode & 0o7777));
+            }
+            if let Some(modified) = entry.last_modified().and_then(zip_mtime) {
+                let _ = vfs::time::set_mtime(&target, modified, true);
+            }
+            extracted += 1;
+        }
+
+        files.fetch_add(1, Ordering::Relaxed);
+        reporter.flush();
+    }
+
+    // Los permisos de carpetas se aplican al final: antes bloquearían escribir
+    // el contenido.
+    for (path, mode, modified) in directories {
+        if let Some(mode) = mode {
+            let _ = fs::set_permissions(&path, Permissions::from_mode(mode & 0o7777));
+        }
+        if let Some(modified) = modified {
+            let _ = vfs::time::set_mtime(&path, modified, true);
+        }
+    }
+
+    Ok(ExtractSummary {
+        bytes_in,
+        bytes_out,
+        files: extracted,
+        skipped,
+    })
+}
+
+fn zip_mtime(datetime: zip::DateTime) -> Option<std::time::SystemTime> {
+    vfs::time::from_local_parts(
+        datetime.year() as i32,
+        datetime.month(),
+        datetime.day(),
+        datetime.hour(),
+        datetime.minute(),
+        datetime.second(),
+    )
+}
+
+/// Crea la jerarquía de carpetas sin atravesar symlinks existentes.
+fn ensure_dirs(destination: &Path, relative: &Path) -> Result<(), String> {
+    let mut current = destination.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                current.push(name);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!("{} no es una carpeta segura", current.display()));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&current).map_err(|err| {
+                            format!("no se pudo crear {}: {err}", current.display())
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(format!("no se pudo leer {}: {err}", current.display()))
+                    }
+                }
+            }
+            _ => return Err("ruta no relativa".to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// Un symlink del ZIP sólo se recrea si su destino queda dentro del árbol.
+fn symlink_is_safe(relative: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let mut depth = relative
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0) as i32;
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn extract_single(
@@ -466,6 +694,56 @@ mod tests {
         assert_eq!(summary.skipped, 1);
         assert_eq!(fs::read(destino.join("uno.txt")).unwrap(), b"previo");
         assert_eq!(fs::read(destino.join("sub/dos.txt")).unwrap(), b"dos");
+    }
+
+    fn escribir_zip(path: &Path, entradas: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, content) in entradas {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(content).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extrae_zip_y_omite_lo_existente() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("paquete.zip");
+        escribir_zip(&archive, &[("uno.txt", b"uno"), ("sub/dos.txt", b"dos")]);
+
+        let destino = dir.path().join("destino");
+        fs::create_dir(&destino).unwrap();
+        fs::write(destino.join("uno.txt"), b"previo").unwrap();
+
+        let events = collect(spawn_extract(ExtractJob {
+            source: archive,
+            destination: destino.clone(),
+            kind: Kind::Zip,
+        }));
+        let summary = summary(&events);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(fs::read(destino.join("uno.txt")).unwrap(), b"previo");
+        assert_eq!(fs::read(destino.join("sub/dos.txt")).unwrap(), b"dos");
+    }
+
+    #[test]
+    fn rechaza_zip_que_se_escapa() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("malo.zip");
+        escribir_zip(&archive, &[("../afuera.txt", b"malo")]);
+
+        let destino = dir.path().join("destino");
+        fs::create_dir(&destino).unwrap();
+        let events = collect(spawn_extract(ExtractJob {
+            source: archive,
+            destination: destino.clone(),
+            kind: Kind::Zip,
+        }));
+        assert_eq!(summary(&events).skipped, 1);
+        assert!(!dir.path().join("afuera.txt").exists());
     }
 
     #[test]

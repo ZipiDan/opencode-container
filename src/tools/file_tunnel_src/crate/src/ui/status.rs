@@ -138,7 +138,7 @@ fn idle_text(app: &App) -> String {
         return summary.clone();
     }
     format!(
-        "Inactivo · {} pendientes · Enter agrega · F5 copia · F6 mueve · o cola · h ayuda",
+        "Inactivo · {} pendientes · a agrega · F5 copia · F6 mueve · o cola · h ayuda",
         app.pending_count()
     )
 }

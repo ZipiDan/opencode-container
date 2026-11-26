@@ -3,7 +3,7 @@
 
 [package]
 name = "file_tunnel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Transferencia de archivos en dos paneles: modo local y cliente-servidor"
@@ -23,6 +23,8 @@ libc = "0.2"
 ratatui = "0.30"
 sha2 = "0.10"
 tar = "0.4"
+# ZIP: contenedor con deflate; reutiliza nuestra flate2 (miniz_oxide).
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 unicode-width = "0.2"
 # Encoder zstd (C vendorizado en zstd-sys), igual que en los túneles.
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }

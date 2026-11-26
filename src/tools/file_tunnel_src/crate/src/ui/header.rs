@@ -14,9 +14,14 @@ use ratatui::Frame;
 
 use super::{zone_block, zone_title};
 use crate::app::{App, Focus, Pane};
-use crate::format::{sanitize, truncate_middle};
+use crate::format::{sanitize, truncate_middle, truncate_start};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    if let Some(search) = &app.search {
+        render_search(frame, area, app, search);
+        return;
+    }
+
     let block = zone_block(zone_title(" Ubicaciones ".to_string(), false), false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -24,6 +29,48 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let lines = vec![
         zone_line(&app.panes[0], app.focus == Focus::Left, inner.width),
         zone_line(&app.panes[1], app.focus == Focus::Right, inner.width),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_search(frame: &mut Frame, area: Rect, app: &App, search: &crate::app::SearchState) {
+    let block = zone_block(zone_title(" Buscar ".to_string(), true), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let target = match search.target {
+        Focus::Left => "Zona 1",
+        Focus::Right => "Zona 2",
+        Focus::Queue => "Cola",
+    };
+    let prefix = if search.deep {
+        format!("Buscar en {target} (profundo): ")
+    } else {
+        format!("Buscar en {target}: ")
+    };
+    let available = (inner.width as usize).saturating_sub(prefix.len() + 1);
+    let query = truncate_start(&sanitize(&search.query), available);
+    let (found, total) = app.search_progress();
+    let hint = if search.deep {
+        format!("{found} de {total} · Esc va a la ubicación · flechas navegan")
+    } else {
+        format!("{found} de {total} coincidencias · Esc muestra todo · flechas navegan")
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("{query}▏")),
+        ]),
+        Line::styled(
+            truncate_middle(&hint, inner.width as usize),
+            Style::default().fg(Color::DarkGray),
+        ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

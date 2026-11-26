@@ -10,7 +10,7 @@
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use super::{title_style, zone_block};
@@ -23,15 +23,16 @@ const SIZE_WIDTH: u16 = 9;
 const STATE_WIDTH: u16 = 10;
 const FINISHED_WIDTH: u16 = 16;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = zone_block(queue_title(app), app.focus == Focus::Queue);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let visible = app.visible_queue_indices();
     if visible.is_empty() {
+        app.queue_state.select(None);
         let hint = match app.queue_view {
-            QueueView::Pending => "No hay pendientes · Enter agrega · F5 copia · F6 mueve",
+            QueueView::Pending => "No hay pendientes · a agrega · F5 copia · F6 mueve",
             QueueView::Processed => "No hay procesados · p vuelve a pendientes",
         };
         let paragraph = Paragraph::new(hint)
@@ -80,17 +81,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Constraint::Length(FINISHED_WIDTH),
     ];
 
-    let mut state = TableState::default().with_selected(if app.focus == Focus::Queue {
+    let selected = if app.focus == Focus::Queue {
         Some(app.queue_cursor.min(visible.len() - 1))
     } else {
         None
-    });
+    };
+    app.queue_state.select(selected);
 
     let table = Table::new(rows, widths)
         .header(header)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
-    frame.render_stateful_widget(table, inner, &mut state);
+    frame.render_stateful_widget(table, inner, &mut app.queue_state);
 }
 
 fn queue_title(app: &App) -> Line<'static> {

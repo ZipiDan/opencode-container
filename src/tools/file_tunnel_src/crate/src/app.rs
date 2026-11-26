@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
 
 use crate::archive;
 use crate::cli::Config;
@@ -51,6 +52,17 @@ pub enum Focus {
     Queue,
 }
 
+/// Búsqueda activa: filtra la zona donde se inició, sin distinguir mayúsculas.
+#[derive(Debug, Clone)]
+pub struct SearchState {
+    pub query: String,
+    pub target: Focus,
+    /// `S`: resultados de subcarpetas en vez del listado vivo de la zona.
+    pub deep: bool,
+    /// Cursor del panel antes de insertar la fila `./`.
+    pub origin_cursor: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Pending,
@@ -75,6 +87,9 @@ pub struct Pane {
     pub cwd: PathBuf,
     pub entries: Vec<Entry>,
     pub cursor: usize,
+    /// Offset de scroll persistente: sin esto el cursor queda pegado al borde
+    /// al subir en listados largos.
+    pub state: TableState,
 }
 
 impl Pane {
@@ -84,6 +99,7 @@ impl Pane {
             cwd,
             entries: Vec::new(),
             cursor: 0,
+            state: TableState::default(),
         }
     }
 
@@ -93,6 +109,7 @@ impl Pane {
         self.cwd = cwd;
         self.entries = entries;
         self.cursor = 0;
+        self.state = TableState::default();
         Ok(())
     }
 
@@ -122,23 +139,6 @@ impl Pane {
     pub fn selected(&self) -> Option<&Entry> {
         self.entries.get(self.cursor)
     }
-
-    fn move_cursor(&mut self, delta: isize) {
-        if self.entries.is_empty() {
-            self.cursor = 0;
-            return;
-        }
-        let last = self.entries.len() as isize - 1;
-        self.cursor = (self.cursor as isize + delta).clamp(0, last) as usize;
-    }
-
-    fn cursor_to_start(&mut self) {
-        self.cursor = 0;
-    }
-
-    fn cursor_to_end(&mut self) {
-        self.cursor = self.entries.len().saturating_sub(1);
-    }
 }
 
 /// Operación que produjo (o va a producir) un elemento de la cola.
@@ -148,6 +148,7 @@ pub enum Operation {
     Move,
     CompressZstd,
     CompressGzip,
+    CompressZip,
     Delete,
 }
 
@@ -156,7 +157,9 @@ impl Operation {
         match self {
             Operation::Copy => "copiando",
             Operation::Move => "moviendo",
-            Operation::CompressZstd | Operation::CompressGzip => "comprimiendo",
+            Operation::CompressZstd | Operation::CompressGzip | Operation::CompressZip => {
+                "comprimiendo"
+            }
             Operation::Delete => "eliminando",
         }
     }
@@ -167,6 +170,7 @@ impl Operation {
             Operation::Move => "movido",
             Operation::CompressZstd => "comprimido zstd",
             Operation::CompressGzip => "comprimido gzip",
+            Operation::CompressZip => "comprimido zip",
             Operation::Delete => "eliminado",
         }
     }
@@ -226,6 +230,7 @@ impl QueueItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressFocus {
     Name,
+    Level,
     Zone,
 }
 
@@ -239,6 +244,7 @@ pub enum Dialog {
         format: archive::Format,
         input: String,
         focus: CompressFocus,
+        level: i32,
         error: Option<String>,
     },
     Decompress {
@@ -374,6 +380,8 @@ pub struct CompressionRun {
     pub current_name: String,
     pub speed: SpeedSampler,
     pub archive_name: String,
+    pub format: archive::Format,
+    pub level: i32,
     pub items: Vec<usize>,
     pub operation: Operation,
     pub cancelled: bool,
@@ -383,6 +391,8 @@ impl CompressionRun {
     fn new(
         handle: archive::Handle,
         archive_name: String,
+        format: archive::Format,
+        level: i32,
         items: Vec<usize>,
         operation: Operation,
     ) -> Self {
@@ -397,6 +407,8 @@ impl CompressionRun {
             current_name: String::new(),
             speed: SpeedSampler::new(),
             archive_name,
+            format,
+            level,
             items,
             operation,
             cancelled: false,
@@ -510,6 +522,10 @@ pub struct App {
     pub queue: Vec<QueueItem>,
     pub queue_cursor: usize,
     pub queue_view: QueueView,
+    pub queue_state: TableState,
+    pub search: Option<SearchState>,
+    /// Listado original guardado al iniciar una búsqueda profunda.
+    search_backup: Option<(Vec<Entry>, usize)>,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -523,6 +539,8 @@ pub struct App {
     pub summary: Option<String>,
     pub message: Option<(String, Instant)>,
     pub should_quit: bool,
+    /// Carpeta elegida con `Q` para que el wrapper haga `cd`.
+    pub chosen_directory: Option<PathBuf>,
     pending_mode: Option<Mode>,
     /// Panel al que se vuelve al salir de la cola con Tab o Esc.
     queue_return: Option<Focus>,
@@ -530,6 +548,8 @@ pub struct App {
     session_started: Option<Instant>,
     /// Marca de pared de esa misma tanda, para separar el historial previo.
     session_wall: Option<SystemTime>,
+    /// Filtro de cola con el que se lanzó la tanda (si había búsqueda activa).
+    session_filter: Option<String>,
 }
 
 impl App {
@@ -545,6 +565,9 @@ impl App {
             queue: Vec::new(),
             queue_cursor: 0,
             queue_view: QueueView::Pending,
+            queue_state: TableState::default(),
+            search: None,
+            search_backup: None,
             maximized: None,
             dialog: None,
             transfer: None,
@@ -556,10 +579,12 @@ impl App {
             summary: None,
             message: None,
             should_quit: false,
+            chosen_directory: None,
             pending_mode: None,
             queue_return: None,
             session_started: None,
             session_wall: None,
+            session_filter: None,
         };
         app.reload_pane(0);
         app.reload_pane(1);
@@ -567,6 +592,20 @@ impl App {
     }
 
     fn reload_pane(&mut self, index: usize) {
+        let focus = if index == 0 {
+            Focus::Left
+        } else {
+            Focus::Right
+        };
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.deep && search.target == focus)
+        {
+            // Un recargo reemplaza la lista virtual: la búsqueda profunda deja
+            // de tener sentido.
+            self.search = None;
+        }
         let show_hidden = self.show_hidden;
         if let Err(err) = self.panes[index].load(show_hidden) {
             self.set_message(format!("no se pudo leer la carpeta: {err}"));
@@ -607,27 +646,344 @@ impl App {
 
     /// Índices reales de la cola visibles en la vista activa.
     pub fn visible_queue_indices(&self) -> Vec<usize> {
+        let query = self.queue_query();
         self.queue
             .iter()
             .enumerate()
             .filter(|(_, item)| self.queue_view.matches(item.state))
+            .filter(|(_, item)| {
+                query.is_none_or(|query| matches_query(&item.source.to_string_lossy(), query))
+            })
             .map(|(index, _)| index)
             .collect()
     }
 
     pub fn visible_count(&self) -> usize {
-        self.queue
-            .iter()
-            .filter(|item| self.queue_view.matches(item.state))
-            .count()
+        self.visible_queue_indices().len()
     }
 
     pub fn visible_bytes(&self) -> u64 {
+        let query = self.queue_query();
         self.queue
             .iter()
             .filter(|item| self.queue_view.matches(item.state))
+            .filter(|item| {
+                query.is_none_or(|query| matches_query(&item.source.to_string_lossy(), query))
+            })
             .map(|item| item.size)
             .sum()
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn search_target(&self) -> Option<Focus> {
+        self.search.as_ref().map(|search| search.target)
+    }
+
+    /// Índices visibles de un panel. Con búsqueda activa se oculta `..` y se
+    /// mantiene siempre la fila `./`; sin búsqueda, el listado completo.
+    pub fn pane_indices(&self, index: usize) -> Vec<usize> {
+        let focus = if index == 0 {
+            Focus::Left
+        } else {
+            Focus::Right
+        };
+        let Some(search) = self.search.as_ref().filter(|search| search.target == focus) else {
+            return (0..self.panes[index].entries.len()).collect();
+        };
+
+        self.panes[index]
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind != EntryKind::Parent)
+            .filter(|(_, entry)| {
+                entry.kind == EntryKind::SearchCancel || matches_query(&entry.name, &search.query)
+            })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    fn queue_query(&self) -> Option<&str> {
+        self.search
+            .as_ref()
+            .filter(|search| search.target == Focus::Queue && !search.query.is_empty())
+            .map(|search| search.query.as_str())
+    }
+
+    /// (coincidencias, total de la zona) para la cabecera de búsqueda.
+    pub fn search_progress(&self) -> (usize, usize) {
+        match self.search_target() {
+            Some(Focus::Left) => (
+                self.pane_indices(0).len(),
+                self.panes[0]
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind != EntryKind::Parent)
+                    .count(),
+            ),
+            Some(Focus::Right) => (
+                self.pane_indices(1).len(),
+                self.panes[1]
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind != EntryKind::Parent)
+                    .count(),
+            ),
+            Some(Focus::Queue) => (
+                self.visible_count(),
+                self.queue
+                    .iter()
+                    .filter(|item| self.queue_view.matches(item.state))
+                    .count(),
+            ),
+            None => (0, 0),
+        }
+    }
+
+    fn start_search(&mut self) {
+        if self.search.is_some() {
+            return;
+        }
+        let origin_cursor = match self.focus {
+            Focus::Queue => self.queue_cursor,
+            Focus::Left | Focus::Right => {
+                let index = if self.focus == Focus::Left { 0 } else { 1 };
+                let cursor = self.panes[index].cursor;
+                let cancel = search_cancel_entry(&self.panes[index].cwd);
+                self.panes[index].entries.insert(0, cancel);
+                self.panes[index].cursor += 1;
+                self.panes[index].state = TableState::default();
+                cursor
+            }
+        };
+        self.search = Some(SearchState {
+            query: String::new(),
+            target: self.focus,
+            deep: false,
+            origin_cursor,
+        });
+    }
+
+    fn start_deep_search(&mut self) {
+        if self.search.is_some() {
+            return;
+        }
+        let Some(index) = self.focused_pane() else {
+            self.set_message("la búsqueda profunda es solo para los paneles");
+            return;
+        };
+        let root = self.panes[index].cwd.clone();
+        let mut entries = collect_deep(&root, self.show_hidden);
+        if entries.is_empty() {
+            self.set_message("no hay archivos en las subcarpetas");
+            return;
+        }
+        self.search_backup = Some((self.panes[index].entries.clone(), self.panes[index].cursor));
+        entries.insert(0, search_cancel_entry(&root));
+        self.panes[index].entries = entries;
+        self.panes[index].cursor = 0;
+        self.panes[index].state = TableState::default();
+        self.search = Some(SearchState {
+            query: String::new(),
+            target: if index == 0 {
+                Focus::Left
+            } else {
+                Focus::Right
+            },
+            deep: true,
+            origin_cursor: 0,
+        });
+    }
+
+    fn navigate_to(&mut self, index: usize, directory: PathBuf, select: &Path) {
+        let show_hidden = self.show_hidden;
+        if let Err(err) = self.panes[index].change_dir(directory, show_hidden) {
+            self.set_message(format!("no se pudo abrir la carpeta: {err}"));
+            return;
+        }
+        if let Some(position) = self.panes[index]
+            .entries
+            .iter()
+            .position(|entry| entry.path == select)
+        {
+            self.panes[index].cursor = position;
+        }
+    }
+
+    /// Edita la consulta y recoloca el cursor sobre una coincidencia.
+    fn search_edit(&mut self, edit: impl FnOnce(&mut String)) {
+        let Some(target) = self.search_target() else {
+            return;
+        };
+        // En la cola el cursor es una posición; guardar el ítem real antes de
+        // que cambie el filtro.
+        let queue_real = (target == Focus::Queue)
+            .then(|| self.visible_queue_indices().get(self.queue_cursor).copied())
+            .flatten();
+
+        if let Some(search) = &mut self.search {
+            edit(&mut search.query);
+        }
+
+        match target {
+            Focus::Left | Focus::Right => {
+                let index = if target == Focus::Left { 0 } else { 1 };
+                let indices = self.pane_indices(index);
+                if indices.is_empty() {
+                    return;
+                }
+                if indices.contains(&self.panes[index].cursor) {
+                    // La fila "./" siempre matchea: con consulta, saltar al
+                    // primer resultado real para que el filtro sea útil.
+                    let query = self
+                        .search
+                        .as_ref()
+                        .map(|s| s.query.clone())
+                        .unwrap_or_default();
+                    if !query.is_empty()
+                        && self.panes[index].entries[self.panes[index].cursor].kind
+                            == EntryKind::SearchCancel
+                    {
+                        if let Some(real) = indices.iter().copied().find(|&position| {
+                            self.panes[index].entries[position].kind != EntryKind::SearchCancel
+                        }) {
+                            self.panes[index].cursor = real;
+                        }
+                    }
+                    return;
+                }
+                let cursor = self.panes[index].cursor;
+                let next = indices
+                    .iter()
+                    .copied()
+                    .find(|&position| position >= cursor)
+                    .unwrap_or(indices[0]);
+                self.panes[index].cursor = next;
+            }
+            Focus::Queue => {
+                let indices = self.visible_queue_indices();
+                self.queue_cursor = queue_real
+                    .and_then(|real| indices.iter().position(|&index| index == real))
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    /// Sale de la búsqueda mostrando todo, con el cursor donde estaba.
+    fn exit_search(&mut self) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let target = search.target;
+        let deep = search.deep;
+        let origin = search.origin_cursor;
+
+        if deep {
+            let index = match target {
+                Focus::Left => Some(0),
+                Focus::Right => Some(1),
+                Focus::Queue => None,
+            };
+            if let Some(index) = index {
+                let visible = self.pane_indices(index);
+                let selected = if visible.contains(&self.panes[index].cursor) {
+                    self.panes[index]
+                        .entries
+                        .get(self.panes[index].cursor)
+                        .cloned()
+                } else {
+                    None
+                };
+                let cancel = selected
+                    .as_ref()
+                    .is_some_and(|entry| entry.kind == EntryKind::SearchCancel);
+                self.search = None;
+                if cancel {
+                    if let Some((entries, cursor)) = self.search_backup.take() {
+                        self.panes[index].cursor = cursor.min(entries.len().saturating_sub(1));
+                        self.panes[index].entries = entries;
+                        self.panes[index].state = TableState::default();
+                    }
+                    return;
+                }
+                self.search_backup = None;
+                match selected {
+                    Some(hit) => {
+                        let directory = hit
+                            .path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| self.panes[index].cwd.clone());
+                        self.navigate_to(index, directory, &hit.path);
+                    }
+                    None => {
+                        let cwd = self.panes[index].cwd.clone();
+                        let show_hidden = self.show_hidden;
+                        let _ = self.panes[index].change_dir(cwd, show_hidden);
+                    }
+                }
+                return;
+            }
+        }
+
+        let queue_selected = if target == Focus::Queue {
+            self.visible_queue_indices().get(self.queue_cursor).copied()
+        } else {
+            None
+        };
+        self.search = None;
+        self.search_backup = None;
+        if let Some(index) = match target {
+            Focus::Left => Some(0),
+            Focus::Right => Some(1),
+            Focus::Queue => None,
+        } {
+            let cancel_position = self.panes[index]
+                .entries
+                .iter()
+                .position(|entry| entry.kind == EntryKind::SearchCancel);
+            let cancel_selected = cancel_position == Some(self.panes[index].cursor);
+            if let Some(position) = cancel_position {
+                self.panes[index].entries.remove(position);
+                if cancel_selected {
+                    self.panes[index].cursor = origin;
+                } else if self.panes[index].cursor > position {
+                    self.panes[index].cursor -= 1;
+                }
+            }
+            let last = self.panes[index].entries.len().saturating_sub(1);
+            self.panes[index].cursor = self.panes[index].cursor.min(last);
+            return;
+        }
+
+        // Cola: conservar el ítem real seleccionado al quitar el filtro.
+        if let Some(real) = queue_selected {
+            self.queue_cursor = self
+                .visible_queue_indices()
+                .iter()
+                .position(|&index| index == real)
+                .unwrap_or(0);
+        }
+    }
+
+    fn advance_pane(&mut self, index: usize, delta: isize) {
+        let indices = self.pane_indices(index);
+        if indices.is_empty() {
+            return;
+        }
+        let current = indices
+            .iter()
+            .position(|&position| position == self.panes[index].cursor);
+        let next = match current {
+            Some(position) => {
+                (position as isize + delta).clamp(0, indices.len() as isize - 1) as usize
+            }
+            None => 0,
+        };
+        self.panes[index].cursor = indices[next];
     }
 
     fn clamp_queue_cursor(&mut self) {
@@ -642,6 +998,7 @@ impl App {
             QueueView::Processed => QueueView::Pending,
         };
         self.queue_cursor = 0;
+        self.queue_state = TableState::default();
     }
 
     /// F8 en la cola de pendientes: borrado masivo de todos los pendientes,
@@ -657,10 +1014,12 @@ impl App {
             );
             return;
         }
+        let query = self.queue_query();
         let pending: Vec<&QueueItem> = self
             .queue
             .iter()
             .filter(|item| item.state == JobState::Pending)
+            .filter(|item| query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q)))
             .collect();
         if pending.is_empty() {
             self.set_message("no hay pendientes para eliminar");
@@ -680,11 +1039,15 @@ impl App {
         if self.is_busy() {
             return Err("hay una operación en curso".to_string());
         }
+        let query = self.queue_query();
         let pending: Vec<usize> = self
             .queue
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
+            .filter(|(_, item)| {
+                query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
             .map(|(index, _)| index)
             .collect();
         if pending.is_empty() {
@@ -803,8 +1166,36 @@ impl App {
             return;
         }
 
+        // Con la búsqueda activa, las letras van a la consulta; flechas, Tab,
+        // Enter, Del y las teclas de función siguen su curso normal.
+        if self.is_searching() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.exit_search();
+                    return;
+                }
+                KeyCode::Backspace => {
+                    self.search_edit(|query| {
+                        query.pop();
+                    });
+                    return;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.search_edit(|query| query.push(ch));
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::F(10) => self.request_quit(),
+            KeyCode::Char('Q') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.request_quit_with_dir()
+            }
             KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.toggle_hidden();
             }
@@ -812,7 +1203,13 @@ impl App {
                 self.dialog = Some(Dialog::Help)
             }
             KeyCode::Char('o') => self.activate_queue(),
-            KeyCode::Char('p') => {
+            KeyCode::Char('s') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.start_search()
+            }
+            KeyCode::Char('S') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.start_deep_search()
+            }
+            KeyCode::Char('p') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.focus == Focus::Queue {
                     self.toggle_queue_view();
                 }
@@ -822,6 +1219,13 @@ impl App {
             }
             KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_compress_dialog(archive::Format::Gzip)
+            }
+            // Ctrl-I es 0x09 (Tab) en terminales sin protocolo extendido; por
+            // eso ZIP también está en Ctrl-P, que funciona en todos.
+            KeyCode::Char('i') | KeyCode::Char('p')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.open_compress_dialog(archive::Format::Zip)
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_decompress_dialog()
@@ -837,7 +1241,10 @@ impl App {
             KeyCode::End => self.cursor_edge(false),
             KeyCode::Right | KeyCode::Char('l') => self.enter_selected(),
             KeyCode::Left | KeyCode::Backspace => self.go_up(),
-            KeyCode::Enter => self.enqueue_selected(false),
+            KeyCode::Enter => self.enter_selected(),
+            KeyCode::Char('a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.enqueue_selected(false)
+            }
             KeyCode::Insert => self.enqueue_selected(true),
             KeyCode::Delete => self.remove_queue_item(),
             KeyCode::F(5) | KeyCode::Char('c') => self.start_transfer(Mode::Copy),
@@ -859,24 +1266,54 @@ impl App {
         }
     }
 
-    fn request_quit(&mut self) {
+    fn blocked_by_operation(&mut self) -> bool {
         if self.transfer.is_some() {
             self.set_message("transferencia en curso: Esc para cancelar");
-            return;
+            return true;
         }
         if self.compression.is_some() {
             self.set_message("compresión en curso: Esc para cancelar");
-            return;
+            return true;
         }
         if self.decompression.is_some() {
             self.set_message("descompresión en curso: Esc para cancelar");
-            return;
+            return true;
         }
         if self.deletion.is_some() {
             self.set_message("borrado en curso: Esc para cancelar");
+            return true;
+        }
+        false
+    }
+
+    fn request_quit(&mut self) {
+        if self.blocked_by_operation() {
             return;
         }
+        self.chosen_directory = None;
         self.should_quit = true;
+    }
+
+    /// `Q`: sale dejando la carpeta de la zona con foco para que el wrapper
+    /// haga `cd` (un proceso no puede cambiar el cwd del shell padre).
+    fn request_quit_with_dir(&mut self) {
+        if self.blocked_by_operation() {
+            return;
+        }
+        self.chosen_directory = Some(self.current_zone_dir());
+        self.should_quit = true;
+    }
+
+    fn current_zone_dir(&self) -> PathBuf {
+        let index = match self.focus {
+            Focus::Left => 0,
+            Focus::Right => 1,
+            Focus::Queue => match self.queue_return {
+                Some(Focus::Right) => 1,
+                _ => 0,
+            },
+        };
+        self.panes[index].cwd.clone()
     }
 
     /// Tab sólo alterna los paneles. Para salir de la cola devuelve el foco al
@@ -966,7 +1403,7 @@ impl App {
             return;
         }
         if let Some(index) = self.focused_pane() {
-            self.panes[index].move_cursor(delta);
+            self.advance_pane(index, delta);
         }
     }
 
@@ -980,10 +1417,14 @@ impl App {
             return;
         }
         if let Some(index) = self.focused_pane() {
-            if start {
-                self.panes[index].cursor_to_start();
+            let indices = self.pane_indices(index);
+            let target = if start {
+                indices.first()
             } else {
-                self.panes[index].cursor_to_end();
+                indices.last()
+            };
+            if let Some(&position) = target {
+                self.panes[index].cursor = position;
             }
         }
     }
@@ -1001,6 +1442,10 @@ impl App {
     }
 
     fn go_up(&mut self) {
+        if self.is_searching() {
+            self.exit_search();
+            return;
+        }
         let Some(index) = self.focused_pane() else {
             return;
         };
@@ -1030,6 +1475,10 @@ impl App {
         let Some(entry) = self.panes[index].selected().cloned() else {
             return;
         };
+        if entry.kind == EntryKind::SearchCancel {
+            self.exit_search();
+            return;
+        }
         if entry.kind == EntryKind::Parent {
             self.go_up();
             return;
@@ -1038,6 +1487,10 @@ impl App {
             || (entry.kind == EntryKind::Symlink && entry.path.is_dir());
         if !is_dir {
             return;
+        }
+        if self.is_searching() {
+            self.search = None;
+            self.search_backup = None;
         }
         let show_hidden = self.show_hidden;
         if let Err(err) = self.panes[index].change_dir(entry.path, show_hidden) {
@@ -1055,8 +1508,11 @@ impl App {
         let Some(entry) = self.panes[index].selected().cloned() else {
             return;
         };
-        if entry.kind == EntryKind::Parent {
-            self.go_up();
+        if entry.kind == EntryKind::SearchCancel {
+            self.exit_search();
+            return;
+        }
+        if matches!(entry.kind, EntryKind::SearchCancel | EntryKind::Parent) {
             return;
         }
 
@@ -1105,7 +1561,7 @@ impl App {
             error: None,
             finished_at: None,
         });
-        self.panes[index].move_cursor(1);
+        self.advance_pane(index, 1);
         if self.transfer.is_some() {
             self.set_message(format!(
                 "agregado a la cola: {} (sigue al terminar esta tanda)",
@@ -1150,13 +1606,39 @@ impl App {
             }
         }
 
-        if self.pending_count() == 0 {
+        let query = self.queue_query().map(str::to_string);
+        let actionable = self
+            .queue
+            .iter()
+            .filter(|item| !item.state.is_terminal())
+            .filter(|item| {
+                query
+                    .as_deref()
+                    .is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
+            .count();
+        if actionable == 0 && query.is_none() {
             self.enqueue_selected(false);
-            if self.pending_count() == 0 {
-                self.set_message("no hay nada para transferir");
-                return;
-            }
         }
+        let actionable = self
+            .queue
+            .iter()
+            .filter(|item| !item.state.is_terminal())
+            .filter(|item| {
+                query
+                    .as_deref()
+                    .is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
+            .count();
+        if actionable == 0 {
+            self.set_message(if query.is_some() {
+                "no hay pendientes que coincidan con la búsqueda"
+            } else {
+                "no hay nada para transferir"
+            });
+            return;
+        }
+        self.session_filter = query;
         self.session_started = Some(Instant::now());
         self.session_wall = Some(SystemTime::now());
         self.begin_batch(mode);
@@ -1166,11 +1648,15 @@ impl App {
     /// F5/F6 y, sin intervención, al terminar una tanda si se agregaron
     /// elementos mientras corría.
     fn begin_batch(&mut self, mode: Mode) {
+        let session_filter = self.session_filter.as_deref();
         let pending: Vec<usize> = self
             .queue
             .iter()
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
+            .filter(|(_, item)| {
+                session_filter.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
             .map(|(index, _)| index)
             .collect();
         if pending.is_empty() {
@@ -1196,11 +1682,15 @@ impl App {
     }
 
     fn spawn_transfer(&mut self, mode: Mode) {
+        let session_filter = self.session_filter.as_deref();
         let active: Vec<usize> = self
             .queue
             .iter()
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
+            .filter(|(_, item)| {
+                session_filter.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
             .map(|(index, _)| index)
             .collect();
         let operation = match mode {
@@ -1268,6 +1758,7 @@ impl App {
             format,
             input: String::new(),
             focus: CompressFocus::Name,
+            level: format.default_level(),
             error: None,
         });
     }
@@ -1277,6 +1768,7 @@ impl App {
         zone: usize,
         input: &str,
         format: archive::Format,
+        level: i32,
     ) -> Result<(), String> {
         if self.transfer.is_some() {
             return Err("hay una transferencia en curso".to_string());
@@ -1284,15 +1776,19 @@ impl App {
         if self.compression.is_some() || self.decompression.is_some() || self.deletion.is_some() {
             return Err("ya hay una operación en curso".to_string());
         }
+        let query = self.queue_query();
         let items: Vec<usize> = self
             .queue
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
+            .filter(|(_, item)| {
+                query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+            })
             .map(|(index, _)| index)
             .collect();
         if items.is_empty() {
-            return Err("no hay elementos pendientes en la cola".to_string());
+            return Err("no hay pendientes que coincidan con la búsqueda".to_string());
         }
         let sources: Vec<PathBuf> = items
             .iter()
@@ -1301,6 +1797,7 @@ impl App {
         let operation = match format {
             archive::Format::Zstd => Operation::CompressZstd,
             archive::Format::Gzip => Operation::CompressGzip,
+            archive::Format::Zip => Operation::CompressZip,
         };
 
         let name = archive::output_name(input, format);
@@ -1312,12 +1809,16 @@ impl App {
             return Err(format!("ya existe {name}; elegí otro nombre"));
         }
 
+        let level = format.clamp_level(level);
         let handle = archive::spawn(archive::Job {
             sources,
             output: target,
             format,
+            level,
         });
-        self.compression = Some(CompressionRun::new(handle, name, items, operation));
+        self.compression = Some(CompressionRun::new(
+            handle, name, format, level, items, operation,
+        ));
         self.summary = None;
         self.dialog = None;
         Ok(())
@@ -1471,6 +1972,7 @@ impl App {
                     format_eta(run.started.elapsed()),
                     run.archive_name
                 );
+                text.push_str(&format!(" ({} {})", run.format.label(), run.level));
                 if cancelled {
                     text.push_str(" · cancelado");
                 }
@@ -1499,7 +2001,7 @@ impl App {
         let Some(entry) = self.panes[index].selected().cloned() else {
             return;
         };
-        if entry.kind == EntryKind::Parent {
+        if matches!(entry.kind, EntryKind::Parent | EntryKind::SearchCancel) {
             return;
         }
         self.dialog = Some(Dialog::ConfirmDelete {
@@ -1569,6 +2071,7 @@ impl App {
                 format,
                 mut input,
                 mut focus,
+                mut level,
                 mut error,
             } => {
                 match key.code {
@@ -1577,11 +2080,19 @@ impl App {
                         return;
                     }
                     KeyCode::Enter => {
-                        focus = if focus == CompressFocus::Name {
-                            CompressFocus::Zone
-                        } else {
-                            CompressFocus::Name
+                        focus = match focus {
+                            CompressFocus::Name => CompressFocus::Level,
+                            CompressFocus::Level => CompressFocus::Zone,
+                            CompressFocus::Zone => CompressFocus::Name,
                         };
+                        error = None;
+                    }
+                    KeyCode::Left | KeyCode::Char('-') if focus == CompressFocus::Level => {
+                        level = format.clamp_level(level - 1);
+                        error = None;
+                    }
+                    KeyCode::Right | KeyCode::Char('+') if focus == CompressFocus::Level => {
+                        level = format.clamp_level(level + 1);
                         error = None;
                     }
                     KeyCode::Backspace if focus == CompressFocus::Name => {
@@ -1590,7 +2101,7 @@ impl App {
                     }
                     KeyCode::Char('1') | KeyCode::Char('2') if focus == CompressFocus::Zone => {
                         let zone = if key.code == KeyCode::Char('1') { 0 } else { 1 };
-                        match self.start_compression(zone, &input, format) {
+                        match self.start_compression(zone, &input, format, level) {
                             Ok(()) => return,
                             Err(message) => {
                                 error = Some(message);
@@ -1613,6 +2124,7 @@ impl App {
                     format,
                     input,
                     focus,
+                    level,
                     error,
                 });
             }
@@ -1627,15 +2139,32 @@ impl App {
                 }
                 _ => self.dialog = Some(Dialog::Decompress { path, kind }),
             },
-            Dialog::ConfirmDelete { path, .. } => match key.code {
+            Dialog::ConfirmDelete { path, is_dir } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.dialog = None;
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string());
+                    let (size, files) = fs::measure(&path);
                     match fs::remove_path(&path) {
                         Ok(()) => {
+                            // Un borrado desde un panel también es un
+                            // procesamiento: queda en el historial como
+                            // `eliminado`, igual que el masivo de la cola.
+                            self.queue.push(QueueItem {
+                                source: path.clone(),
+                                target: PathBuf::new(),
+                                is_dir,
+                                size,
+                                files,
+                                action: Action::Overwrite,
+                                state: JobState::Done,
+                                operation: Operation::Delete,
+                                error: None,
+                                finished_at: Some(SystemTime::now()),
+                            });
+                            self.clamp_queue_cursor();
                             self.reload_pane(0);
                             self.reload_pane(1);
                             self.set_message(format!("borrado: {name}"));
@@ -2060,6 +2589,7 @@ impl App {
         // Sólo cuenta lo terminado en esta tanda: el historial previo queda en
         // la vista de procesados pero no infla el resumen.
         let wall = self.session_wall.take();
+        self.session_filter = None;
         let in_session = |item: &QueueItem| {
             wall.is_none_or(|wall| item.finished_at.is_some_and(|finished| finished >= wall))
         };
@@ -2146,11 +2676,74 @@ fn apply_choice(item: &mut QueueItem, choice: ConflictChoice) {
     }
 }
 
+/// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
+fn matches_query(text: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    text.to_lowercase().contains(&query.to_lowercase())
+}
+
 fn is_close_key(key: KeyEvent) -> bool {
     matches!(
         key.code,
         KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(10)
     )
+}
+
+fn search_cancel_entry(cwd: &Path) -> Entry {
+    Entry {
+        name: "./".to_string(),
+        path: cwd.to_path_buf(),
+        kind: EntryKind::SearchCancel,
+        size: None,
+        modified: None,
+        modified_full: None,
+        permissions: None,
+        owner: None,
+        group: None,
+        link_target: None,
+        hint: None,
+    }
+}
+
+const DEEP_LIMIT: usize = 50_000;
+
+/// Recorre el árbol desde `root` y devuelve una foto de todos los descendientes
+/// con su subcarpeta relativa. No sigue symlinks (evita ciclos).
+fn collect_deep(root: &Path, show_hidden: bool) -> Vec<Entry> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::list_dir(&directory, show_hidden) else {
+            continue;
+        };
+        for mut entry in entries {
+            let relative = entry
+                .path
+                .parent()
+                .and_then(|parent| parent.strip_prefix(root).ok())
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            entry.hint = Some(relative);
+            if entry.kind == EntryKind::Dir {
+                pending.push(entry.path.clone());
+            }
+            found.push(entry);
+            if found.len() >= DEEP_LIMIT {
+                break;
+            }
+        }
+        if found.len() >= DEEP_LIMIT {
+            break;
+        }
+    }
+    found.sort_by(|a, b| {
+        a.hint
+            .cmp(&b.hint)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    found
 }
 
 fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
@@ -2167,6 +2760,7 @@ fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             owner: None,
             group: None,
             link_target: None,
+            hint: None,
         });
     }
     entries.extend(fs::list_dir(cwd, show_hidden)?);
@@ -2194,7 +2788,15 @@ mod tests {
             right: right.to_path_buf(),
             verify: false,
             show_hidden: false,
+            cwd_file: None,
         }
+    }
+
+    fn real_indices(app: &App, index: usize) -> Vec<usize> {
+        app.pane_indices(index)
+            .into_iter()
+            .filter(|&position| app.panes[index].entries[position].kind != EntryKind::SearchCancel)
+            .collect()
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -2262,7 +2864,7 @@ mod tests {
     fn salir_de_la_cola_vuelve_a_la_vista_de_pendientes() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
 
         press(&mut app, KeyCode::Char('o'));
         press(&mut app, KeyCode::Char('p'));
@@ -2353,10 +2955,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_agrega_con_destino_congelado_y_avanza_el_cursor() {
+    fn a_agrega_con_destino_congelado_y_avanza_el_cursor() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.queue.len(), 1);
         assert_eq!(app.queue[0].size, 3);
         let target = app.panes[1].cwd.join("uno.txt");
@@ -2365,7 +2967,7 @@ mod tests {
 
         // Navegar después no cambia el destino ya congelado.
         press(&mut app, KeyCode::Tab);
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.queue[0].target, target);
     }
@@ -2389,7 +2991,7 @@ mod tests {
         std::fs::write(app_dir.join("x.txt"), b"x").unwrap();
         let mut app = App::new(config(&app_dir, &app_dir)).unwrap();
         app.panes[0].cursor = 1;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         assert!(app.queue.is_empty());
         assert!(app.message_text().unwrap().contains("misma ruta"));
     }
@@ -2400,7 +3002,7 @@ mod tests {
         let carpeta = std::fs::canonicalize(dir.path().join("izquierda/carpeta")).unwrap();
         app.panes[1].cwd = carpeta.clone();
         app.panes[0].cursor = 1; // carpeta
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         assert!(app.queue.is_empty());
         assert!(app.message_text().unwrap().contains("dentro de sí misma"));
     }
@@ -2410,7 +3012,7 @@ mod tests {
         let (dir, mut app) = setup();
         std::fs::write(dir.path().join("derecha/uno.txt"), b"viejo").unwrap();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         // Sin tocar el diálogo no hay transferencia.
         assert!(app.transfer.is_none());
@@ -2437,7 +3039,7 @@ mod tests {
         let (dir, mut app) = setup();
         std::fs::write(dir.path().join("derecha/uno.txt"), b"viejo").unwrap();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         press(&mut app, KeyCode::Char('r'));
         let target = app.queue[0].target.clone();
@@ -2479,6 +3081,16 @@ mod tests {
         assert!(matches!(app.dialog, Some(Dialog::ConfirmDelete { .. })));
         press(&mut app, KeyCode::Char('y'));
         assert!(!dir.path().join("izquierda/uno.txt").exists());
+
+        // El borrado del panel también queda en el historial.
+        assert_eq!(app.visible_count(), 0, "no queda en pendientes");
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.visible_count(), 1);
+        assert_eq!(app.queue[0].operation, Operation::Delete);
+        assert_eq!(app.queue[0].status_label(), "eliminado");
+        assert!(app.queue[0].finished_at.is_some());
+        assert_eq!(app.queue[0].size, 3);
     }
 
     #[test]
@@ -2571,7 +3183,7 @@ mod tests {
         let (dir, mut app) = setup();
         std::fs::write(dir.path().join("derecha/uno.txt"), b"viejo").unwrap();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         assert!(matches!(app.dialog, Some(Dialog::Conflict { .. })));
 
@@ -2586,7 +3198,7 @@ mod tests {
     fn reintenta_los_fallidos_en_vez_de_limpiar_la_cola() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         let source = app.queue[0].source.clone();
         std::fs::remove_file(&source).unwrap();
 
@@ -2616,7 +3228,7 @@ mod tests {
                 .unwrap()
         };
         app.panes[0].cursor = pos(&app, "uno.txt");
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         assert!(app.transfer.is_some());
 
@@ -2625,7 +3237,7 @@ mod tests {
         std::fs::write(app.panes[0].cwd.join("otros.txt"), b"otros").unwrap();
         app.reload_pane(0);
         app.panes[0].cursor = pos(&app, "otros.txt");
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.queue.len(), 2);
 
         wait_finish(&mut app);
@@ -2639,7 +3251,7 @@ mod tests {
     fn lo_terminado_queda_en_procesados_hasta_que_se_quita() {
         let (dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         wait_finish(&mut app);
 
@@ -2670,9 +3282,9 @@ mod tests {
                 .unwrap()
         };
         app.panes[0].cursor = pos(&app, "uno.txt");
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         app.panes[0].cursor = pos(&app, "dos.txt");
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
 
         press(&mut app, KeyCode::Char('o')); // foco en la cola
         press(&mut app, KeyCode::F(8));
@@ -2697,7 +3309,7 @@ mod tests {
     fn f8_en_procesados_avisa_que_solo_aplica_a_pendientes() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         wait_finish(&mut app);
 
@@ -2712,11 +3324,12 @@ mod tests {
     fn lo_comprimido_deja_de_estar_pendiente_y_pasa_a_procesados() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         ctrl_z(&mut app);
         for ch in "pack".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('1'));
         wait_compression(&mut app);
@@ -2744,14 +3357,15 @@ mod tests {
     fn ctrl_z_comprime_lo_pendiente_en_la_zona_elegida() {
         let (dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         ctrl_z(&mut app);
         assert!(matches!(app.dialog, Some(Dialog::Compress { .. })));
 
         for ch in "respaldo-test".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
-        press(&mut app, KeyCode::Enter); // el foco pasa a la zona
+        press(&mut app, KeyCode::Enter); // el foco pasa al nivel
+        press(&mut app, KeyCode::Enter); // y de ahí a la zona
         press(&mut app, KeyCode::Char('2')); // Zona 2
 
         assert!(app.dialog.is_none());
@@ -2781,7 +3395,7 @@ mod tests {
     fn ctrl_g_comprime_en_gzip() {
         let (dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(matches!(
             app.dialog,
@@ -2794,6 +3408,7 @@ mod tests {
         for ch in "copia".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('1'));
         wait_compression(&mut app);
@@ -2815,7 +3430,7 @@ mod tests {
     fn enter_alterna_el_foco_del_nombre_a_la_zona() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         ctrl_z(&mut app);
 
         let focus = |app: &App| match &app.dialog {
@@ -2823,6 +3438,8 @@ mod tests {
             _ => panic!("sin diálogo de compresión"),
         };
         assert_eq!(focus(&app), CompressFocus::Name);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(focus(&app), CompressFocus::Level);
         press(&mut app, KeyCode::Enter);
         assert_eq!(focus(&app), CompressFocus::Zone);
         press(&mut app, KeyCode::Enter);
@@ -2837,10 +3454,511 @@ mod tests {
     }
 
     #[test]
+    fn el_nivel_de_compresion_se_ajusta_y_se_usa() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        ctrl_z(&mut app);
+        press(&mut app, KeyCode::Enter); // Name -> Level
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right); // 6 -> 9
+        }
+        match &app.dialog {
+            Some(Dialog::Compress { level, .. }) => assert_eq!(*level, 9),
+            _ => panic!("sin diálogo"),
+        }
+        press(&mut app, KeyCode::Enter); // Level -> Zone
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+        assert!(app.summary.as_ref().unwrap().contains("(zstd 9)"));
+    }
+
+    #[test]
+    fn el_nivel_se_limita_al_maximo_del_formato() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        press(&mut app, KeyCode::Enter); // Name -> Level
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Right);
+        }
+        match &app.dialog {
+            Some(Dialog::Compress { format, level, .. }) => {
+                assert_eq!(*level, format.max_level());
+            }
+            _ => panic!("sin diálogo"),
+        }
+    }
+
+    fn escribir_zip(path: &std::path::Path, entradas: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, content) in entradas {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            use std::io::Write as _;
+            writer.write_all(content).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn ctrl_p_comprime_en_zip() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Compress {
+                format: archive::Format::Zip,
+                ..
+            })
+        ));
+
+        for ch in "zip-prueba".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter); // Name -> Level
+        press(&mut app, KeyCode::Enter); // Level -> Zone
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        let archivo = dir.path().join("izquierda/zip-prueba.zip");
+        assert!(archivo.exists());
+        let archive = zip::ZipArchive::new(std::fs::File::open(&archivo).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(app.queue[0].operation, Operation::CompressZip);
+        assert!(app.summary.as_ref().unwrap().contains("(zip 6)"));
+    }
+
+    #[test]
+    fn ctrl_i_tambien_abre_el_dialogo_zip() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Compress {
+                format: archive::Format::Zip,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ctrl_d_descomprime_un_zip() {
+        let (dir, mut app) = setup();
+        escribir_zip(
+            &dir.path().join("izquierda/paquete.zip"),
+            &[("nota.txt", b"zip hola")],
+        );
+        app.reload_pane(0);
+        app.panes[0].cursor = app.panes[0]
+            .entries
+            .iter()
+            .position(|entry| entry.name == "paquete.zip")
+            .unwrap();
+
+        ctrl_d(&mut app);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Decompress {
+                kind: archive::Kind::Zip,
+                ..
+            })
+        ));
+        press(&mut app, KeyCode::Char('2'));
+        wait_decompression(&mut app);
+        assert_eq!(
+            std::fs::read(dir.path().join("derecha/nota.txt")).unwrap(),
+            b"zip hola"
+        );
+    }
+
+    #[test]
+    fn s_filtra_el_panel_sin_mayusculas_y_conserva_el_cursor() {
+        let (dir, mut app) = setup();
+        for name in ["Alfa.txt", "beta.txt", "GAMMA.md"] {
+            std::fs::write(dir.path().join("izquierda").join(name), b"x").unwrap();
+        }
+        app.reload_pane(0);
+        let indices = app.pane_indices(0);
+        assert_eq!(indices.len(), app.panes[0].entries.len());
+
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.is_searching());
+        for ch in "AL".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+
+        let filtrados = real_indices(&app, 0);
+        assert_eq!(filtrados.len(), 1, "solo Alfa coincide con AL");
+        let seleccion = &app.panes[0].entries[filtrados[0]];
+        assert_eq!(seleccion.name, "Alfa.txt");
+        assert_eq!(app.panes[0].cursor, filtrados[0]);
+
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.is_searching());
+        assert_eq!(app.pane_indices(0).len(), app.panes[0].entries.len());
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "Alfa.txt");
+    }
+
+    #[test]
+    fn s_filtra_la_cola_y_conserva_la_posicion() {
+        let (dir, mut app) = setup();
+        for name in ["uno.txt", "dos.txt", "tres.txt"] {
+            std::fs::write(dir.path().join("izquierda").join(name), b"x").unwrap();
+        }
+        app.reload_pane(0);
+        let pos = |app: &App, name: &str| {
+            app.panes[0]
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap()
+        };
+        for name in ["uno.txt", "tres.txt"] {
+            app.panes[0].cursor = pos(&app, name);
+            press(&mut app, KeyCode::Char('a'));
+        }
+
+        press(&mut app, KeyCode::Char('o')); // foco en la cola
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "tres".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.visible_count(), 1);
+        let seleccionada = app.visible_queue_indices()[app.queue_cursor];
+        assert_eq!(
+            app.queue[seleccionada].source.file_name().unwrap(),
+            "tres.txt"
+        );
+
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.is_searching());
+        assert_eq!(app.visible_count(), 2);
+        let seleccionada = app.visible_queue_indices()[app.queue_cursor];
+        assert_eq!(
+            app.queue[seleccionada].source.file_name().unwrap(),
+            "tres.txt"
+        );
+    }
+
+    #[test]
+    fn la_busqueda_encuentra_en_cualquier_parte_del_nombre() {
+        let (dir, mut app) = setup();
+        std::fs::write(dir.path().join("izquierda/Informe-FINAL.pdf"), b"x").unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "FORME".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        let filtrados = real_indices(&app, 0);
+        assert_eq!(filtrados.len(), 1);
+        assert_eq!(app.panes[0].entries[filtrados[0]].name, "Informe-FINAL.pdf");
+    }
+
+    #[test]
+    fn con_filtro_las_operaciones_actuan_sobre_lo_visible() {
+        let (dir, mut app) = setup();
+        std::fs::write(dir.path().join("izquierda/otro.txt"), b"x").unwrap();
+        app.reload_pane(0);
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "otro".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Insert);
+
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].source.file_name().unwrap(), "otro.txt");
+        assert_eq!(app.queue[0].target, app.panes[1].cwd.join("otro.txt"));
+    }
+
+    #[test]
+    fn las_flechas_recorren_solo_las_coincidencias() {
+        let (dir, mut app) = setup();
+        for name in ["aa1.txt", "bb.txt", "aa2.txt", "cc.txt", "aa3.txt"] {
+            std::fs::write(dir.path().join("izquierda").join(name), b"x").unwrap();
+        }
+        app.reload_pane(0);
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "aa".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(real_indices(&app, 0).len(), 3);
+        let primero = app.panes[0].cursor;
+        assert_eq!(app.panes[0].entries[primero].name, "aa1.txt");
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "aa2.txt");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "aa3.txt");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "aa3.txt");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "aa2.txt");
+    }
+
+    fn encolar_tres(app: &mut App, dir: &tempfile::TempDir) {
+        for name in ["uno.txt", "dos.txt", "tres.txt"] {
+            std::fs::write(dir.path().join("izquierda").join(name), b"x").unwrap();
+        }
+        app.reload_pane(0);
+        for name in ["uno.txt", "dos.txt", "tres.txt"] {
+            let position = app.panes[0]
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap();
+            app.panes[0].cursor = position;
+            press(app, KeyCode::Char('a'));
+        }
+    }
+
+    #[test]
+    fn la_tanda_respeta_el_filtro_de_la_cola() {
+        let (dir, mut app) = setup();
+        encolar_tres(&mut app, &dir);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "dos".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::F(5));
+        wait_finish(&mut app);
+
+        assert!(dir.path().join("derecha/dos.txt").exists());
+        assert!(!dir.path().join("derecha/uno.txt").exists());
+        assert!(!dir.path().join("derecha/tres.txt").exists());
+
+        let estado = |app: &App, name: &str| {
+            app.queue
+                .iter()
+                .find(|item| item.source.file_name().unwrap() == name)
+                .unwrap()
+                .state
+        };
+        assert_eq!(estado(&app, "dos.txt"), JobState::Done);
+        assert_eq!(estado(&app, "uno.txt"), JobState::Pending);
+        assert_eq!(estado(&app, "tres.txt"), JobState::Pending);
+    }
+
+    #[test]
+    fn la_compresion_respeta_el_filtro_de_la_cola() {
+        let (dir, mut app) = setup();
+        encolar_tres(&mut app, &dir);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "dos".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for ch in "solo-dos".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter); // Name -> Level
+        press(&mut app, KeyCode::Enter); // Level -> Zone
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        let archivo = dir.path().join("izquierda/solo-dos.zip");
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&archivo).unwrap()).unwrap();
+        let mut nombres = Vec::new();
+        for index in 0..archive.len() {
+            nombres.push(archive.by_index(index).unwrap().name().unwrap().to_string());
+        }
+        assert_eq!(nombres, vec!["dos.txt".to_string()]);
+        assert_eq!(app.pending_count(), 2, "uno y tres siguen pendientes");
+    }
+
+    #[test]
+    fn el_borrado_masivo_respeta_el_filtro_de_la_cola() {
+        let (dir, mut app) = setup();
+        encolar_tres(&mut app, &dir);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('s'));
+        for ch in "dos".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::F(8));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmBulkDelete { items: 1, .. })
+        ));
+        press(&mut app, KeyCode::Char('y'));
+        wait_deletion(&mut app);
+
+        assert!(!dir.path().join("izquierda/dos.txt").exists());
+        assert!(dir.path().join("izquierda/uno.txt").exists());
+        assert!(dir.path().join("izquierda/tres.txt").exists());
+    }
+
+    #[test]
+    fn s_mayuscula_busca_en_profundidad_y_va_a_la_ubicacion() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub/deep")).unwrap();
+        std::fs::write(dir.path().join("izquierda/sub/deep/findme.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("izquierda/findme2.md"), b"x").unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.search.as_ref().unwrap().deep);
+        for ch in "FINDME".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+
+        let indices = real_indices(&app, 0);
+        assert_eq!(indices.len(), 2);
+        let hint = |app: &App, name: &str| {
+            app.panes[0]
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .hint
+                .clone()
+        };
+        assert_eq!(hint(&app, "findme2.md").as_deref(), Some(""));
+        assert_eq!(hint(&app, "findme.txt").as_deref(), Some("sub/deep"));
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "findme.txt");
+        press(&mut app, KeyCode::Esc);
+
+        assert!(!app.is_searching());
+        assert!(app.panes[0].cwd.ends_with("sub/deep"));
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "findme.txt");
+    }
+
+    #[test]
+    fn s_mayuscula_no_aplica_a_la_cola() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.search.is_none());
+        assert!(app.message_text().unwrap().contains("paneles"));
+    }
+
+    #[test]
+    fn s_profunda_sin_coincidencias_vuelve_a_la_raiz() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub")).unwrap();
+        std::fs::write(dir.path().join("izquierda/sub/x.txt"), b"x").unwrap();
+        app.reload_pane(0);
+        let root = app.panes[0].cwd.clone();
+
+        press(&mut app, KeyCode::Char('S'));
+        for ch in "zzz".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Esc);
+
+        assert!(!app.is_searching());
+        assert_eq!(app.panes[0].cwd, root);
+        assert!(app.panes[0].entries.iter().any(|entry| entry.name == "sub"));
+    }
+
+    #[test]
+    fn s_profunda_sobre_una_carpeta_deja_el_cursor_en_ella() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub/dir")).unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('S'));
+        for ch in "dir".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(real_indices(&app, 0).len(), 1);
+        press(&mut app, KeyCode::Esc);
+
+        assert!(app.panes[0].cwd.ends_with("sub"));
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "dir");
+    }
+
+    #[test]
+    fn en_profunda_la_derecha_entra_a_la_carpeta() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub/dir")).unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('S'));
+        for ch in "dir".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Right);
+        assert!(!app.is_searching());
+        assert!(app.panes[0].cwd.ends_with("sub/dir"));
+    }
+
+    #[test]
+    fn la_busqueda_oculta_el_padre() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('s'));
+        let indices = app.pane_indices(0);
+        assert!(!indices
+            .iter()
+            .any(|&position| app.panes[0].entries[position].kind == EntryKind::Parent));
+        assert_eq!(
+            app.panes[0].entries[indices[0]].kind,
+            EntryKind::SearchCancel,
+            "la primera fila es ./"
+        );
+    }
+
+    #[test]
+    fn la_fila_de_cancelar_cierra_la_busqueda_sin_moverse() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        let original = app.panes[0].cursor;
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.panes[0].entries[0].kind, EntryKind::SearchCancel);
+        press(&mut app, KeyCode::Home); // ./ arriba del todo
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "./");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.is_searching());
+        assert_eq!(app.panes[0].cursor, original);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "uno.txt");
+        assert!(!app.panes[0]
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::SearchCancel));
+    }
+
+    #[test]
+    fn la_fila_de_cancelar_en_profunda_restaura_el_listado() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub/deep")).unwrap();
+        std::fs::write(dir.path().join("izquierda/sub/deep/needle.txt"), b"x").unwrap();
+        app.reload_pane(0);
+        app.panes[0].cursor = 1;
+        let original_cursor = app.panes[0].cursor;
+        let original_len = app.panes[0].entries.len();
+        let root = app.panes[0].cwd.clone();
+
+        press(&mut app, KeyCode::Char('S'));
+        assert_eq!(app.panes[0].entries[0].kind, EntryKind::SearchCancel);
+        press(&mut app, KeyCode::Esc); // cancelar con ./ seleccionado
+
+        assert!(!app.is_searching());
+        assert_eq!(app.panes[0].cwd, root);
+        assert_eq!(app.panes[0].entries.len(), original_len);
+        assert_eq!(app.panes[0].cursor, original_cursor);
+    }
+
+    #[test]
     fn no_compila_mientras_hay_transferencia() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         assert!(app.transfer.is_some());
 
@@ -2906,7 +4024,7 @@ mod tests {
     fn no_descomprime_mientras_hay_transferencia() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         assert!(app.transfer.is_some());
 
@@ -2921,7 +4039,7 @@ mod tests {
     fn q_no_sale_mientras_hay_transferencia() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
         press(&mut app, KeyCode::Char('q'));
         assert!(!app.should_quit);

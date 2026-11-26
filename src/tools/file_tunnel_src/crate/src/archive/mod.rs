@@ -27,6 +27,7 @@ pub const CANCELLED: &str = "cancelado";
 pub enum Format {
     Zstd,
     Gzip,
+    Zip,
 }
 
 impl Format {
@@ -34,6 +35,7 @@ impl Format {
         match self {
             Format::Zstd => ".tar.zst",
             Format::Gzip => ".tar.gz",
+            Format::Zip => ".zip",
         }
     }
 
@@ -41,7 +43,30 @@ impl Format {
         match self {
             Format::Zstd => "zstd",
             Format::Gzip => "gzip",
+            Format::Zip => "zip",
         }
+    }
+
+    /// Nivel que se propone al abrir el diálogo.
+    pub fn default_level(self) -> i32 {
+        6
+    }
+
+    pub fn min_level(self) -> i32 {
+        1
+    }
+
+    /// zstd llega hasta 19 sin los modos "ultra"; gzip, hasta 9.
+    pub fn max_level(self) -> i32 {
+        match self {
+            Format::Zstd => 19,
+            Format::Gzip => 9,
+            Format::Zip => 9,
+        }
+    }
+
+    pub fn clamp_level(self, level: i32) -> i32 {
+        level.clamp(self.min_level(), self.max_level())
     }
 }
 

@@ -20,10 +20,11 @@ fn config(left: &Path, right: &Path) -> Config {
         right: right.to_path_buf(),
         verify: false,
         show_hidden: false,
+        cwd_file: None,
     }
 }
 
-fn render_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+fn render_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("backend de test");
     terminal
@@ -32,7 +33,7 @@ fn render_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer 
     terminal.backend().buffer().clone()
 }
 
-fn render(app: &App, width: u16, height: u16) -> String {
+fn render(app: &mut App, width: u16, height: u16) -> String {
     buffer_text(&render_buffer(app, width, height))
 }
 
@@ -66,8 +67,8 @@ fn setup(files: usize) -> (tempfile::TempDir, App) {
 
 #[test]
 fn dibuja_las_cuatro_zonas_con_bordes_redondeados() {
-    let (_dir, app) = setup(3);
-    let screen = render(&app, 100, 30);
+    let (_dir, mut app) = setup(3);
+    let screen = render(&mut app, 100, 30);
 
     assert!(screen.contains("Ubicaciones"));
     assert!(screen.contains("Zona 1"));
@@ -81,8 +82,8 @@ fn dibuja_las_cuatro_zonas_con_bordes_redondeados() {
 
 #[test]
 fn el_panel_activo_se_marca_en_la_cabecera() {
-    let (_dir, app) = setup(1);
-    let screen = render(&app, 100, 30);
+    let (_dir, mut app) = setup(1);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("▸ Zona 1"));
     assert!(!screen.contains("▸ Zona 2"));
 }
@@ -90,15 +91,15 @@ fn el_panel_activo_se_marca_en_la_cabecera() {
 #[test]
 fn la_cola_muestra_el_atajo_y_su_estado() {
     let (_dir, mut app) = setup(1);
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("[o] ir a la cola"));
 
     press(&mut app, KeyCode::Char('o'));
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("[o] maximizar"));
 
     press(&mut app, KeyCode::Char('o'));
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("[o] restaurar"));
 }
 
@@ -106,17 +107,17 @@ fn la_cola_muestra_el_atajo_y_su_estado() {
 fn la_cola_crece_con_los_elementos() {
     let (_dir, mut app) = setup(3);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('a'));
 
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("Cola · pendientes · 2"));
 }
 
 #[test]
 fn la_o_del_atajo_es_roja() {
-    let (_dir, app) = setup(1);
-    let buffer = render_buffer(&app, 100, 30);
+    let (_dir, mut app) = setup(1);
+    let buffer = render_buffer(&mut app, 100, 30);
     let mut encontrada = false;
     for y in 0..buffer.area.height {
         for x in 0..buffer.area.width.saturating_sub(16) {
@@ -140,18 +141,18 @@ fn la_o_del_atajo_es_roja() {
 #[test]
 fn z_maximiza_el_panel_activo_y_oculta_el_resto() {
     let (_dir, mut app) = setup(2);
-    let normal = render(&app, 100, 30);
+    let normal = render(&mut app, 100, 30);
     assert_eq!(normal.matches("Zona 2").count(), 2);
     assert!(normal.contains("Cola ·"));
 
     press(&mut app, KeyCode::Char('z'));
-    let maxima = render(&app, 100, 30);
+    let maxima = render(&mut app, 100, 30);
     assert_eq!(maxima.matches("Zona 2").count(), 1, "sólo la cabecera");
     assert!(!maxima.contains("Cola ·"), "la cola se oculta");
     assert!(maxima.contains("[z] restaurar"));
 
     press(&mut app, KeyCode::Char('z'));
-    let restaurada = render(&app, 100, 30);
+    let restaurada = render(&mut app, 100, 30);
     assert!(restaurada.contains("Cola ·"));
     assert!(!restaurada.contains("[z] restaurar"));
 }
@@ -159,11 +160,11 @@ fn z_maximiza_el_panel_activo_y_oculta_el_resto() {
 #[test]
 fn el_panel_maximizado_muestra_mas_atributos() {
     let (_dir, mut app) = setup(2);
-    let normal = render(&app, 120, 30);
+    let normal = render(&mut app, 120, 30);
     assert!(!normal.contains("Permisos"));
 
     press(&mut app, KeyCode::Char('z'));
-    let maxima = render(&app, 120, 30);
+    let maxima = render(&mut app, 120, 30);
     assert!(maxima.contains("Permisos"));
     assert!(maxima.contains("Dueño"));
     assert!(maxima.contains("Modificado"));
@@ -176,19 +177,19 @@ fn el_panel_maximizado_muestra_mas_atributos() {
 #[test]
 fn maximizada_oculta_los_paneles() {
     let (_dir, mut app) = setup(1);
-    let normal = render(&app, 100, 30);
+    let normal = render(&mut app, 100, 30);
     assert_eq!(normal.matches("Zona 1").count(), 2, "cabecera + panel");
 
     press(&mut app, KeyCode::Char('o'));
     press(&mut app, KeyCode::Char('o'));
-    let maximizada = render(&app, 100, 30);
+    let maximizada = render(&mut app, 100, 30);
     assert_eq!(maximizada.matches("Zona 1").count(), 1, "sólo la cabecera");
 }
 
 #[test]
 fn terminal_chica_muestra_el_minimo() {
-    let (_dir, app) = setup(1);
-    let screen = render(&app, 40, 10);
+    let (_dir, mut app) = setup(1);
+    let screen = render(&mut app, 40, 10);
     assert!(screen.contains("Terminal muy chica"));
 }
 
@@ -196,7 +197,7 @@ fn terminal_chica_muestra_el_minimo() {
 fn el_scroll_sigue_al_cursor_hasta_el_final() {
     let (_dir, mut app) = setup(40);
     press(&mut app, KeyCode::End);
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(
         screen.contains("archivo39.txt"),
         "la última fila debe quedar visible:\n{screen}"
@@ -207,12 +208,12 @@ fn el_scroll_sigue_al_cursor_hasta_el_final() {
 fn la_ayuda_se_abre_con_f1_y_se_cierra_con_esc() {
     let (_dir, mut app) = setup(1);
     press(&mut app, KeyCode::F(1));
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("Ayuda"));
     assert!(screen.contains("copiar la cola"));
 
     press(&mut app, KeyCode::Esc);
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(!screen.contains("copiar la cola"));
 }
 
@@ -220,12 +221,20 @@ fn la_ayuda_se_abre_con_f1_y_se_cierra_con_esc() {
 fn la_ayuda_documenta_tab_o_y_h() {
     let (_dir, mut app) = setup(1);
     press(&mut app, KeyCode::Char('h'));
-    let screen = render(&app, 120, 40);
+    let screen = render(&mut app, 120, 40);
     assert!(screen.contains("Zona 1 ↔ Zona 2"));
     assert!(screen.contains("ir a la cola"));
     assert!(screen.contains("maximizar / restaurar"));
     assert!(screen.contains("h / F1"));
-    for key in ["Ctrl-z", "Ctrl-g", "Ctrl-d", "Ctrl-h", "F5 / c", "F6 / m"] {
+    for key in [
+        "Ctrl-z",
+        "Ctrl-g",
+        "Ctrl-i / Ctrl-p",
+        "Ctrl-d",
+        "Ctrl-h",
+        "F5 / c",
+        "F6 / m",
+    ] {
         assert!(screen.contains(key), "falta {key} en la ayuda");
     }
     for key in ["Ctrl-Z", "Ctrl-G", "Ctrl-D", "Ctrl-H", "F5 / C", "F6 / M"] {
@@ -234,31 +243,117 @@ fn la_ayuda_documenta_tab_o_y_h() {
 }
 
 #[test]
+fn la_busqueda_muestra_la_fila_para_cancelar() {
+    let (_dir, mut app) = setup(2);
+    press(&mut app, KeyCode::Char('s'));
+
+    let screen = render(&mut app, 110, 30);
+    assert!(
+        screen.lines().any(|line| line.contains("│./")),
+        "falta la fila ./ en la búsqueda:\n{screen}"
+    );
+
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.is_searching());
+}
+
+#[test]
+fn la_busqueda_profunda_muestra_la_subcarpeta() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir_all(left.join("sub/deep")).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("sub/deep/nota.txt"), b"x").unwrap();
+
+    let mut app = App::new(config(&left, &right)).unwrap();
+    press(&mut app, KeyCode::Char('S'));
+    for ch in "nota".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("Buscar en Zona 1 (profundo):"));
+    assert!(screen.contains("(./sub/deep)"));
+
+    press(&mut app, KeyCode::Esc);
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("Ubicaciones"));
+    assert!(screen.contains("nota.txt"));
+    assert!(app.panes[0].cwd.ends_with("sub/deep"));
+}
+
+#[test]
+fn la_cabecera_busca_y_filtra_el_panel() {
+    let (_dir, mut app) = setup(3); // archivo00, 01 y 02
+    press(&mut app, KeyCode::Char('s'));
+    for ch in "archivo01".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+
+    let screen = render(&mut app, 110, 30);
+    assert!(screen.contains("Buscar en Zona 1:"));
+    assert!(screen.contains("archivo01"));
+    assert!(!screen.contains("archivo00"));
+    assert!(screen.contains("coincidencias"));
+
+    press(&mut app, KeyCode::Esc);
+    let screen = render(&mut app, 110, 30);
+    assert!(screen.contains("Ubicaciones"));
+    assert!(screen.contains("archivo00"));
+    assert!(screen.contains("archivo02"));
+}
+
+#[test]
 fn la_cola_cambia_entre_pendientes_y_procesados() {
     let (_dir, mut app) = setup(2);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('a'));
 
     press(&mut app, KeyCode::Char('o')); // foco en la cola
-    let pendientes = render(&app, 110, 30);
+    let pendientes = render(&mut app, 110, 30);
     assert!(pendientes.contains("Cola · pendientes"));
     assert!(pendientes.contains("[p] procesados"));
     assert!(pendientes.contains("[F8] eliminar archivos"));
     assert!(pendientes.contains("[Del] quitar de la cola"));
 
     press(&mut app, KeyCode::Char('p'));
-    let procesados = render(&app, 110, 30);
+    let procesados = render(&mut app, 110, 30);
     assert!(procesados.contains("Cola · procesados"));
     assert!(procesados.contains("No hay procesados"));
     assert!(procesados.contains("[Del] quitar de la cola"));
 }
 
 #[test]
+fn el_cursor_sube_sin_quedar_pegado_al_final() {
+    let (_dir, mut app) = setup(40);
+    press(&mut app, KeyCode::End);
+    render(&mut app, 100, 30);
+    let fondo = app.panes[0].state.offset();
+    assert!(fondo > 0, "debería estar scrolleado");
+
+    // Al subir, el cursor se mueve dentro de la página; el offset no cambia.
+    press(&mut app, KeyCode::Up);
+    render(&mut app, 100, 30);
+    assert_eq!(app.panes[0].state.offset(), fondo);
+    assert_eq!(app.panes[0].cursor, 39);
+
+    // Hasta llegar al tope de la página el offset sigue igual.
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Up);
+        render(&mut app, 100, 30);
+    }
+    assert_eq!(app.panes[0].state.offset(), fondo);
+    assert_eq!(app.panes[0].cursor, 34);
+}
+
+#[test]
 fn la_cola_se_achica_cuando_la_vista_queda_vacia() {
     let (_dir, mut app) = setup(1);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::F(5));
     for _ in 0..200 {
         app.tick();
@@ -273,7 +368,7 @@ fn la_cola_se_achica_cuando_la_vista_queda_vacia() {
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.visible_count(), 0);
 
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     let y = screen
         .lines()
         .position(|line| line.contains("╭ Cola"))
@@ -282,15 +377,43 @@ fn la_cola_se_achica_cuando_la_vista_queda_vacia() {
 }
 
 #[test]
+fn el_borrado_con_nombre_largo_muestra_las_opciones() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    let long_name = format!("{}.txt", "nombre-largo-".repeat(12));
+    std::fs::write(left.join(&long_name), b"x").unwrap();
+
+    let mut app = App::new(config(&left, &right)).unwrap();
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|entry| entry.name == long_name)
+        .unwrap();
+    press(&mut app, KeyCode::F(8));
+
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("Confirmar borrado"));
+    assert!(
+        screen.contains("[y] borrar"),
+        "las opciones quedaron fuera del recuadro:\n{screen}"
+    );
+    assert!(screen.contains("[Esc] cancelar"));
+    assert!(screen.contains('…'), "el nombre debería recortarse");
+}
+
+#[test]
 fn f8_en_pendientes_muestra_la_cantidad_a_eliminar() {
     let (_dir, mut app) = setup(2);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::Char('o'));
     press(&mut app, KeyCode::F(8));
 
-    let screen = render(&app, 110, 30);
+    let screen = render(&mut app, 110, 30);
     assert!(screen.contains("Eliminar archivos"));
     assert!(screen.contains("TODOS los elementos pendientes"));
     assert!(screen.contains("2 elementos · 2 archivos"));
@@ -301,7 +424,7 @@ fn f8_en_pendientes_muestra_la_cantidad_a_eliminar() {
 fn la_cola_muestra_la_hora_de_fin() {
     let (_dir, mut app) = setup(2);
     app.panes[0].cursor = 1; // archivo00.txt
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::F(5));
     for _ in 0..200 {
         app.tick();
@@ -315,7 +438,7 @@ fn la_cola_muestra_la_hora_de_fin() {
     // Lo terminado vive en la vista de procesados.
     press(&mut app, KeyCode::Char('o'));
     press(&mut app, KeyCode::Char('p'));
-    let screen = render(&app, 110, 30);
+    let screen = render(&mut app, 110, 30);
     assert!(screen.contains("Terminado"));
     let ahora = file_tunnel_core::fs::time::format_mtime(std::time::SystemTime::now());
     assert!(
@@ -328,18 +451,20 @@ fn la_cola_muestra_la_hora_de_fin() {
 fn el_dialogo_de_compresion_muestra_nombre_y_zonas() {
     let (_dir, mut app) = setup(1);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
     app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
 
-    let screen = render(&app, 110, 34);
+    let screen = render(&mut app, 110, 34);
     assert!(screen.contains("Comprimir cola (zstd)"));
     assert!(screen.contains("Nombre del archivo"));
     assert!(screen.contains("Zona 1"));
     assert!(screen.contains("Zona 2"));
     assert!(screen.contains("Se creará: backup-"));
+    assert!(screen.contains("Nivel de compresión: 6 (por defecto) · rango 1-19"));
 
-    press(&mut app, KeyCode::Enter); // el foco pasa a la zona
-    let screen = render(&app, 110, 34);
+    press(&mut app, KeyCode::Enter); // el foco pasa al nivel
+    press(&mut app, KeyCode::Enter); // y de ahí a la zona
+    let screen = render(&mut app, 110, 34);
     assert!(screen.contains("Destino ◂"));
 }
 
@@ -347,10 +472,10 @@ fn el_dialogo_de_compresion_muestra_nombre_y_zonas() {
 fn el_dialogo_de_compresion_cambia_de_formato() {
     let (_dir, mut app) = setup(1);
     app.panes[0].cursor = 1;
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
 
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-    let screen = render(&app, 110, 34);
+    let screen = render(&mut app, 110, 34);
     assert!(screen.contains("Comprimir cola (gzip)"));
     assert!(screen.contains("Se creará: backup-"));
     assert!(screen.contains("Zona 1"));
@@ -381,12 +506,25 @@ fn el_dialogo_de_descompresion_muestra_formato_y_zonas() {
         .unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
 
-    let screen = render(&app, 110, 34);
+    let screen = render(&mut app, 110, 34);
     assert!(screen.contains("Descomprimir"));
     assert!(screen.contains("Formato: gzip (archivo único)"));
     assert!(screen.contains("No sobrescribe"));
     assert!(screen.contains("Zona 1"));
     assert!(screen.contains("Zona 2"));
+}
+
+#[test]
+fn el_dialogo_de_compresion_zip_tiene_su_rango() {
+    let (_dir, mut app) = setup(2);
+    app.panes[0].cursor = 1;
+    press(&mut app, KeyCode::Char('a'));
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+
+    let screen = render(&mut app, 120, 36);
+    assert!(screen.contains("Comprimir cola (zip)"));
+    assert!(screen.contains("Nivel de compresión: 6 (por defecto) · rango 1-9"));
+    assert!(screen.contains("Se creará: backup-"));
 }
 
 #[test]
@@ -401,10 +539,10 @@ fn el_dialogo_de_conflicto_nombra_el_destino() {
 
     let mut app = App::new(config(&left, &right)).unwrap();
     app.panes[0].cursor = 1; // uno.txt
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::F(5));
 
-    let screen = render(&app, 100, 30);
+    let screen = render(&mut app, 100, 30);
     assert!(screen.contains("Conflicto de destino"));
     assert!(screen.contains("sobrescribir"));
     assert!(screen.contains("renombrar"));

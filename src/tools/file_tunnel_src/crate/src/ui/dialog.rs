@@ -6,6 +6,10 @@
 //!
 //! Se dibujan centrados sobre las zonas, con `Clear` debajo para que no quede
 //! texto de la pantalla anterior asomando por los bordes.
+//!
+//! Las líneas con datos variables (rutas, nombres, errores) se recortan al
+//! ancho real del recuadro: si no, un nombre largo hace wrap, empuja el
+//! contenido y deja las opciones de confirmar/cancelar fuera de la pantalla.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -21,7 +25,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(dialog) = &app.dialog else {
         return;
     };
-    let (title, lines, width_cap) = content(dialog, app);
+    let (title, width_cap) = title_and_cap(dialog);
 
     let width = area
         .width
@@ -29,6 +33,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .min(width_cap)
         .max(30)
         .min(area.width);
+    let inner_width = width.saturating_sub(2) as usize;
+    let lines = body(dialog, app, inner_width);
+
     let height = (lines.len() as u16 + 2)
         .min(area.height.saturating_sub(1))
         .max(5)
@@ -44,45 +51,52 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn content(dialog: &Dialog, app: &App) -> (&'static str, Vec<Line<'static>>, u16) {
+fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
     match dialog {
-        Dialog::Help => ("Ayuda", help_lines(), 78),
-        Dialog::Mkdir { input, error } => ("Nueva carpeta", mkdir_lines(input, error), 62),
+        Dialog::Help => ("Ayuda", 78),
+        Dialog::Mkdir { .. } => ("Nueva carpeta", 62),
+        Dialog::Compress { format, .. } => (
+            match format {
+                crate::archive::Format::Zstd => "Comprimir cola (zstd)",
+                crate::archive::Format::Gzip => "Comprimir cola (gzip)",
+                crate::archive::Format::Zip => "Comprimir cola (zip)",
+            },
+            82,
+        ),
+        Dialog::ConfirmDelete { .. } => ("Confirmar borrado", 74),
+        Dialog::Decompress { .. } => ("Descomprimir", 80),
+        Dialog::ConfirmBulkDelete { .. } => ("Eliminar archivos", 78),
+        Dialog::Conflict { .. } => ("Conflicto de destino", 82),
+        Dialog::Error { .. } => ("Error", 78),
+    }
+}
+
+fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
+    match dialog {
+        Dialog::Help => help_lines(),
+        Dialog::Mkdir { input, error } => mkdir_lines(input, error, width),
         Dialog::Compress {
             format,
             input,
             focus,
+            level,
             error,
-        } => (
-            match format {
-                crate::archive::Format::Zstd => "Comprimir cola (zstd)",
-                crate::archive::Format::Gzip => "Comprimir cola (gzip)",
-            },
-            compress_lines(app, *format, input, *focus, error),
-            80,
-        ),
-        Dialog::ConfirmDelete { path, is_dir } => {
-            ("Confirmar borrado", confirm_delete_lines(path, *is_dir), 74)
-        }
-        Dialog::Decompress { path, kind } => {
-            ("Descomprimir", decompress_lines(app, path, *kind), 80)
-        }
+        } => compress_lines(app, *format, input, *focus, *level, error, width),
+        Dialog::ConfirmDelete { path, is_dir } => confirm_delete_lines(path, *is_dir, width),
+        Dialog::Decompress { path, kind } => decompress_lines(app, path, *kind, width),
         Dialog::ConfirmBulkDelete {
             items,
             files,
             bytes,
-        } => (
-            "Eliminar archivos",
-            bulk_delete_lines(*items, *files, *bytes),
-            78,
-        ),
-        Dialog::Conflict { indexes, pos } => (
-            "Conflicto de destino",
-            conflict_lines(app, indexes, *pos),
-            82,
-        ),
-        Dialog::Error { title, lines } => ("Error", error_lines(title, lines), 78),
+        } => bulk_delete_lines(*items, *files, *bytes),
+        Dialog::Conflict { indexes, pos } => conflict_lines(app, indexes, *pos, width),
+        Dialog::Error { title, lines } => error_lines(title, lines, width),
     }
+}
+
+/// Recorta con ellipsis y deja un mínimo razonable para no perder legibilidad.
+fn fit(text: &str, width: usize) -> String {
+    truncate_middle(text, width.max(8))
 }
 
 fn key_line(key: &str, description: &str) -> Line<'static> {
@@ -99,7 +113,8 @@ fn help_lines() -> Vec<Line<'static>> {
         ("→ / l", "entrar a la carpeta"),
         ("← / Backspace", "subir de carpeta"),
         ("Tab / Shift-Tab", "Zona 1 ↔ Zona 2"),
-        ("Enter", "agregar a la cola"),
+        ("a", "agregar a la cola"),
+        ("Enter", "entrar a la carpeta (archivo: nada)"),
         ("Insert", "agregar o quitar de la cola"),
         ("Del", "quitar de la cola (foco en cola)"),
         ("p", "cola: pendientes ↔ procesados"),
@@ -109,12 +124,16 @@ fn help_lines() -> Vec<Line<'static>> {
         ("F8", "eliminar archivos (panel o cola pendiente)"),
         ("Ctrl-h", "mostrar u ocultar archivos ocultos"),
         ("o", "ir a la cola · maximizar / restaurar"),
+        ("s", "buscar/filtrar · ./ + Esc cancela"),
+        ("S", "búsqueda profunda · ./ + Esc cancela"),
         ("z", "maximizar / restaurar (atributos extra en paneles)"),
         ("Ctrl-z", "comprimir la cola en .tar.zst"),
         ("Ctrl-g", "comprimir la cola en .tar.gz"),
+        ("Ctrl-i / Ctrl-p", "comprimir la cola en .zip"),
         ("Ctrl-d", "descomprimir el archivo bajo el cursor"),
         ("h / F1", "esta ayuda"),
-        ("Esc", "cancelar transferencia · salir de la cola"),
+        ("Esc", "sale de la búsqueda · cancelar · salir de la cola"),
+        ("Q", "salir dejando la carpeta para cd"),
         ("F10 / q", "salir"),
     ];
     let mut lines = vec![Line::from("")];
@@ -133,18 +152,24 @@ fn help_lines() -> Vec<Line<'static>> {
     lines
 }
 
-fn mkdir_lines(input: &str, error: &Option<String>) -> Vec<Line<'static>> {
+fn mkdir_lines(input: &str, error: &Option<String>, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from("Nombre de la carpeta nueva:"),
         Line::from(""),
         Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!("{input}▏")),
+            Span::raw(format!(
+                "{}▏",
+                fit(&sanitize(input), width.saturating_sub(2))
+            )),
         ]),
         Line::from(""),
     ];
     if let Some(error) = error {
-        lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+        lines.push(Line::styled(
+            fit(&sanitize(error), width),
+            Style::default().fg(Color::Red),
+        ));
     }
     lines.push(Line::styled(
         "Enter crea · Esc cancela",
@@ -153,12 +178,15 @@ fn mkdir_lines(input: &str, error: &Option<String>) -> Vec<Line<'static>> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compress_lines(
     app: &App,
     format: crate::archive::Format,
     input: &str,
     focus: CompressFocus,
+    level: i32,
     error: &Option<String>,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let final_name = crate::archive::output_name(input, format);
     let mut lines = vec![
@@ -187,12 +215,43 @@ fn compress_lines(
             },
             name_style,
         ),
-        Span::styled(format!("{}{cursor}", sanitize(input)), name_style),
+        Span::styled(
+            format!("{}{cursor}", fit(&sanitize(input), width.saturating_sub(3))),
+            name_style,
+        ),
     ]));
     lines.push(Line::styled(
-        format!("Se creará: {final_name}"),
+        fit(&format!("Se creará: {final_name}"), width),
         Style::default().fg(Color::DarkGray),
     ));
+    lines.push(Line::from(""));
+
+    let level_style = if focus == CompressFocus::Level {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let marker = if level == format.default_level() {
+        " (por defecto)"
+    } else {
+        ""
+    };
+    lines.push(Line::styled(
+        format!(
+            "Nivel de compresión: {level}{marker} · rango {}-{}",
+            format.min_level(),
+            format.max_level()
+        ),
+        level_style,
+    ));
+    if focus == CompressFocus::Level {
+        lines.push(Line::styled(
+            "←/→ ajusta el nivel",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
     lines.push(Line::from(""));
 
     let zone_style = if focus == CompressFocus::Zone {
@@ -213,8 +272,9 @@ fn compress_lines(
         ),
         zone_style,
     ));
+    let path_width = width.saturating_sub(12).min(48);
     for (index, pane) in app.panes.iter().enumerate() {
-        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), 48);
+        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), path_width);
         lines.push(Line::from(vec![
             Span::styled(format!(" [{}] ", index + 1), zone_style),
             Span::styled(format!("{:<7}", pane.zone.title()), zone_style),
@@ -225,12 +285,15 @@ fn compress_lines(
 
     if let Some(error) = error {
         lines.push(Line::styled(
-            sanitize(error),
+            fit(&sanitize(error), width),
             Style::default().fg(Color::Red),
         ));
     } else {
         lines.push(Line::styled(
-            "Enter cambia de campo · 1/2 elige la zona · Esc cancela",
+            fit(
+                "Enter cambia de campo · ←/→ nivel · 1/2 zona · Esc cancela",
+                width,
+            ),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -267,11 +330,12 @@ fn decompress_lines(
     app: &App,
     path: &std::path::Path,
     kind: crate::archive::Kind,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!(
-            "Archivo: {}",
-            sanitize(&path.display().to_string())
+        Line::from(fit(
+            &format!("Archivo: {}", sanitize(&path.display().to_string())),
+            width,
         )),
         Line::styled(
             format!("Formato: {}", kind.describe()),
@@ -285,8 +349,9 @@ fn decompress_lines(
         Line::styled("Destino:", Style::default().fg(Color::Cyan)),
     ];
 
+    let path_width = width.saturating_sub(12).min(48);
     for (index, pane) in app.panes.iter().enumerate() {
-        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), 48);
+        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), path_width);
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" [{}] ", index + 1),
@@ -309,9 +374,9 @@ fn decompress_lines(
     lines
 }
 
-fn confirm_delete_lines(path: &std::path::Path, is_dir: bool) -> Vec<Line<'static>> {
+fn confirm_delete_lines(path: &std::path::Path, is_dir: bool, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(sanitize(&path.display().to_string())),
+        Line::from(fit(&sanitize(&path.display().to_string()), width)),
         Line::from(""),
     ];
     if is_dir {
@@ -330,18 +395,21 @@ fn confirm_delete_lines(path: &std::path::Path, is_dir: bool) -> Vec<Line<'stati
     lines
 }
 
-fn conflict_lines(app: &App, indexes: &[usize], pos: usize) -> Vec<Line<'static>> {
+fn conflict_lines(app: &App, indexes: &[usize], pos: usize, width: usize) -> Vec<Line<'static>> {
     let index = indexes[pos];
     let total = indexes.len();
     let mut lines = vec![Line::from("El destino ya existe:"), Line::from("")];
 
     if let Some(item) = app.queue.get(index) {
         lines.push(Line::styled(
-            sanitize(&item.target.display().to_string()),
+            fit(&sanitize(&item.target.display().to_string()), width),
             Style::default().fg(Color::Yellow),
         ));
         lines.push(Line::from(""));
-        lines.push(Line::from(format!("Origen:  {}", item.source.display())));
+        lines.push(Line::from(fit(
+            &format!("Origen:  {}", sanitize(&item.source.display().to_string())),
+            width,
+        )));
         lines.push(Line::from(format!(
             "Tamaño:  {} · {} archivo(s)",
             format_bytes(item.size),
@@ -374,12 +442,16 @@ fn conflict_lines(app: &App, indexes: &[usize], pos: usize) -> Vec<Line<'static>
     lines
 }
 
-fn error_lines(title: &str, lines: &[String]) -> Vec<Line<'static>> {
+fn error_lines(title: &str, lines: &[String], width: usize) -> Vec<Line<'static>> {
     let mut out = vec![Line::styled(
         title.to_string(),
         Style::default().add_modifier(Modifier::BOLD),
     )];
     out.push(Line::from(""));
-    out.extend(lines.iter().map(|line| Line::from(sanitize(line))));
+    out.extend(
+        lines
+            .iter()
+            .map(|line| Line::from(fit(&sanitize(line), width))),
+    );
     out
 }

@@ -157,7 +157,7 @@ pub fn zone_block(title: Line<'static>, is_active: bool) -> Block<'static> {
         .title(title)
 }
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_too_small(frame, area);
@@ -166,22 +166,34 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let zones = layout_zones(area, app.visible_count(), app.maximized);
     header::render(frame, zones.header, app);
+    let left_indices = app.pane_indices(0);
+    let right_indices = app.pane_indices(1);
+    let left_focus = app.focus == Focus::Left;
+    let left_max = app.is_maximized(Focus::Left);
+    let left_searching = app.search_target() == Some(Focus::Left);
+    let right_focus = app.focus == Focus::Right;
+    let right_max = app.is_maximized(Focus::Right);
+    let right_searching = app.search_target() == Some(Focus::Right);
     if matches!(app.maximized, None | Some(Focus::Left)) {
         pane::render(
             frame,
             zones.left,
-            &app.panes[0],
-            app.focus == Focus::Left,
-            app.is_maximized(Focus::Left),
+            &mut app.panes[0],
+            &left_indices,
+            left_focus,
+            left_max,
+            left_searching,
         );
     }
     if matches!(app.maximized, None | Some(Focus::Right)) {
         pane::render(
             frame,
             zones.right,
-            &app.panes[1],
-            app.focus == Focus::Right,
-            app.is_maximized(Focus::Right),
+            &mut app.panes[1],
+            &right_indices,
+            right_focus,
+            right_max,
+            right_searching,
         );
     }
     if !matches!(app.maximized, Some(Focus::Left) | Some(Focus::Right)) {

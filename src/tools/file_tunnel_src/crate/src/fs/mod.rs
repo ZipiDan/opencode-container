@@ -25,6 +25,8 @@ use crate::format::sanitize;
 pub enum EntryKind {
     /// Fila sintética `../` que agrega el panel; nunca sale de `read_dir`.
     Parent,
+    /// Fila `./` durante una búsqueda: Esc sale sin moverse.
+    SearchCancel,
     Dir,
     File,
     Symlink,
@@ -47,6 +49,8 @@ pub struct Entry {
     pub group: Option<String>,
     /// Destino del enlace, sólo para symlinks.
     pub link_target: Option<String>,
+    /// Subcarpeta relativa donde vive el resultado (sólo búsqueda profunda).
+    pub hint: Option<String>,
 }
 
 /// Lista una carpeta ordenada: primero carpetas, después archivos, symlinks y
@@ -126,6 +130,7 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             owner,
             group,
             link_target,
+            hint: None,
         });
     }
 
@@ -143,8 +148,8 @@ pub fn format_permissions(mode: u32, kind: EntryKind) -> String {
         EntryKind::Dir => 'd',
         EntryKind::Symlink => 'l',
         EntryKind::File => '-',
-        // La fila `..` también es una carpeta, aunque no tenga metadatos.
-        EntryKind::Parent => 'd',
+        // Filas sintéticas de navegación.
+        EntryKind::Parent | EntryKind::SearchCancel => 'd',
         EntryKind::Other => '?',
     };
     let mut out = String::with_capacity(10);
@@ -175,6 +180,7 @@ pub fn format_permissions(mode: u32, kind: EntryKind) -> String {
 fn kind_rank(kind: EntryKind) -> u8 {
     match kind {
         EntryKind::Parent => 0,
+        EntryKind::SearchCancel => 0,
         EntryKind::Dir => 1,
         EntryKind::File => 2,
         EntryKind::Symlink => 3,

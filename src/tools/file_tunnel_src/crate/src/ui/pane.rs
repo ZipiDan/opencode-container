@@ -14,12 +14,13 @@
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Cell, Row, Table, TableState};
+use ratatui::widgets::{Cell, Row, Table};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::{zone_block, zone_title};
 use crate::app::Pane;
-use crate::format::format_bytes;
+use crate::format::{format_bytes, relative_hint};
 use crate::fs::{Entry, EntryKind};
 
 const COMPACT_WIDTH: u16 = 46;
@@ -30,15 +31,29 @@ const FULL_DATE_WIDTH: u16 = 19;
 const PERM_WIDTH: u16 = 10;
 const OWNER_WIDTH: u16 = 22;
 
-pub fn render(frame: &mut Frame, area: Rect, pane: &Pane, is_active: bool, maximized: bool) {
-    let title = if maximized {
-        format!(
-            " {} · {} · [z] restaurar ",
-            pane.zone.title(),
-            pane.item_count()
-        )
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &mut Pane,
+    indices: &[usize],
+    is_active: bool,
+    maximized: bool,
+    searching: bool,
+) {
+    let count = if searching {
+        let total = pane
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .count();
+        format!("{} de {}", indices.len(), total)
     } else {
-        format!(" {} · {} ", pane.zone.title(), pane.item_count())
+        pane.item_count().to_string()
+    };
+    let title = if maximized {
+        format!(" {} · {} · [z] restaurar ", pane.zone.title(), count)
+    } else {
+        format!(" {} · {} ", pane.zone.title(), count)
     };
     let block = zone_block(zone_title(title, is_active), is_active);
     let inner = block.inner(area);
@@ -47,23 +62,45 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &Pane, is_active: bool, maxim
     let compact = inner.width < COMPACT_WIDTH;
     let wide = maximized && inner.width >= WIDE_WIDTH;
 
-    let rows: Vec<Row> = pane
-        .entries
+    // Al maximizar sobra ancho: el dueño:grupo se adapta al nombre más largo
+    // (hasta 36) y el nombre conserva el resto.
+    let owner_width = if wide {
+        indices
+            .iter()
+            .map(|&index| owner_group_text(&pane.entries[index]).chars().count() as u16)
+            .max()
+            .unwrap_or(0)
+            .clamp(OWNER_WIDTH, 36)
+    } else {
+        OWNER_WIDTH
+    };
+    let name_width = if wide {
+        inner
+            .width
+            .saturating_sub(PERM_WIDTH + owner_width + SIZE_WIDTH + FULL_DATE_WIDTH + 4)
+    } else if compact {
+        inner.width
+    } else {
+        inner.width.saturating_sub(SIZE_WIDTH + DATE_WIDTH + 2)
+    };
+
+    let rows: Vec<Row> = indices
         .iter()
+        .map(|&index| &pane.entries[index])
         .map(|entry| {
             if wide {
                 Row::new(vec![
-                    name_cell(entry, true),
+                    name_cell(entry, true, name_width),
                     permission_cell(entry),
                     owner_cell(entry),
                     size_cell(entry),
                     full_date_cell(entry),
                 ])
             } else if compact {
-                Row::new(vec![name_cell(entry, false)])
+                Row::new(vec![name_cell(entry, false, name_width)])
             } else {
                 Row::new(vec![
-                    name_cell(entry, false),
+                    name_cell(entry, false, name_width),
                     size_cell(entry),
                     date_cell(entry),
                 ])
@@ -75,7 +112,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &Pane, is_active: bool, maxim
         vec![
             Constraint::Fill(1),
             Constraint::Length(PERM_WIDTH),
-            Constraint::Length(OWNER_WIDTH),
+            Constraint::Length(owner_width),
             Constraint::Length(SIZE_WIDTH),
             Constraint::Length(FULL_DATE_WIDTH),
         ]
@@ -89,12 +126,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &Pane, is_active: bool, maxim
         ]
     };
 
-    let selected = if pane.entries.is_empty() {
-        None
-    } else {
-        Some(pane.cursor)
-    };
-    let mut state = TableState::default().with_selected(selected);
+    let selected = indices.iter().position(|&index| index == pane.cursor);
+    pane.state.select(selected);
 
     let mut table = Table::new(rows, widths)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -109,12 +142,18 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &Pane, is_active: bool, maxim
         );
     }
 
-    frame.render_stateful_widget(table, inner, &mut state);
+    frame.render_stateful_widget(table, inner, &mut pane.state);
 }
 
-fn name_cell(entry: &Entry, show_target: bool) -> Cell<'static> {
+fn name_cell(entry: &Entry, show_target: bool, name_width: u16) -> Cell<'static> {
     let (label, style) = match entry.kind {
         EntryKind::Parent => ("../".to_string(), Style::default().fg(Color::Yellow)),
+        EntryKind::SearchCancel => (
+            "./".to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
         EntryKind::Dir => (
             format!("{}/", entry.name),
             Style::default()
@@ -132,14 +171,21 @@ fn name_cell(entry: &Entry, show_target: bool) -> Cell<'static> {
         ),
     };
 
+    let mut used = UnicodeWidthStr::width(label.as_str());
     let mut spans = vec![Span::styled(label, style)];
     if show_target {
         if let Some(target) = &entry.link_target {
-            spans.push(Span::styled(
-                format!(" → {target}"),
-                Style::default().fg(Color::DarkGray),
-            ));
+            let text = format!(" → {target}");
+            used += UnicodeWidthStr::width(text.as_str());
+            spans.push(Span::styled(text, Style::default().fg(Color::DarkGray)));
         }
+    }
+    if let Some(hint) = &entry.hint {
+        let cap = (name_width as usize).saturating_sub(used + 3).max(8);
+        spans.push(Span::styled(
+            format!(" ({})", relative_hint(hint, cap)),
+            Style::default().fg(Color::DarkGray),
+        ));
     }
     Cell::from(Text::from(Line::from(spans)))
 }
@@ -149,13 +195,16 @@ fn permission_cell(entry: &Entry) -> Cell<'static> {
         .style(Style::default().fg(Color::Gray))
 }
 
-fn owner_cell(entry: &Entry) -> Cell<'static> {
-    let text = match (&entry.owner, &entry.group) {
+fn owner_group_text(entry: &Entry) -> String {
+    match (&entry.owner, &entry.group) {
         (Some(owner), Some(group)) => format!("{owner}:{group}"),
         (Some(owner), None) => owner.clone(),
         _ => String::new(),
-    };
-    Cell::from(text).style(Style::default().fg(Color::Gray))
+    }
+}
+
+fn owner_cell(entry: &Entry) -> Cell<'static> {
+    Cell::from(owner_group_text(entry)).style(Style::default().fg(Color::Gray))
 }
 
 fn size_cell(entry: &Entry) -> Cell<'static> {

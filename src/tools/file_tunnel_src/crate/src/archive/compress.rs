@@ -13,7 +13,8 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,13 +28,11 @@ use crate::fs as vfs;
 const BUFFER: usize = 1024 * 1024;
 const EMIT_BYTES: u64 = 1024 * 1024;
 const EMIT_INTERVAL: Duration = Duration::from_millis(150);
-const ZSTD_LEVEL: i32 = 6;
-const GZIP_LEVEL: u32 = 6;
-
 pub struct Job {
     pub sources: Vec<PathBuf>,
     pub output: PathBuf,
     pub format: Format,
+    pub level: i32,
 }
 
 #[derive(Debug)]
@@ -107,7 +106,14 @@ fn run(job: Job, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
         });
     let _ = tx.send(Event::Started { total_bytes, files });
 
-    match build(&job.sources, &job.output, job.format, &tx, &cancel) {
+    match build(
+        &job.sources,
+        &job.output,
+        job.format,
+        job.level,
+        &tx,
+        &cancel,
+    ) {
         Ok(summary) => {
             let _ = tx.send(Event::Finished {
                 result: Ok(summary),
@@ -128,6 +134,7 @@ fn build(
     sources: &[PathBuf],
     output: &Path,
     format: Format,
+    level: i32,
     tx: &Sender<Event>,
     cancel: &AtomicBool,
 ) -> Result<Summary, String> {
@@ -135,7 +142,10 @@ fn build(
         return Err(CANCELLED.to_string());
     }
     let (temp, file) = create_temp(output)?;
-    let result = write_archive(sources, &temp, file, format, tx, cancel);
+    let result = match format {
+        Format::Zip => write_zip(sources, &temp, file, level, tx, cancel),
+        _ => write_archive(sources, &temp, file, format, level, tx, cancel),
+    };
     match result {
         Ok(mut summary) => {
             fs::rename(&temp, output)
@@ -150,11 +160,13 @@ fn build(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_archive(
     sources: &[PathBuf],
     temp: &Path,
     file: File,
     format: Format,
+    level: i32,
     tx: &Sender<Event>,
     cancel: &AtomicBool,
 ) -> Result<Summary, String> {
@@ -162,13 +174,15 @@ fn write_archive(
     let mut emitter = Emitter::new(tx);
     let mut bytes_in = 0u64;
 
+    let level = format.clamp_level(level);
     let encoder = match format {
+        Format::Zip => unreachable!("ZIP se escribe con write_zip"),
         Format::Zstd => Compressor::Zstd(
-            zstd::Encoder::new(&mut writer, ZSTD_LEVEL).map_err(|err| format!("zstd: {err}"))?,
+            zstd::Encoder::new(&mut writer, level).map_err(|err| format!("zstd: {err}"))?,
         ),
         Format::Gzip => Compressor::Gzip(flate2::write::GzEncoder::new(
             &mut writer,
-            flate2::Compression::new(GZIP_LEVEL),
+            flate2::Compression::new(level as u32),
         )),
     };
     let mut tar = tar::Builder::new(encoder);
@@ -258,6 +272,151 @@ fn add_path<W: Write>(
     // fifos, sockets y dispositivos no entran al archivo.
     emitter.file_done();
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_zip(
+    sources: &[PathBuf],
+    temp: &Path,
+    file: File,
+    level: i32,
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+) -> Result<Summary, String> {
+    let level = Format::Zip.clamp_level(level);
+    let mut writer = zip::ZipWriter::new(BufWriter::with_capacity(BUFFER, file));
+    let mut emitter = Emitter::new(tx);
+    let mut bytes_in = 0u64;
+    let mut used_names = HashSet::new();
+
+    for source in sources {
+        let base = unique_top_name(source, &mut used_names);
+        add_zip_path(
+            &mut writer,
+            source,
+            Path::new(&base),
+            level,
+            &mut emitter,
+            &mut bytes_in,
+            cancel,
+        )?;
+    }
+    emitter.flush();
+
+    let mut writer = writer.finish().map_err(|err| format!("zip: {err}"))?;
+    writer.flush().map_err(|err| format!("zip: {err}"))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|err| format!("no se pudo sincronizar {temp:?}: {err}"))?;
+
+    Ok(Summary {
+        bytes_in,
+        files: emitter.files_done,
+        bytes_out: 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_zip_path<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    source: &Path,
+    name: &Path,
+    level: i32,
+    emitter: &mut Emitter<'_>,
+    bytes_in: &mut u64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED.to_string());
+    }
+    let meta = fs::symlink_metadata(source)
+        .map_err(|err| format!("no se pudo leer {}: {err}", source.display()))?;
+    let file_type = meta.file_type();
+
+    if file_type.is_dir() {
+        writer
+            .add_directory(zip_name(name), zip_options(&meta, level))
+            .map_err(|err| format!("zip (carpeta {}): {err}", name.display()))?;
+        let entries = fs::read_dir(source)
+            .map_err(|err| format!("no se pudo listar {}: {err}", source.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|err| format!("no se pudo leer {}: {err}", source.display()))?;
+            add_zip_path(
+                writer,
+                &entry.path(),
+                &name.join(entry.file_name()),
+                level,
+                emitter,
+                bytes_in,
+                cancel,
+            )?;
+        }
+        return Ok(());
+    }
+
+    emitter.set_current(source);
+
+    if file_type.is_symlink() {
+        let target = fs::read_link(source)
+            .map_err(|err| format!("no se pudo leer el enlace {}: {err}", source.display()))?;
+        writer
+            .add_symlink(
+                zip_name(name),
+                target.to_string_lossy(),
+                zip_options(&meta, level),
+            )
+            .map_err(|err| format!("zip (enlace {}): {err}", name.display()))?;
+        emitter.file_done();
+        return Ok(());
+    }
+
+    if file_type.is_file() {
+        writer
+            .start_file(zip_name(name), zip_options(&meta, level))
+            .map_err(|err| format!("zip ({}): {err}", source.display()))?;
+        let file = File::open(source)
+            .map_err(|err| format!("no se pudo abrir {}: {err}", source.display()))?;
+        {
+            let mut reader = ProgressReader {
+                inner: file,
+                cancel,
+                on_read: &mut |delta| emitter.add(delta),
+            };
+            io::copy(&mut reader, writer)
+                .map_err(|err| format!("zip ({}): {err}", source.display()))?;
+        }
+        *bytes_in += meta.len();
+        emitter.file_done();
+        return Ok(());
+    }
+
+    // fifos, sockets y dispositivos no entran al ZIP.
+    emitter.file_done();
+    Ok(())
+}
+
+fn zip_name(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn zip_options(meta: &Metadata, level: i32) -> zip::write::SimpleFileOptions {
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(level as i64))
+        .unix_permissions(meta.mode() & 0o7777);
+    if let Ok(modified) = meta.modified() {
+        if let Some(datetime) = zip_datetime(modified) {
+            options = options.last_modified_time(datetime);
+        }
+    }
+    options
+}
+
+fn zip_datetime(time: SystemTime) -> Option<zip::DateTime> {
+    let (year, month, day, hour, minute, second) = vfs::time::to_local_parts(time)?;
+    zip::DateTime::from_date_and_time(year, month, day, hour, minute, second).ok()
 }
 
 fn append_directory<W: Write>(
@@ -479,6 +638,7 @@ mod tests {
             sources: vec![file, sub, dir.path().join("enlace")],
             output: output.clone(),
             format: Format::Zstd,
+            level: Format::Zstd.default_level(),
         }));
 
         let finished = events
@@ -525,6 +685,7 @@ mod tests {
             sources: vec![source],
             output: output.clone(),
             format: Format::Gzip,
+            level: Format::Gzip.default_level(),
         }));
         let summary = events
             .iter()
@@ -552,6 +713,59 @@ mod tests {
     }
 
     #[test]
+    fn comprime_en_zip_y_se_puede_leer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("uno.txt");
+        std::fs::write(&file, b"contenido").unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("dos.txt"), b"dos").unwrap();
+        std::os::unix::fs::symlink("uno.txt", dir.path().join("enlace")).unwrap();
+
+        let output = dir.path().join("paquete.zip");
+        let events = collect(spawn(Job {
+            sources: vec![file, sub, dir.path().join("enlace")],
+            output: output.clone(),
+            format: Format::Zip,
+            level: 6,
+        }));
+        let summary = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Finished {
+                    result: Ok(summary),
+                    cancelled: false,
+                } => Some(summary),
+                _ => None,
+            })
+            .expect("zip falló");
+        assert_eq!(summary.files, 3);
+        assert!(summary.bytes_out > 0);
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        let mut nombres = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().to_string();
+            if entry.is_symlink() {
+                let mut target = String::new();
+                entry.read_to_string(&mut target).unwrap();
+                nombres.push(format!("{name} -> {target}"));
+            } else if entry.is_dir() {
+                nombres.push(name);
+            } else {
+                let mut content = String::new();
+                entry.read_to_string(&mut content).unwrap();
+                nombres.push(format!("{name}={content}"));
+            }
+        }
+        assert!(nombres.iter().any(|n| n == "uno.txt=contenido"));
+        assert!(nombres.iter().any(|n| n == "sub/"));
+        assert!(nombres.iter().any(|n| n == "sub/dos.txt=dos"));
+        assert!(nombres.iter().any(|n| n == "enlace -> uno.txt"));
+    }
+
+    #[test]
     fn dos_origenes_con_el_mismo_nombre_no_se_pisan() {
         let dir = tempfile::tempdir().unwrap();
         let uno = dir.path().join("a");
@@ -566,6 +780,7 @@ mod tests {
             sources: vec![uno.join("nota.txt"), dos.join("nota.txt")],
             output,
             format: Format::Zstd,
+            level: Format::Zstd.default_level(),
         }));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -582,7 +797,14 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let cancel = AtomicBool::new(true);
 
-        let result = build(&[source], &output, Format::Zstd, &tx, &cancel);
+        let result = build(
+            &[source],
+            &output,
+            Format::Zstd,
+            Format::Zstd.default_level(),
+            &tx,
+            &cancel,
+        );
         assert_eq!(result.unwrap_err(), CANCELLED);
         assert!(!output.exists());
         let temporales: Vec<_> = std::fs::read_dir(dir.path())

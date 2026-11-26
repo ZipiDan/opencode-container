@@ -23,6 +23,8 @@ pub struct Domain {
     pub state_dir: &'static str,
     /// Nombre corto para mensajes de operador.
     pub app: &'static str,
+    /// Versión del protocolo local del agent (socket Unix, no el cable Noise).
+    pub agent_version: u8,
 }
 
 pub const ROSH: Domain = Domain {
@@ -31,6 +33,7 @@ pub const ROSH: Domain = Domain {
     resume_info: b"rosh_tunnel/resume/v1",
     state_dir: "rosh_tunnel",
     app: "rosh_tunnel",
+    agent_version: 1,
 };
 
 pub const PORT: Domain = Domain {
@@ -39,6 +42,7 @@ pub const PORT: Domain = Domain {
     resume_info: b"port_tunnel/resume/v1",
     state_dir: "port_tunnel",
     app: "port_tunnel",
+    agent_version: 1,
 };
 
 #[cfg(test)]

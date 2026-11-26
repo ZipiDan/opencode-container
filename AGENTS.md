@@ -231,8 +231,12 @@ cada comando es un proceso nuevo (jaula nueva, sin estado). `--bind <ip|red>`
 declara el **origen autorizado** (no la dirección local): de ahí se deriva dónde
 escuchar y el filtro de peer se aplica tras `accept()`. `--lrosh-<flag>[=valor]`
 y `--` reenvían flags a `landlock_rosh` sin espejar su catálogo; `--lrosh-c` se
-rechaza. El cliente guarda el ticket en `$XDG_STATE_HOME/rosh_tunnel/` y devuelve
-el exit code remoto. `--download`/`--upload` son azúcar sobre `cat` bajo la jaula
+rechaza. La credencial no toca el disco: el **agent** (`--agent`, mismo modelo que
+`port_tunnel`) hace el handshake una vez, guarda el ticket en RAM y atiende a los
+clientes efímeros por un socket Unix (`--agent-socket` > `$ROSH_TUNNEL_AGENT` >
+`$XDG_RUNTIME_DIR/rosh_tunnel/<endpoint>.sock`); el cliente devuelve el exit code
+remoto. El plumbing del agent (socket, permisos, saludo, `CredencialRam` y relay
+de tramas) vive en `tunnel_core::agent` y lo comparten los dos binarios. `--download`/`--upload` son azúcar sobre `cat` bajo la jaula
 (quoting POSIX, `.part` + rename, progreso sólo en TTY): no hay protocolo de
 archivos ni port-forward. La compresión por trama (zstd con decoder `ruzstd`) vive
 en el `Channel`, con techo `--compress-max-level`. `LANDLOCK_CLIENT_ID` es el

@@ -44,21 +44,6 @@ const POLL: Duration = Duration::from_millis(20);
 /// nieto dejó el pipe abierto.
 const DRAIN_MAX: Duration = Duration::from_secs(2);
 
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_sig: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-fn install_signals() {
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        // Un cliente que se va no debe matar al server con SIGPIPE.
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-}
-
 struct Shared {
     auth: AuthState,
     limits: HandshakeLimiter,
@@ -189,7 +174,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
 
     imprimir_banner(&listen, &cfg, &token_texto);
 
-    install_signals();
+
     let shared = Arc::new(Shared {
         auth: AuthState::new(token, cfg.session_lifetime, ROSH.resume_info),
         limits: HandshakeLimiter::default(),
@@ -225,7 +210,7 @@ fn accept_loop(
 ) -> i32 {
     let inicio = Instant::now();
     loop {
-        if STOP.load(Ordering::SeqCst) {
+        if crate::stop_requested() {
             shared.log.say("interrumpido");
             // Espera acotada a que los hilos de conexión maten sus comandos:
             // salir de golpe los dejaba huérfanos (carrera con el exit).
@@ -376,7 +361,7 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
             }
             Err(e) => return Err(e),
         }
-        if STOP.load(Ordering::SeqCst) {
+        if crate::stop_requested() {
             shared.log.event(Event::Close {
                 client: client.clone(),
                 motivo: "stop",
@@ -544,7 +529,7 @@ fn run_command(
                 break;
             }
         }
-        if STOP.load(Ordering::SeqCst) {
+        if crate::stop_requested() {
             falla = Some("interrumpido".to_string());
             break;
         }

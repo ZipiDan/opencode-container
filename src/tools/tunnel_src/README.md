@@ -72,15 +72,18 @@ Ctrl+C para cortar.
 En el otro extremo:
 
 ```bash
-# primera vez: entrega el token y guarda la identidad de sesión (ticket)
-rosh_tunnel --client --endpoint 10.1.2.14:4599 --token-file ./token -- "df -h"
+# el agent hace el handshake una vez con el token y se queda con la credencial
+rosh_tunnel --agent --endpoint 10.1.2.14:4599 --token-file ./token
+export ROSH_TUNNEL_AGENT=/run/user/1000/rosh_tunnel/10.1.2.14_4599.sock
 
-# siguientes: sólo el ticket, sin token
+# cada comando es un proceso nuevo que habla con el agent por su socket
+rosh_tunnel --client --endpoint 10.1.2.14:4599 -- "df -h"
 rosh_tunnel --client --endpoint 10.1.2.14:4599 -- "gluster volume status"
 ```
 
 El cliente devuelve **el exit code del comando remoto** y separa stdout de
-stderr, así que se puede usar en scripts sin ceremonia.
+stderr, así que se puede usar en scripts sin ceremonia. La credencial **no se
+escribe a disco**: vive en la RAM del agent (ver *Tickets*).
 
 ---
 
@@ -218,10 +221,13 @@ ancho de banda.
   copia entra mientras el server viva. `--session-lifetime` (default 1 h en
   `rosh_tunnel`, `0` en `port_tunnel`) pone el corte; la revocación real es
   cortar el server.
-- Del lado cliente se guardan en `$XDG_STATE_HOME/rosh_tunnel/<endpoint>.ticket`
-  con modo `0600` y escritura atómica (`tmp` + `rename`). Sin archivo no habría
-  reanudación, porque cada comando es un proceso nuevo.
-- `--forget` borra el ticket local.
+- **No hay archivo de ticket**: cada comando es un proceso nuevo, así que la
+  credencial la guarda el **agent** (`--agent`) en RAM y la entrega a cada
+  cliente efímero por un socket Unix (`--agent-socket` > `$ROSH_TUNNEL_AGENT` >
+  `$XDG_RUNTIME_DIR/rosh_tunnel/<endpoint>.sock`, `0700` el directorio y `0600`
+  el socket, `SO_PEERCRED` y saludo `RSTA`+versión+endpoint). Un `.ticket`
+  robado no existe; el precio es que si el agent muere hay que reiniciar el
+  server para un token nuevo.
 
 ---
 
@@ -240,7 +246,7 @@ ancho de banda.
 | `--landlock-path <ruta>` | Binario a ejecutar (default: `PATH` y `/usr/local/bin/landlock_rosh`) |
 | `--no-probe` | Omite el pre-flight |
 | `--show-commands` / `--no-show-commands` | Muestra / oculta el `$ comando` en consola (default: muestra) |
-| `--session-lifetime <seg>` | Vida absoluta de un ticket (default `3600`; `0` = sin límite) |
+| `--session-lifetime <seg>` | Vida absoluta de un ticket (default `0` = sin límite) |
 | `--env <VAR[,VAR]>` | Variables del entorno del server que **sí** viajan al comando |
 | `--env-all` | Hereda todo el entorno (avisa en pantalla: filtra credenciales) |
 | `--no-log` | Alias de `--quiet`: calla la consola del túnel (no toca `--log`) |
@@ -267,17 +273,27 @@ real (en TCP no se puede falsear sin completar el handshake).
 |---|---|
 | `--endpoint <host:puerto>` | Servidor (default de puerto: `4599`) |
 | `--token <txt>` / `--token-file <ruta>` | Token base32 de 32 bytes |
-| `--state <ruta>` | Dónde guardar el ticket |
+| `--agent-socket <ruta>` | Socket del agent (default: `$ROSH_TUNNEL_AGENT` o la ruta derivada) |
 | `--stdin` | Envía el stdin local al comando remoto |
 | `--download <remoto> [local]` | Baja un archivo (`cat` remoto). `local` por defecto: el basename |
 | `--upload <local> <remoto>` | Sube un archivo; el server necesita `--lrosh-rwdir` sobre el destino |
 | `--force` | Pisa el destino local de `--download` |
 | `--compress-max-level <n>` | Techo de compresión del stdin (default 9; `0` = nunca) |
-| `--forget` | Borra el ticket y sale |
 | `--no-log` / `--quiet` | Calla el log del cliente (que de por sí va sólo a archivo) |
 
-Si hay ticket **y** token, el cliente intenta primero el ticket y cae al token si
-el ticket ya no vale (por ejemplo, el server se reinició).
+### Agent
+
+| Flag | Efecto |
+|---|---|
+| `--endpoint <host:puerto>` | Servidor al que se conecta |
+| `--token <txt>` / `--token-file <ruta>` | Token de un solo uso, sólo la primera vez |
+| `--agent-socket <ruta>` | Socket local (default: `$ROSH_TUNNEL_AGENT` o `$XDG_RUNTIME_DIR/rosh_tunnel/<endpoint>.sock`) |
+| `--timeout <seg>` | Espera máxima por comando (default: sin límite) |
+
+El agent hace el handshake **antes** de aceptar pedidos: si el token ya no sirve,
+el operador se entera al arrancar. Cada pedido abre su propia conexión al server y
+los handshakes se serializan, así el paralelismo es real y la credencial tiene un
+solo dueño.
 
 ### Transferencia de archivos
 

@@ -29,7 +29,7 @@ pub const MODE_TOKEN: u8 = 1;
 pub const MODE_RESUME: u8 = 2;
 
 /// Prefijo de 4 bytes con el largo del mensaje Noise en el socket.
-const LEN_PREFIX: usize = 4;
+pub const LEN_PREFIX: usize = 4;
 
 /// Tamaño de bloque de E/S: lo que mueve cada viaje de los pumps (lectura del
 /// hijo, stdin del cliente, lectura del socket). Coincide con la ventana de
@@ -725,6 +725,14 @@ mod tests {
                 TestFrame::RawZ(d) => Ok(TestFrame::Raw(crate::compress::decode(&d)?)),
                 otro => Ok(otro),
             }
+        }
+
+        fn welcome(_client_id: [u8; 16], _secret: [u8; 32]) -> Self {
+            TestFrame::Raw(Vec::new())
+        }
+
+        fn como_welcome(&self) -> Option<([u8; 16], [u8; 32])> {
+            None
         }
     }
 

@@ -27,7 +27,6 @@ use tunnel_core::proc::{self, EnvPolicy, SlotGuard};
 use crate::cli::{Mode, ServerConfig};
 use crate::exec_mode::ExecConfig;
 use crate::relay::{self, PortRelay, Role};
-use crate::sesion;
 use crate::wire::Frame;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -237,7 +236,7 @@ fn accept_loop(
             return 130;
         }
 
-        if !sesion::esperar_conexion(listener.as_raw_fd(), ESPERA_ACCEPT) {
+        if !tunnel_core::agent::esperar_conexion(listener.as_raw_fd(), ESPERA_ACCEPT) {
             continue;
         }
         match listener.accept() {

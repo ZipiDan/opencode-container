@@ -37,4 +37,13 @@ pub trait Wire: Sized {
     fn with_compressed(&self, payload: Vec<u8>) -> Result<Self, String>;
     /// Descomprime la trama si su tipo lo indica.
     fn decompress(self) -> Result<Self, String>;
+    /// Trama de bienvenida con la identidad de sesión (la emite el server).
+    fn welcome(client_id: [u8; 16], secret: [u8; 32]) -> Self;
+    /// Datos del `WELCOME`, si esta trama lo es.
+    fn como_welcome(&self) -> Option<([u8; 16], [u8; 32])>;
+    /// Código de salida si la trama cierra un comando. Lo usa el agent para
+    /// registrar el `end` sin conocer las tramas del binario.
+    fn codigo_salida(&self) -> Option<i32> {
+        None
+    }
 }

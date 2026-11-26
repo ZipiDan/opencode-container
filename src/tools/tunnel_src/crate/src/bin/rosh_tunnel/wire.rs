@@ -196,6 +196,24 @@ impl Wire for Frame {
         }
     }
 
+    fn welcome(client_id: [u8; 16], secret: [u8; 32]) -> Frame {
+        Frame::Welcome { client_id, secret }
+    }
+
+    fn como_welcome(&self) -> Option<([u8; 16], [u8; 32])> {
+        match self {
+            Frame::Welcome { client_id, secret } => Some((*client_id, *secret)),
+            _ => None,
+        }
+    }
+
+    fn codigo_salida(&self) -> Option<i32> {
+        match self {
+            Frame::Exit(code) => Some(*code),
+            _ => None,
+        }
+    }
+
     fn decompress(self) -> Result<Frame, String> {
         match self {
             Frame::StdinZ(d) => Ok(Frame::Stdin(compress::decode(&d)?)),

@@ -5,11 +5,15 @@
 //! token de un solo uso, handshake Noise, canal cifrado con compresión
 //! adaptativa, tickets de sesión, filtro de origen y utilidades de proceso.
 //!
+//! `agent` tiene el plumbing del agent local (socket, credencial en RAM, relay)
+//! que comparten los dos binarios.
+//!
 //! Cada binario aporta su propio `Wire` (las tramas de su protocolo) y su
 //! dominio criptográfico (`Domain`), de modo que una credencial de un programa
 //! no autentica contra el otro. El núcleo no conoce `landlock_rosh` ni los
 //! puertos: sólo transporta.
 
+pub mod agent;
 pub mod auth;
 pub mod bindaddr;
 pub mod codec;

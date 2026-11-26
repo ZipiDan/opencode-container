@@ -20,13 +20,16 @@ use crate::transfer;
 pub const DEFAULT_PORT: u16 = 4599;
 pub const DEFAULT_ENROLL_SECS: u64 = 300;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 10;
-pub const DEFAULT_SESSION_LIFETIME_SECS: u64 = 3600;
+/// Sin vencimiento por defecto: sin camino de re-enrolado, un ticket vencido es
+/// terminal. La revocación real es cortar el server.
+pub const DEFAULT_SESSION_LIFETIME_SECS: u64 = 0;
 
 pub enum Action {
     Help,
     Version,
     Server(ServerConfig),
     Client(ClientConfig),
+    Agent(AgentConfig),
 }
 
 pub struct ServerConfig {
@@ -65,11 +68,23 @@ pub enum Transfer {
     },
 }
 
-pub struct ClientConfig {
+/// Agent local (modo `--agent`): dueño de la credencial en RAM y del socket por
+/// donde los clientes efímeros piden comandos.
+pub struct AgentConfig {
     pub endpoint: String,
     pub token: Option<[u8; 32]>,
-    pub state_path: Option<PathBuf>,
-    pub forget: bool,
+    pub socket: Option<PathBuf>,
+    /// `None` = sin límite (un comando remoto puede tardar lo que quiera).
+    pub timeout: Option<Duration>,
+    pub quiet: bool,
+    pub log_path: Option<PathBuf>,
+    pub compress_level: i32,
+}
+
+pub struct ClientConfig {
+    pub endpoint: String,
+    /// Socket del agent (si falta, la variable de entorno o la ruta derivada).
+    pub socket: Option<PathBuf>,
     pub stdin: bool,
     pub command: String,
     pub quiet: bool,
@@ -104,11 +119,15 @@ pub fn parse(raw: &[String]) -> Result<Action, String> {
     match (
         own.iter().any(|a| a == "--server"),
         own.iter().any(|a| a == "--client"),
+        own.iter().any(|a| a == "--agent"),
     ) {
-        (true, false) => parse_server(raw).map(Action::Server),
-        (false, true) => parse_client(raw).map(Action::Client),
-        (false, false) => Err("elegí un modo: --server o --client (ver --help)".to_string()),
-        (true, true) => Err("--server y --client son incompatibles".to_string()),
+        (true, false, false) => parse_server(raw).map(Action::Server),
+        (false, true, false) => parse_client(raw).map(Action::Client),
+        (false, false, true) => parse_agent(raw).map(Action::Agent),
+        (false, false, false) => {
+            Err("elegí un modo: --server, --client o --agent (ver --help)".to_string())
+        }
+        _ => Err("--server, --client y --agent son mutuamente excluyentes".to_string()),
     }
 }
 
@@ -155,7 +174,9 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
         log_path: None,
         env_pass: Vec::new(),
         env_all: false,
-        session_lifetime: Some(Duration::from_secs(DEFAULT_SESSION_LIFETIME_SECS)),
+        // 0 = sin vencimiento. Se deriva del default para que ambos no se
+        // desincronicen (un `Some(0 s)` haría nacer vencido todo ticket).
+        session_lifetime: duracion_opcional(DEFAULT_SESSION_LIFETIME_SECS),
         compress_level: tunnel_core::compress::MAX_LEVEL,
     };
 
@@ -258,11 +279,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
                 let secs: u64 = v
                     .parse()
                     .map_err(|_| format!("--session-lifetime inválido: {v}"))?;
-                cfg.session_lifetime = if secs == 0 {
-                    None
-                } else {
-                    Some(Duration::from_secs(secs))
-                };
+                cfg.session_lifetime = duracion_opcional(secs);
             }
             "--compress-max-level" => {
                 let v = value_of(raw, &mut i, inline, name)?;
@@ -284,9 +301,7 @@ fn parse_server(raw: &[String]) -> Result<ServerConfig, String> {
 fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     let mut cfg = ClientConfig {
         endpoint: String::new(),
-        token: None,
-        state_path: None,
-        forget: false,
+        socket: None,
         stdin: false,
         command: String::new(),
         quiet: false,
@@ -315,19 +330,9 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
                 let v = value_of(raw, &mut i, inline, name)?;
                 cfg.endpoint = v;
             }
-            "--token" => {
+            "--agent-socket" => {
                 let v = value_of(raw, &mut i, inline, name)?;
-                cfg.token = Some(decode_token(&v)?);
-            }
-            "--token-file" => {
-                let v = value_of(raw, &mut i, inline, name)?;
-                let texto =
-                    std::fs::read_to_string(&v).map_err(|e| format!("--token-file {v}: {e}"))?;
-                cfg.token = Some(decode_token(&texto)?);
-            }
-            "--state" => {
-                let v = value_of(raw, &mut i, inline, name)?;
-                cfg.state_path = Some(PathBuf::from(v));
+                cfg.socket = Some(PathBuf::from(v));
             }
             "--log" => {
                 let v = value_of(raw, &mut i, inline, name)?;
@@ -362,7 +367,6 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
                 cfg.transfer = Some(Transfer::Upload { local, remoto });
             }
             "--force" => force = true,
-            "--forget" => cfg.forget = true,
             "--stdin" => cfg.stdin = true,
             "--quiet" | "--no-log" => cfg.quiet = true,
             other if !other.starts_with('-') => {
@@ -399,13 +403,88 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
         Some(Transfer::Upload { remoto, .. }) => transfer::upload_command(remoto),
         None => command_parts.join(" "),
     };
-    if cfg.command.trim().is_empty() && !cfg.forget {
+    if cfg.command.trim().is_empty() {
         return Err(
             "falta el comando: rosh_tunnel --client … -- \"df -h\" (o usá --download/--upload)"
                 .to_string(),
         );
     }
     Ok(cfg)
+}
+
+/// El agent no ejecuta nada por sí mismo: abre el socket, guarda la credencial en
+/// RAM y reenvía cada pedido local al server.
+fn parse_agent(raw: &[String]) -> Result<AgentConfig, String> {
+    let mut cfg = AgentConfig {
+        endpoint: String::new(),
+        token: None,
+        socket: None,
+        timeout: None,
+        quiet: false,
+        log_path: None,
+        compress_level: tunnel_core::compress::MAX_LEVEL,
+    };
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        if arg == "--agent" {
+            i += 1;
+            continue;
+        }
+        let (name, inline) = split_inline(arg);
+        match name {
+            "--endpoint" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.endpoint = v;
+            }
+            "--token" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.token = Some(decode_token(&v)?);
+            }
+            "--token-file" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                let texto =
+                    std::fs::read_to_string(&v).map_err(|e| format!("--token-file {v}: {e}"))?;
+                cfg.token = Some(decode_token(&texto)?);
+            }
+            "--agent-socket" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.socket = Some(PathBuf::from(v));
+            }
+            "--timeout" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                let secs: u64 = v.parse().map_err(|_| format!("--timeout inválido: {v}"))?;
+                cfg.timeout = (secs > 0).then(|| Duration::from_secs(secs));
+            }
+            "--compress-max-level" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.compress_level = nivel(&v)?;
+            }
+            "--log" => {
+                let v = value_of(raw, &mut i, inline, name)?;
+                cfg.log_path = Some(PathBuf::from(v));
+            }
+            "--quiet" | "--no-log" => cfg.quiet = true,
+            other => return Err(format!("flag desconocido en modo agent: {other}")),
+        }
+        i += 1;
+    }
+
+    if cfg.endpoint.is_empty() {
+        return Err("--agent requiere --endpoint host:puerto".to_string());
+    }
+    if cfg.token.is_none() {
+        return Err(
+            "el agent necesita el token la primera vez: --token o --token-file".to_string(),
+        );
+    }
+    Ok(cfg)
+}
+
+/// Duración opcional: `0` significa "sin límite" en los flags de tiempo.
+fn duracion_opcional(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Techo de compresión: `0` desactiva, el resto se acota a `codec::MAX_LEVEL`.
@@ -576,33 +655,58 @@ mod tests {
     }
 
     #[test]
-    fn token_base32_se_decodifica() {
+    fn el_agent_decodifica_el_token() {
         let token = [0xabu8; 32];
         let texto = tunnel_core::codec::token_display(&token);
-        let cfg = client(&[
-            "--client",
+        let cfg = match parse(&args(&[
+            "--agent",
             "--endpoint",
             "h:1",
             "--token",
             &texto,
-            "--",
-            "id",
-        ]);
+        ]))
+        .unwrap()
+        {
+            Action::Agent(c) => c,
+            _ => panic!("se esperaba agent"),
+        };
         assert_eq!(cfg.token, Some(token));
     }
 
     #[test]
     fn token_de_largo_incorrecto_es_error() {
         assert!(parse(&args(&[
+            "--agent",
+            "--endpoint",
+            "h:1",
+            "--token",
+            "ABCD"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn el_agent_exige_endpoint_y_token() {
+        let texto = tunnel_core::codec::token_display(&[1u8; 32]);
+        assert!(parse(&args(&["--agent", "--token", &texto])).is_err());
+        assert!(parse(&args(&["--agent", "--endpoint", "h:1"])).is_err());
+    }
+
+    #[test]
+    fn el_cliente_ya_no_usa_token_ni_ticket() {
+        // La credencial es del agent: el cliente sólo habla por el socket.
+        assert!(parse(&args(&[
             "--client",
             "--endpoint",
             "h:1",
             "--token",
-            "ABCD",
+            &tunnel_core::codec::token_display(&[1u8; 32]),
             "--",
             "id"
         ]))
         .is_err());
+        assert!(parse(&args(&["--client", "--endpoint", "h:1", "--forget"])).is_err());
+        assert!(parse(&args(&["--client", "--endpoint", "h:1", "--state", "/tmp/x", "--", "id"])).is_err());
     }
 
     #[test]

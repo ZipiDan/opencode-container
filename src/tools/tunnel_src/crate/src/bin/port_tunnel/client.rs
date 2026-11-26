@@ -15,14 +15,15 @@ use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use tunnel_core::agent as nucleo;
+use tunnel_core::domain::PORT as DOMAIN;
 use tunnel_core::codec;
 use tunnel_core::log::{Event, Logger};
 use tunnel_core::net;
 
-use crate::agent;
 use crate::cli::{validate_exec_payload, ClientConfig, Mode, DEFAULT_PORT, MAX_EXEC_ARG};
 use crate::relay::{self, PortRelay, Role};
-use crate::sesion::{self, Credencial};
+use crate::sesion::{self, CONNECT_TIMEOUT};
 use tunnel_core::wire::Wire;
 
 use crate::wire::Frame;
@@ -61,14 +62,15 @@ fn correr_directo(cfg: ClientConfig) -> i32 {
         }
     };
 
-    let mut chan = match sesion::conectar(addr, &Credencial::token(token), cfg.compress_level) {
+    let cred = nucleo::Credencial::token(token);
+    let mut chan = match nucleo::conectar::<Frame>(addr, &DOMAIN, &cred, CONNECT_TIMEOUT, cfg.compress_level) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
             return 2;
         }
     };
-    let (client_id, _secret) = match sesion::leer_welcome(&mut chan) {
+    let (client_id, _secret) = match nucleo::leer_welcome(&mut chan, CONNECT_TIMEOUT) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
@@ -106,14 +108,14 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
             return 2;
         }
     };
-    let socket = match agent::ruta_socket(&cfg.endpoint, cfg.socket.as_deref()) {
+    let socket = match nucleo::ruta_socket(&DOMAIN, &cfg.endpoint, cfg.socket.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("[port_tunnel] {e}");
             return 2;
         }
     };
-    if let Err(e) = agent::verificar_socket(&socket) {
+    if let Err(e) = nucleo::verificar_socket(&socket) {
         eprintln!("[port_tunnel] {e}");
         return 2;
     }
@@ -145,11 +147,11 @@ fn pedir_comando(
     payload: Vec<u8>,
     timeout: Duration,
 ) -> Result<i32, String> {
-    agent::enviar_saludo(local)?;
+    nucleo::enviar_saludo(local, &DOMAIN)?;
     net::write_framed(local, &Frame::ExecData(payload).encode()?)?;
 
     // Saludo del agent: si no coincide el endpoint, hay otro túnel en esa ruta.
-    let del_agent = agent::leer_saludo_agent(local)?;
+    let (del_agent, _client_id) = nucleo::leer_saludo_agent(local, &DOMAIN)?;
     if del_agent != endpoint {
         return Err(format!(
             "el agent atiende {del_agent}, no {endpoint}: revisá PORT_TUNNEL_AGENT"

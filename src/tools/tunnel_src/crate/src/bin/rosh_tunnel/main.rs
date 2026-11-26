@@ -8,6 +8,7 @@
 //! filesystem sigue siendo de `landlock_rosh`, que se ejecuta como proceso
 //! nuevo en cada comando (`fork` + `exec`), nunca embebido.
 
+mod agent;
 mod cli;
 mod client;
 mod exec;
@@ -15,7 +16,29 @@ mod server;
 mod transfer;
 mod wire;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub const VERSION: &str = "0.3.0";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Ctrl+C / SIGTERM marcan la parada; cada bucle largo la consulta.
+pub fn install_signals() {
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        // Un peer que se va no debe matar el proceso con SIGPIPE.
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+pub fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -32,8 +55,18 @@ fn main() {
             println!("rosh_tunnel {VERSION}");
             0
         }
-        Ok(cli::Action::Server(cfg)) => server::run(cfg),
-        Ok(cli::Action::Client(cfg)) => client::run(cfg),
+        Ok(cli::Action::Server(cfg)) => {
+            install_signals();
+            server::run(cfg)
+        }
+        Ok(cli::Action::Client(cfg)) => {
+            install_signals();
+            client::run(cfg)
+        }
+        Ok(cli::Action::Agent(cfg)) => {
+            install_signals();
+            agent::run(cfg)
+        }
         Err(e) => {
             eprintln!("[rosh_tunnel] {e}");
             2
@@ -49,8 +82,12 @@ fn print_help() {
     println!();
     println!("USO:");
     println!("  rosh_tunnel --server [opciones] [-- <args de landlock_rosh>]");
+    println!("  rosh_tunnel --agent --endpoint host:puerto --token-file <ruta> [opciones]");
     println!("  rosh_tunnel --client --endpoint host:puerto [opciones] -- \"comando\"");
-    println!("  rosh_tunnel --client --endpoint host:puerto --forget");
+    println!();
+    println!("La credencial NO se guarda en disco: el ticket que devuelve el WELCOME vive");
+    println!("en RAM del agent. Si el agent muere hay que reiniciar el server para obtener");
+    println!("un token nuevo (el token es de un solo uso).");
     println!();
     println!("SERVER:");
     println!("  --bind <ip|red>          Origen autorizado: una IP del otro extremo o una red");
@@ -62,9 +99,7 @@ fn print_help() {
     println!("  --token-out <ruta>       Guarda el token en un archivo nuevo (0600)");
     println!("  --landlock-path <ruta>   Binario de landlock_rosh (default: PATH, /usr/local/bin)");
     println!("  --no-probe               No ejecutar el pre-flight (-c true) antes del token");
-    println!(
-        "  --session-lifetime <seg> Vida absoluta de un ticket (default 3600; 0 = sin límite)"
-    );
+    println!("  --session-lifetime <seg> Vida del ticket (default 0 = sin límite)");
     println!("  --compress-max-level <n> Techo de compresión (default 9; 0 = nunca). El");
     println!("                           nivel 1..9 lo elige el algoritmo según el enlace");
     println!("  --env <VAR[,VAR]>        Variable del entorno del server que SÍ viaja al comando");
@@ -80,18 +115,24 @@ fn print_help() {
     println!("                           (--lrosh-no-log, --lrosh-rwdir=/srv, ...)");
     println!("  --                       El resto se pasa verbatim a landlock_rosh");
     println!();
+    println!("AGENT:");
+    println!("  --endpoint <h:p>         Servidor al que se conecta el agent");
+    println!("  --token <txt>            Token base32 (32 bytes), sólo la primera vez");
+    println!("  --token-file <ruta>      Token leído de un archivo");
+    println!("  --agent-socket <ruta>    Socket local (default $ROSH_TUNNEL_AGENT,");
+    println!("                           y si no $XDG_RUNTIME_DIR/rosh_tunnel/<endpoint>.sock)");
+    println!("  --timeout <seg>          Espera máxima por comando (default: sin límite)");
+    println!();
     println!("CLIENT:");
     println!("  --endpoint <h:p>         Servidor (default de puerto: 4599)");
-    println!("  --token <txt>            Token base32 (32 bytes)");
-    println!("  --token-file <ruta>      Token leído de un archivo");
-    println!("  --state <ruta>           Ticket de sesión (default $XDG_STATE_HOME/rosh_tunnel)");
+    println!("  --agent-socket <ruta>    Override del socket del agent");
     println!("  --stdin                  Enviar stdin local al comando remoto");
     println!("  --download <remoto> [local]  Baja un archivo (cat remoto); local por defecto");
     println!("                           es el basename. Requiere --force para pisarlo");
     println!("  --upload <local> <remoto>    Sube un archivo; el server necesita --lrosh-rwdir");
     println!("  --force                  Pisa el destino local de --download");
     println!("  --compress-max-level <n> Techo de compresión del stdin (default 9; 0 = nunca)");
-    println!("  --forget                 Borra el ticket guardado y sale");
+    println!("  --log <ruta>             Registro estructurado del cliente");
     println!();
     println!("El comando lo ejecuta landlock_rosh en el servidor: si no hay jaula,");
     println!("no hay comando. El túnel no ejecuta nada por sí mismo.");

@@ -36,8 +36,15 @@ echo "== build =="
 TMP="$(mktemp -d /tmp/rosh_tunnel_e2e.XXXXXX)"
 PUERTO=$((4599 + RANDOM % 400))
 SRV_PID=""
+AGENT_PID=""
+# El agent vive en XDG_RUNTIME_DIR (tmpfs, 0700): la credencial no toca el disco.
+export XDG_RUNTIME_DIR="$TMP/run"
+export XDG_STATE_HOME="$TMP/state"
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
+chmod 700 "$XDG_RUNTIME_DIR"
 
 limpiar() {
+    [ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
     wait "$SRV_PID" 2>/dev/null
     rm -rf "$TMP"
@@ -66,6 +73,7 @@ chmod +x "$TMP/fake_landlock"
 STUB=""
 
 arrancar_server() { # arrancar_server <extra...>
+    parar_agent
     "$OBJETIVO" --server \
         --bind 127.0.0.1 \
         --port "$PUERTO" \
@@ -76,25 +84,53 @@ arrancar_server() { # arrancar_server <extra...>
         "$@" > "$TMP/server.out" 2> "$TMP/server.err" &
     SRV_PID=$!
     for _ in $(seq 1 100); do
-        [ -s "$TMP/token.txt" ] && return 0
+        [ -s "$TMP/token.txt" ] && break
         sleep 0.05
     done
-    echo "el server no arrancó:"
-    cat "$TMP/server.err"
-    return 1
+    if [ ! -s "$TMP/token.txt" ]; then
+        echo "el server no arrancó:"
+        cat "$TMP/server.err"
+        return 1
+    fi
+    arrancar_agent
 }
 
 parar_server() {
+    parar_agent
     kill "$SRV_PID" 2>/dev/null
     wait "$SRV_PID" 2>/dev/null
     SRV_PID=""
 }
 
+ruta_socket() {
+    echo "$XDG_RUNTIME_DIR/rosh_tunnel/127.0.0.1_$PUERTO.sock"
+}
+
+parar_agent() {
+    [ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null
+    [ -n "$AGENT_PID" ] && wait "$AGENT_PID" 2>/dev/null
+    AGENT_PID=""
+}
+
+arrancar_agent() { # arrancar_agent [archivo de token]
+    local token="${1:-$TMP/token.txt}"
+    parar_agent
+    rm -f "$TMP/agent.out" "$TMP/agent.err"
+    "$OBJETIVO" --agent --endpoint "127.0.0.1:$PUERTO" --token-file "$token" \
+        --quiet --log "$TMP/agent.log" > "$TMP/agent.out" 2> "$TMP/agent.err" &
+    AGENT_PID=$!
+    for _ in $(seq 1 100); do
+        [ -S "$(ruta_socket)" ] && return 0
+        sleep 0.05
+    done
+    echo "el agent no arrancó:"; cat "$TMP/agent.err"; return 1
+}
+
 echo "== handshake con token, salida y exit code =="
 arrancar_server || exit 1
-CLIENTE=(--client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/cliente1.ticket")
+CLIENTE=(--client --endpoint "127.0.0.1:$PUERTO")
 
-salida="$("$OBJETIVO" "${CLIENTE[@]}" --token-file "$TMP/token.txt" -- 'echo hola; echo malo >&2; exit 7' 2>"$TMP/c1.err")"
+salida="$("$OBJETIVO" "${CLIENTE[@]}" -- 'echo hola; echo malo >&2; exit 7' 2>"$TMP/c1.err")"
 codigo=$?
 comprobar "stdout trae la salida del comando" grep -q 'hola' <<<"$salida"
 comprobar "stderr trae el stderr del comando" grep -q 'malo' "$TMP/c1.err"
@@ -102,15 +138,17 @@ comprobar "el exit code remoto se propaga (7)" test "$codigo" -eq 7
 comprobar "el stub recibió -c y el comando" grep -q 'argv:.*-c echo hola' <<<"$salida"
 comprobar "LANDLOCK_CLIENT_ID llegó al hijo" grep -Eq 'client:[0-9a-f]{16}' <<<"$salida"
 comprobar "SSH_CONNECTION no se filtra al hijo" grep -q 'sshconn:vacio' <<<"$salida"
-comprobar "el ticket quedó guardado 0600" test "$(stat -c %a "$TMP/cliente1.ticket")" = "600"
+comprobar "no se escribe credencial a disco" \
+    bash -c "! find '$TMP' -name '*.ticket' | grep -q ."
 
-echo "== reanudación con ticket (sin token) =="
+echo "== reanudación en RAM (sin token) =="
 salida="$("$OBJETIVO" "${CLIENTE[@]}" -- 'echo segunda' 2>"$TMP/c2.err")"
 codigo=$?
 comprobar "segundo comando sin token" grep -q 'segunda' <<<"$salida"
 comprobar "exit code 0 en la reanudación" test "$codigo" -eq 0
-comprobar "el ticket rotó" grep -q 'secret=' "$TMP/cliente1.ticket"
 comprobar "el server registró modo=ticket" grep -q 'modo=ticket' "$TMP/server.log"
+comprobar "el token se consumió una sola vez" \
+    test "$(grep -c 'modo=token' "$TMP/server.log")" -eq 1
 comprobar "el archivo usa los eventos nuevos" \
     bash -c "grep -q '| enroll |' $TMP/server.log && grep -q '| start |' $TMP/server.log && grep -q '| end |' $TMP/server.log"
 comprobar "cmd= va sólo en el start" \
@@ -131,12 +169,11 @@ comprobar "la consola tampoco lleva ESC crudo" \
     bash -c "! grep -q \"\$(printf '\\033')\" '$TMP/server.err'"
 
 echo "== el token es de un solo uso =="
-salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/otro.ticket" \
-    --token-file "$TMP/token.txt" -- 'echo no-deberia' 2>"$TMP/c3.err")"
+"$OBJETIVO" --agent --endpoint "127.0.0.1:$PUERTO" --token-file "$TMP/token.txt" \
+    --quiet --agent-socket "$TMP/otro.sock" >/dev/null 2>"$TMP/c3.err"
 codigo=$?
-comprobar "el token reusado no ejecuta nada" bash -c "! grep -q no-deberia <<<'$salida'"
-comprobar "el token reusado falla con exit != 0" test "$codigo" -ne 0
-comprobar "no se creó ticket con el token reusado" test ! -e "$TMP/otro.ticket"
+comprobar "un segundo agent con el mismo token falla" test "$codigo" -ne 0
+comprobar "y explica que el token es de un solo uso" grep -qi 'un solo uso' "$TMP/c3.err"
 
 echo "== un cliente que se corta no deja comandos corriendo =="
 "$OBJETIVO" "${CLIENTE[@]}" -- 'sleep 31' >/dev/null 2>&1 &
@@ -190,7 +227,7 @@ parar_server
 rm -f "$TMP/token.txt"
 STUB="$TMP/landlock_limpio" arrancar_server || exit 1
 # Server nuevo, token nuevo: el ticket de antes no vale.
-TRANSFER=(--client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/transfer.ticket" --token-file "$TMP/token.txt")
+TRANSFER=(--client --endpoint "127.0.0.1:$PUERTO")
 mkdir -p "$TMP/origen" "$TMP/destino"
 cp "$TMP/texto.txt" "$TMP/origen/dato.txt"
 
@@ -235,8 +272,7 @@ echo "== compresión desactivada en el server (techo 0) =="
 parar_server
 rm -f "$TMP/token.txt"
 arrancar_server --compress-max-level 0 || exit 1
-"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_sin.ticket" \
-    --token-file "$TMP/token.txt" -- "cat $TMP/texto.txt" > "$TMP/texto0.out" 2>/dev/null
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- "cat $TMP/texto.txt" > "$TMP/texto0.out" 2>/dev/null
 comprobar "sin compresión: bytes idénticos" \
     bash -c "tail -c $N_TEXTO '$TMP/texto0.out' | cmp -s - '$TMP/texto.txt'"
 parar_server
@@ -251,8 +287,8 @@ ROSH_TEST_SECRETO="no-deberia-verse-$$" \
     --log "$TMP/server.log" --no-probe > "$TMP/s_env.out" 2> "$TMP/s_env.err" &
 SRV_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/token.txt" ] && break; sleep 0.05; done
-salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_env.ticket" \
-    --token-file "$TMP/token.txt" -- 'env' 2>/dev/null)"
+arrancar_agent || exit 1
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'env' 2>/dev/null)"
 comprobar "un secreto del server no aparece en el comando remoto" \
     bash -c "! grep -q ROSH_TEST_SECRETO <<<'$salida'"
 comprobar "el hijo recibe PATH y LANDLOCK_CLIENT_ID" \
@@ -267,16 +303,15 @@ ROSH_TEST_SECRETO="si-viaja-$$" \
     --env ROSH_TEST_SECRETO --no-probe > /dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/token_env.txt" ] && break; sleep 0.05; done
-salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c_env2.ticket" \
-    --token-file "$TMP/token_env.txt" -- 'env' 2>/dev/null)"
+arrancar_agent "$TMP/token_env.txt" || exit 1
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'env' 2>/dev/null)"
 comprobar "--env <VAR> sí la propaga" bash -c "grep -q 'ROSH_TEST_SECRETO=si-viaja' <<<'$salida'"
 
 echo "== pass-through de argumentos a landlock =="
 parar_server
 rm -f "$TMP/token.txt"
 arrancar_server --lrosh-no-log --lrosh-rwdir=/srv --no-probe --no-show-commands || exit 1
-salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/cliente2.ticket" \
-    --token-file "$TMP/token.txt" -- 'echo args' 2>/dev/null)"
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'echo args' 2>/dev/null)"
 comprobar "--lrosh-no-log se traduce a --no-log" grep -q -- '--no-log' <<<"$salida"
 comprobar "--lrosh-rwdir=/srv se traduce a --rwdir /srv" grep -q -- '--rwdir /srv' <<<"$salida"
 comprobar "--no-show-commands no imprime el comando" \
@@ -298,8 +333,7 @@ comprobar "no entregó token" test ! -e "$TMP/token_fail.txt"
 echo "== --bind 0.0.0.0 (wildcard explícito) acepta loopback =="
 rm -f "$TMP/token.txt"
 arrancar_server --bind 0.0.0.0 || exit 1
-salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/c5.ticket" \
-    --token-file "$TMP/token.txt" -- 'echo wildcard-ok' 2>/dev/null)"
+salida="$("$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'echo wildcard-ok' 2>/dev/null)"
 comprobar "wildcard acepta el origen" grep -q 'wildcard-ok' <<<"$salida"
 
 echo "== --no-log: consola muda y archivo igual =="
@@ -310,8 +344,8 @@ rm -f "$TMP/token_q.txt" "$TMP/quiet.log" "$TMP/q.err"
     --log "$TMP/quiet.log" --no-log --no-probe > "$TMP/q.out" 2> "$TMP/q.err" &
 SRV_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/token_q.txt" ] && break; sleep 0.05; done
-"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/q.ticket" \
-    --token-file "$TMP/token_q.txt" -- 'echo quiet' >/dev/null 2>&1
+arrancar_agent "$TMP/token_q.txt" || exit 1
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" -- 'echo quiet' >/dev/null 2>&1
 sleep 0.3
 comprobar "--no-log deja la consola sin líneas" test ! -s "$TMP/q.err"
 comprobar "--no-log con --log igual escribe el archivo" grep -q '| start |' "$TMP/quiet.log"
@@ -338,7 +372,7 @@ comprobar "sin conexión el server sale != 0" test "$codigo" -ne 0
 comprobar "avisa que nadie se conectó" grep -q 'nadie se conectó' "$TMP/s3.err"
 
 echo "== ticket borrado con --forget =="
-"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --state "$TMP/cliente1.ticket" --forget >/dev/null 2>&1
+"$OBJETIVO" --client --endpoint "127.0.0.1:$PUERTO" --forget >/dev/null 2>&1
 comprobar "--forget borra el ticket" test ! -e "$TMP/cliente1.ticket"
 
 echo

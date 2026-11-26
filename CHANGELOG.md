@@ -55,6 +55,15 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Changed
 
+- **`rosh_tunnel`: la credencial ya no se escribe a disco.** `rosh_tunnel` es un
+  caso particular de "un comando por pedido", así que ahora usa el mismo esquema
+  que `port_tunnel`: modo `--agent` (hace el handshake una vez con el token,
+  guarda el ticket en RAM y atiende a los clientes efímeros por un socket Unix
+  con `SO_PEERCRED`, saludo y permisos `0700`/`0600`). Se eliminan `--state` y
+  `--forget` del cliente, y `--session-lifetime` pasa a `0` por defecto. El
+  plumbing vive en `tunnel_core::agent` (una sola implementación para ambos
+  binarios): `CredencialRam`, `LocalCanal`, `relay`, ruta y verificación del
+  socket.
 - **`port_tunnel`: la credencial ya no se escribe a disco.** Se eliminan
   `--state` y `--forget`. En modo exec aparece el **agent** (`--agent`): hace el
   handshake una vez con el token, guarda el ticket en RAM y atiende los comandos

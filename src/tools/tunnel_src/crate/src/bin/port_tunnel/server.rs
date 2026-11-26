@@ -9,6 +9,7 @@
 //! que fijó el operador, con el payload como argumento literal.
 
 use std::io::ErrorKind;
+use std::os::unix::io::AsRawFd;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,10 +27,14 @@ use tunnel_core::proc::{self, EnvPolicy, SlotGuard};
 use crate::cli::{Mode, ServerConfig};
 use crate::exec_mode::ExecConfig;
 use crate::relay::{self, PortRelay, Role};
+use crate::sesion;
 use crate::wire::Frame;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
+/// Vuelta del `accept` cuando no hay conexiones (con conexión despierta antes).
+const ESPERA_ACCEPT: Duration = Duration::from_millis(100);
+
 
 /// Una sola sesión de puerto a la vez: el `--listen` es un recurso único y no
 /// tendría sentido repartirlo entre túneles concurrentes.
@@ -232,6 +237,9 @@ fn accept_loop(
             return 130;
         }
 
+        if !sesion::esperar_conexion(listener.as_raw_fd(), ESPERA_ACCEPT) {
+            continue;
+        }
         match listener.accept() {
             Ok((stream, peer)) => {
                 if !cfg.origin.contains(peer.ip()) {
@@ -314,7 +322,12 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
         otro => return Err(format!("modo de credencial desconocido: {otro}")),
     };
     if candidatos.is_empty() {
-        return Err("credencial rechazada".to_string());
+        // Mensajes por causa: el operador necesita saber si le falta un token o
+        // si el ticket que tiene ya no sirve en este server.
+        return Err(match pre.mode {
+            MODE_TOKEN => "token rechazado: ya se consumió o no es el vigente".to_string(),
+            _ => "ticket rechazado: el server no lo conoce (¿se reinició el server?)".to_string(),
+        });
     }
 
     let transport = {
@@ -323,12 +336,14 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
     };
 
     if es_token && !shared.auth.consume_token() {
-        return Err("credencial rechazada".to_string());
+        return Err("token rechazado: lo consumió otra conexión".to_string());
     }
 
     let (client_id, secret) = shared.auth.prepare(&pre, es_token)?;
     let mut chan = Channel::new(stream, transport, shared.compress_level);
-    chan.set_read_timeout(POLL)?;
+    // El HELLO llega enseguida: se espera bloqueando (sondear sumaba 20 ms por
+    // conexión). El timeout corto se pone después, para la sesión.
+    chan.set_read_timeout(HANDSHAKE_TIMEOUT)?;
     if let Err(e) = chan.write(&Frame::Welcome { client_id, secret }) {
         if es_token {
             shared.auth.release_token(candidatos[0]);
@@ -348,6 +363,7 @@ fn serve(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) -> Result<(),
     });
 
     negociar_modo(&mut chan, shared.mode)?;
+    chan.set_read_timeout(POLL)?;
     shared.touch();
     let resultado = match shared.mode {
         Mode::Port => {

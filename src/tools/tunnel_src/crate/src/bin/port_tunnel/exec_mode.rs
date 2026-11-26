@@ -24,7 +24,9 @@ use tunnel_core::proc::{self, parent_env, EnvPolicy};
 use crate::cli::validate_exec_payload;
 use crate::wire::Frame;
 
-const POLL: Duration = Duration::from_millis(20);
+/// Sondeo del proceso hijo: 2 ms. Con 20 ms cada comando corto pagaba 20 ms de
+/// latencia; `waitid`/`try_recv` cada 2 ms no cuestan CPU medible.
+const POLL: Duration = Duration::from_millis(2);
 const OUT_QUEUE: usize = 16;
 const DRAIN_MAX: Duration = Duration::from_secs(2);
 

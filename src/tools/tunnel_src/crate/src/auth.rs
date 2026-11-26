@@ -24,9 +24,11 @@ use crate::ticket::TicketStore;
 /// Handshakes concurrentes admitidos (antes de autenticar). Acota el DoS de
 /// enrolamiento: un peer sin credencial no puede ocupar todos los slots de
 /// conexiones ni bloquear al cliente legítimo.
-const MAX_HANDSHAKE_SLOTS: usize = 4;
-/// Y como máximo dos por IP: un solo peer no puede quedarse con todos.
-const MAX_HANDSHAKES_PER_IP: usize = 2;
+const MAX_HANDSHAKE_SLOTS: usize = 8;
+/// Y como máximo cuatro por IP: con una conexión por comando, un cliente
+/// legítimo que lanza varios comandos en paralelo hace varios handshakes a la
+/// vez, y todos vienen de la misma IP.
+const MAX_HANDSHAKES_PER_IP: usize = 4;
 
 /// Estado del token. No hay estado intermedio "reclamado": el token se prueba
 /// sin mutar nada y se consume con un CAS **después** de que el handshake
@@ -92,18 +94,19 @@ impl AuthState {
         }
     }
 
-    /// Identidad para el `WELCOME`, sin tocar el store: el llamador la confirma
-    /// con `commit` sólo si la escritura salió bien.
+    /// Identidad para el `WELCOME`. Con token se emite una nueva; al reanudar se
+    /// devuelve **el mismo secreto** que el cliente ya tiene (no rota).
     pub fn prepare(&self, pre: &Preamble, es_token: bool) -> Result<([u8; 16], [u8; 32]), String> {
-        let client_id = if es_token {
-            codec::random_16()?
-        } else {
-            pre.client_id
-        };
-        Ok((client_id, codec::random_32()?))
+        if es_token {
+            return Ok((codec::random_16()?, codec::random_32()?));
+        }
+        match self.tickets.lock().unwrap().secret(&pre.client_id) {
+            Some(secret) => Ok((pre.client_id, secret)),
+            None => Err("credencial rechazada: ticket desconocido o vencido".to_string()),
+        }
     }
 
-    /// Crea (token) o rota (ticket) la entrada. Si el ticket venció o es
+    /// Crea (token) o confirma (reanudación) la entrada. Si el ticket venció o es
     /// desconocido, devuelve error y el llamador cierra.
     pub fn commit(
         &self,
@@ -115,9 +118,12 @@ impl AuthState {
             self.tickets.lock().unwrap().create(client_id, secret);
             return Ok(());
         }
-        match self.tickets.lock().unwrap().rotate(&client_id, secret) {
-            Some(_) => Ok(()),
-            None => Err("credencial rechazada".to_string()),
+        // Sin rotación no hay nada que escribir: sólo se confirma que la
+        // entrada sigue viva (pudo vencer entre el handshake y el WELCOME).
+        if self.tickets.lock().unwrap().secret(&client_id).is_some() {
+            Ok(())
+        } else {
+            Err("credencial rechazada: ticket desconocido o vencido".to_string())
         }
     }
 }
@@ -217,14 +223,36 @@ mod tests {
     }
 
     #[test]
+    fn reanudar_devuelve_el_mismo_secreto() {
+        // Regresión del desfase: el WELCOME de una reanudación no puede traer un
+        // secreto nuevo, porque el cliente lo guardaría y el server no lo tendría.
+        let auth = AuthState::new([1u8; 32], None, ROSH.resume_info);
+        let (id, secreto) = auth.prepare(&pre(MODE_TOKEN, [0; 16]), true).unwrap();
+        auth.commit(true, id, secreto).unwrap();
+        for _ in 0..10 {
+            let (id2, s2) = auth.prepare(&pre(MODE_RESUME, id), false).unwrap();
+            assert_eq!(id2, id);
+            assert_eq!(s2, secreto, "el secreto no rota");
+            auth.commit(false, id2, s2).unwrap();
+        }
+    }
+
+    #[test]
+    fn prepare_de_resume_desconocido_falla() {
+        let auth = AuthState::new([1u8; 32], None, ROSH.resume_info);
+        assert!(auth.prepare(&pre(MODE_RESUME, [7u8; 16]), false).is_err());
+    }
+
+    #[test]
     fn limite_de_handshakes_por_ip() {
         let limiter = HandshakeLimiter::default();
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let a = limiter.enter(ip).unwrap();
-        let b = limiter.enter(ip).unwrap();
-        assert!(limiter.enter(ip).is_err());
-        drop(a);
-        assert!(limiter.enter(ip).is_ok());
-        drop(b);
+        let mut guards = Vec::new();
+        for _ in 0..MAX_HANDSHAKES_PER_IP {
+            guards.push(limiter.enter(ip).unwrap());
+        }
+        assert!(limiter.enter(ip).is_err(), "una IP no acapara los slots");
+        drop(guards.pop());
+        assert!(limiter.enter(ip).is_ok(), "al liberar uno vuelve a entrar");
     }
 }

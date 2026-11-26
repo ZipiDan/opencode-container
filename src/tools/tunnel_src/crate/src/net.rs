@@ -138,7 +138,7 @@ pub fn handshake_initiator(
 }
 
 /// Responder: lee msg1 una sola vez y lo prueba contra cada PSK candidato
-/// (el actual y, durante la ventana de gracia, el anterior del ticket).
+/// (hoy uno solo: el secreto del ticket no rota).
 pub fn handshake_responder(
     stream: &mut TcpStream,
     domain: &Domain,
@@ -222,7 +222,10 @@ pub fn read_preamble(stream: &mut TcpStream, domain: &Domain) -> Result<Preamble
 /// Escribe el prefijo de largo y el mensaje. Sin `flush()`: `TcpStream` no
 /// bufferiza en userspace y `TCP_NODELAY` ya está activo, así que el flush era
 /// una syscall extra por trama (y una por mensaje de handshake).
-fn write_framed(stream: &mut TcpStream, msg: &[u8]) -> Result<(), String> {
+///
+/// Genérico sobre `Write` para que el agent reutilice el mismo enmarcado sobre
+/// el socket Unix local (una sola implementación del prefijo de largo).
+pub fn write_framed<W: Write>(stream: &mut W, msg: &[u8]) -> Result<(), String> {
     let len = (msg.len() as u32).to_be_bytes();
     stream
         .write_all(&len)
@@ -230,7 +233,7 @@ fn write_framed(stream: &mut TcpStream, msg: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("escritura: {e}"))
 }
 
-fn read_framed(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+pub fn read_framed<R: Read>(stream: &mut R) -> Result<Vec<u8>, String> {
     let mut lenb = [0u8; LEN_PREFIX];
     stream
         .read_exact(&mut lenb)

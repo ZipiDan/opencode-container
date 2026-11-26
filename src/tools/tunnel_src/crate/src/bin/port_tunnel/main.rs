@@ -25,7 +25,7 @@ mod wire;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 

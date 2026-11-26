@@ -244,7 +244,7 @@ puente con la auditoría de `landlock_rosh`. `landlock_rosh` sigue siendo
 `libc`-only y ~590 KB; los dos túneles son los únicos que arrastran cripto y
 zstd, en un paquete compartido (static-pie, ~1.2 MB cada uno).
 
-`port_tunnel` (v0.1.0) es la extensión genérica sobre el mismo `tunnel_core`:
+`port_tunnel` (v0.2.0) es la extensión genérica sobre el mismo `tunnel_core`:
 mismo token/ticket, Noise y compresión, pero **sin** `landlock_rosh` ni
 `--lrosh-*`. Tres modos de primer nivel (`--server`, `--client`, `--agent`):
 **puerto** (`--listen [ip:]puerto` y `--target [ip:]puerto`, bypass TCP simétrico

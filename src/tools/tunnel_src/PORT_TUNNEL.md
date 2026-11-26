@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `port_tunnel` 0.1.0 — bypass TCP o ejecución por paquete
+# `port_tunnel` 0.2.0 — bypass TCP o ejecución por paquete
 
 `port_tunnel` es la extensión genérica de `rosh_tunnel`. Comparte con él el
 núcleo `tunnel_core` (handshake Noise `NNpsk0`, token de un solo uso, ticket de

@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `port_tunnel` 0.1.0, `file_tunnel` 0.1.0 y núcleo `tunnel_core`
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.1.0 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -55,6 +55,10 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Changed
 
+- **Versiones**: `rosh_tunnel` 0.4.0 y `port_tunnel` 0.2.0 (ambas CLI son
+  incompatibles: `--state`/`--forget` salen, `--agent` entra, `--session-lifetime`
+  pasa a sin vencimiento por defecto) y `tunnel_core` 0.5.0 (el trait `Wire` gana
+  `welcome`/`como_welcome`/`codigo_salida` y aparece el módulo `agent`).
 - **`rosh_tunnel`: la credencial ya no se escribe a disco.** `rosh_tunnel` es un
   caso particular de "un comando por pedido", así que ahora usa el mismo esquema
   que `port_tunnel`: modo `--agent` (hace el handshake una vez con el token,

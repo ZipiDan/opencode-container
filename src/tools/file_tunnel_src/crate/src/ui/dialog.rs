@@ -20,7 +20,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, CompressFocus, Dialog, NewKind};
+use crate::app::{App, CompressFocus, Dialog, NewKind, PathCompletion};
 use crate::format::{format_bytes, sanitize, truncate_middle};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -64,6 +64,14 @@ fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
             62,
         ),
         Dialog::Rename { .. } => ("Renombrar", 62),
+        Dialog::Path { zone, .. } => (
+            if *zone == 0 {
+                "Ir a carpeta · Zona 1"
+            } else {
+                "Ir a carpeta · Zona 2"
+            },
+            78,
+        ),
         Dialog::Compress { format, .. } => (
             match format {
                 crate::archive::Format::Zstd => "Comprimir cola (zstd)",
@@ -85,6 +93,12 @@ fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
         Dialog::Help => help_lines(),
         Dialog::Create { kind, input, error } => create_lines(*kind, input, error, width),
         Dialog::Rename { path, input, error } => rename_lines(path, input, error, width),
+        Dialog::Path {
+            zone,
+            input,
+            error,
+            completion,
+        } => path_lines(app, *zone, input, error, completion.as_ref(), width),
         Dialog::Compress {
             format,
             input,
@@ -123,6 +137,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("→ / l", "entrar a la carpeta"),
         ("← / Backspace", "subir de carpeta"),
         ("Tab / Shift-Tab", "Zona 1 ↔ Zona 2"),
+        ("1 / 2", "editar la ruta de la zona 1 / 2"),
         ("a", "agregar a la cola"),
         ("Enter", "entrar a la carpeta (archivo: nada)"),
         ("Insert", "agregar o quitar de la cola"),
@@ -190,6 +205,70 @@ fn rename_lines(
         .unwrap_or_default();
     let prompt = format!("Renombrar «{}»:", fit(&sanitize(&current), width));
     text_input_lines(&prompt, input, error, "Enter renombra · Esc cancela", width)
+}
+
+/// Editor de la ruta de una zona: ruta actual, entrada, opciones y pie.
+const COMPLETION_ROWS: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+fn path_lines(
+    app: &App,
+    zone: usize,
+    input: &str,
+    error: &Option<String>,
+    completion: Option<&PathCompletion>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let current = sanitize(&app.panes[zone].cwd.display().to_string());
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "Ruta actual: {}",
+                fit(&current, width.saturating_sub("Ruta actual: ".len()))
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan)),
+            Span::raw(format!(
+                "{}▏",
+                fit(&sanitize(input), width.saturating_sub(2))
+            )),
+        ]),
+        Line::from(""),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            fit(&sanitize(error), width),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    if let Some(list) = completion {
+        let start = (list.selected + 1)
+            .saturating_sub(COMPLETION_ROWS)
+            .min(list.options.len().saturating_sub(COMPLETION_ROWS));
+        let end = (start + COMPLETION_ROWS).min(list.options.len());
+        for (position, name) in list.options.iter().enumerate().take(end).skip(start) {
+            let is_selected = position == list.selected;
+            let marker = if is_selected { "▸ " } else { "  " };
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::styled(fit(&format!("{marker}{name}/"), width), style));
+        }
+    }
+    let footer = if completion.is_some() {
+        "↑↓ elegir · Enter usa la carpeta · Esc cierra la lista"
+    } else {
+        "Enter acepta · Tab completa · Ctrl-u limpia · Esc cancela"
+    };
+    lines.push(Line::styled(footer, Style::default().fg(Color::DarkGray)));
+    lines
 }
 
 /// Diálogo de un solo campo: pregunta, entrada con cursor, error y pie.

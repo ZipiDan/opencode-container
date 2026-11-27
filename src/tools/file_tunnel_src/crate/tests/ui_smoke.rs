@@ -463,6 +463,49 @@ fn la_ventana_vuelve_al_inicio_con_home() {
 }
 
 #[test]
+fn el_editor_de_ruta_muestra_la_actual_y_el_pie() {
+    let (_dir, mut app) = setup(1);
+    press(&mut app, KeyCode::Char('1'));
+    let screen = render(&mut app, 110, 30);
+
+    let actual = format!("{}/", app.panes[0].cwd.display());
+    assert!(screen.contains("Ir a carpeta · Zona 1"), "{screen}");
+    assert!(screen.contains("Ruta actual:"), "{screen}");
+    assert!(
+        screen.contains(&actual),
+        "la casilla trae la ruta actual:\n{screen}"
+    );
+    assert!(
+        screen.contains("Enter acepta · Tab completa · Ctrl-u limpia · Esc cancela"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn el_editor_de_ruta_lista_las_carpetas_y_marca_la_elegida() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::create_dir(left.join("alfa")).unwrap();
+    std::fs::create_dir(left.join("beta")).unwrap();
+    let mut app = App::new(config(&left, &right)).unwrap();
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Tab);
+    let screen = render(&mut app, 110, 30);
+
+    assert!(screen.contains("Ir a carpeta · Zona 1"), "{screen}");
+    assert!(screen.contains("▸ alfa/"), "{screen}");
+    assert!(screen.contains("  beta/"), "{screen}");
+    assert!(
+        screen.contains("↑↓ elegir · Enter usa la carpeta · Esc cierra la lista"),
+        "{screen}"
+    );
+}
+
+#[test]
 fn el_dialogo_de_archivo_nuevo_pide_el_nombre() {
     let (_dir, mut app) = setup(1);
     press(&mut app, KeyCode::Char('n'));

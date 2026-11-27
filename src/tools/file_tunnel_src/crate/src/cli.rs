@@ -156,6 +156,9 @@ pub fn print_help() {
     println!("  → / ←                    entrar a carpeta / subir");
     println!("  h / F1                   ayuda");
     println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
+    println!(
+        "  1 / 2                    edita la ruta de la zona 1 / 2 (Tab completa, Enter acepta)"
+    );
     println!("  o                        ir a la cola; de nuevo maximiza / restaura");
     println!("  s                        busca/filtra la zona con foco · ./ + Esc cancela");
     println!("  S                        búsqueda profunda · cuenta de a 5000 · Esc cancela (solo paneles)");

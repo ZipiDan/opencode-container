@@ -142,6 +142,23 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Nombres de las subcarpetas de `dir`, ordenados sin distinguir mayúsculas.
+/// Es la fuente del autocompletado de rutas: sólo se listan carpetas.
+pub fn child_dirs(dir: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if is_dir {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    Ok(names)
+}
+
 /// Permisos en formato `ls -l`, con setuid/setgid/sticky.
 pub fn format_permissions(mode: u32, kind: EntryKind) -> String {
     let file_type = match kind {

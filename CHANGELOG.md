@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.4.0 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.5.0 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -147,6 +147,11 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   actual de un panel, con filtro en vivo y la subcarpeta relativa por fila
   (`(./sub)` o `(./...final)`). Esc abre la ubicación del resultado y lo deja
   seleccionado; no aplica a la Cola.
+- `file_tunnel` (rutas): `1` y `2` editan la ruta de la Zona 1 y la Zona 2; la
+  casilla arranca con la ruta actual y `Ctrl-U` la limpia. `Tab` autocompleta
+  carpetas (una coincidencia se escribe; varias abren una lista navegable con
+  `↑`/`↓`), la validación es contra el disco (admite `~` y rutas relativas a la
+  zona), `Enter` aplica y enfoca esa zona y `Esc` descarta.
 - `file_tunnel` (shell): `Ctrl-S` suspende la TUI y abre el shell del usuario
   (`$SHELL`, o `/bin/sh`) en la carpeta del panel, heredando la terminal y el
   entorno (`PATH`, `VIRTUAL_ENV`, variables exportadas) y con `-i` para que lea
@@ -211,7 +216,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 150 tests unitarios + 34 de humo de UI con `TestBackend` y 1
+- `file_tunnel`: 161 tests unitarios + 36 de humo de UI con `TestBackend` y 1
 de ayuda del CLI (`--help`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.

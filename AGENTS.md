@@ -279,7 +279,7 @@ gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 ### `file_tunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
-y mover archivos con una TUI de dos paneles. **v0.4.0: sólo modo local**; la
+y mover archivos con una TUI de dos paneles. **v0.5.0: sólo modo local**; la
 etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
 tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
@@ -342,6 +342,11 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   configurable con `--deep-limit` (200 000 por defecto; `0` = sin límite); al alcanzarlo la
   cabecera avisa `TOPE N alcanzado`. El conteo no incluye `./` ni `..`. El ancho
   del hint se adapta a la columna de nombre.
+- **Rutas de zona `1`/`2`**: editor de la ruta de la Zona 1 o 2 con
+  autocompletado por `Tab` (una coincidencia la escribe; varias muestran una
+  lista navegable con `↑`/`↓`), validación contra el disco (`is_dir`, admite
+  `~` y rutas relativas a la zona), `Enter` aplica y enfoca esa zona, `Esc`
+  descarta (con la lista abierta el primer `Esc` sólo la cierra).
 - **Salida `Q`**: igual que `q` pero escribe la carpeta de la zona con foco en
   `--cwd-file <ruta>` para que una función de shell haga `cd`; sin el flag sale
   como `q`. Un proceso no puede cambiar el cwd del shell padre.

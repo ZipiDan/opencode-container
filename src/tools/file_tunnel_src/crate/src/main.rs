@@ -8,6 +8,7 @@
 //! un backend remoto detrás del mismo estado de aplicación.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config};
@@ -89,10 +90,17 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
             None => true,
         };
         if ready {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                // Un cambio de tamaño (u otro evento) invalida la pantalla.
-                _ => app.mark_redraw(),
+            // Se procesa todo lo pendiente antes de dibujar: con una flecha
+            // apretada no queda un cuadro por tecla ni backlog al soltar.
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                    // Un cambio de tamaño (u otro evento) invalida la pantalla.
+                    _ => app.mark_redraw(),
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
         app.tick();

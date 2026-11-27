@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.2.2): modo local, completo.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.3.0): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -61,7 +61,9 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Del` | Quitar el elemento elegido (con foco en la cola) |
 | `F5` / `c` | Copiar la cola |
 | `F6` / `m` | Mover la cola |
-| `F7` | Crear carpeta en el panel activo |
+| `n` | Crear un archivo vacío en la carpeta del panel con foco (pide el nombre) |
+| `N` / `F7` | Crear una carpeta (pide el nombre) |
+| `r` | Renombrar la entrada bajo el cursor, con el nombre actual precargado |
 | `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica. El borrado del panel también queda en procesados como `eliminado` |
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
@@ -215,8 +217,11 @@ listado original con su cursor.
 - El conteo `N de M` no incluye la fila `./` ni `..`.
 - Los listados enormes se dibujan por ventana (sólo las filas visibles) y la
   pantalla se repinta **sólo cuando algo cambió**: en reposo el programa no
-  consume CPU, aunque el resultado tenga 200 000 entradas. Escribir en la
-  búsqueda cuesta un filtrado por tecla, no un filtrado por cuadro.
+  consume CPU, aunque el resultado tenga 200 000 entradas. El filtro se rehace
+  al escribir, no al mover el cursor, y las teclas pendientes se procesan antes
+  de dibujar: mantener la flecha apretada no encola un cuadro por tecla.
+- Crear (`n`, `N`) o renombrar (`r`) refresca **las dos zonas** que estén
+  mirando esa carpeta.
 
 ## Salir con `Q` e integración con el shell
 

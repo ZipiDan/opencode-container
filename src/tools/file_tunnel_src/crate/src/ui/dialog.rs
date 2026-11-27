@@ -11,6 +11,8 @@
 //! ancho real del recuadro: si no, un nombre largo hace wrap, empuja el
 //! contenido y deja las opciones de confirmar/cancelar fuera de la pantalla.
 
+use std::path::Path;
+
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -18,7 +20,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, CompressFocus, Dialog};
+use crate::app::{App, CompressFocus, Dialog, NewKind};
 use crate::format::{format_bytes, sanitize, truncate_middle};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -54,7 +56,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
     match dialog {
         Dialog::Help => ("Ayuda", 78),
-        Dialog::Mkdir { .. } => ("Nueva carpeta", 62),
+        Dialog::Create { kind, .. } => (
+            match kind {
+                NewKind::File => "Nuevo archivo",
+                NewKind::Dir => "Nueva carpeta",
+            },
+            62,
+        ),
+        Dialog::Rename { .. } => ("Renombrar", 62),
         Dialog::Compress { format, .. } => (
             match format {
                 crate::archive::Format::Zstd => "Comprimir cola (zstd)",
@@ -74,7 +83,8 @@ fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
 fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
     match dialog {
         Dialog::Help => help_lines(),
-        Dialog::Mkdir { input, error } => mkdir_lines(input, error, width),
+        Dialog::Create { kind, input, error } => create_lines(*kind, input, error, width),
+        Dialog::Rename { path, input, error } => rename_lines(path, input, error, width),
         Dialog::Compress {
             format,
             input,
@@ -120,7 +130,9 @@ fn help_lines() -> Vec<Line<'static>> {
         ("p", "cola: pendientes ↔ procesados"),
         ("F5 / c", "copiar la cola"),
         ("F6 / m", "mover la cola"),
-        ("F7", "crear carpeta"),
+        ("n", "crear un archivo en la carpeta del panel"),
+        ("N / F7", "crear carpeta"),
+        ("r", "renombrar la entrada del cursor"),
         ("F8", "eliminar archivos (panel o cola pendiente)"),
         ("Ctrl-h", "mostrar u ocultar archivos ocultos"),
         ("o", "ir a la cola · maximizar / restaurar"),
@@ -152,9 +164,43 @@ fn help_lines() -> Vec<Line<'static>> {
     lines
 }
 
-fn mkdir_lines(input: &str, error: &Option<String>, width: usize) -> Vec<Line<'static>> {
+fn create_lines(
+    kind: NewKind,
+    input: &str,
+    error: &Option<String>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let prompt = match kind {
+        NewKind::File => "Nombre del archivo nuevo:",
+        NewKind::Dir => "Nombre de la carpeta nueva:",
+    };
+    text_input_lines(prompt, input, error, "Enter crea · Esc cancela", width)
+}
+
+fn rename_lines(
+    path: &Path,
+    input: &str,
+    error: &Option<String>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let current = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prompt = format!("Renombrar «{}»:", fit(&sanitize(&current), width));
+    text_input_lines(&prompt, input, error, "Enter renombra · Esc cancela", width)
+}
+
+/// Diálogo de un solo campo: pregunta, entrada con cursor, error y pie.
+fn text_input_lines(
+    prompt: &str,
+    input: &str,
+    error: &Option<String>,
+    footer: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from("Nombre de la carpeta nueva:"),
+        Line::from(sanitize(prompt)),
         Line::from(""),
         Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Cyan)),
@@ -172,7 +218,7 @@ fn mkdir_lines(input: &str, error: &Option<String>, width: usize) -> Vec<Line<'s
         ));
     }
     lines.push(Line::styled(
-        "Enter crea · Esc cancela",
+        footer.to_string(),
         Style::default().fg(Color::DarkGray),
     ));
     lines

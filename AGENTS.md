@@ -279,7 +279,7 @@ gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 ### `file_tunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
-y mover archivos con una TUI de dos paneles. **v0.2.2: sólo modo local**; la
+y mover archivos con una TUI de dos paneles. **v0.3.0: sólo modo local**; la
 etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
 tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
@@ -305,8 +305,10 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   procesados no aplica (Del quita una entrada); el borrado desde un panel
   también queda en procesados como `eliminado`,
   `a` agrega a la cola, `Enter` entra a la carpeta (en archivos no hace nada),
-  `Insert` agrega/quita, `Del` quita, `F5`/`C` copian, `F6`/`M` mueven, `F7`
-  crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos, `h`/`F1` ayuda,
+  `Insert` agrega/quita, `Del` quita, `F5`/`C` copian, `F6`/`M` mueven, `n`
+  crea un archivo vacío y `N`/`F7` una carpeta (piden el nombre), `r` renombra
+  la entrada bajo el cursor con el nombre actual precargado, `F8` borra
+  (confirmación), `Ctrl-H` ocultos, `h`/`F1` ayuda,
   `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
   en `--cwd-file` para que el wrapper haga `cd`, `Esc` cancela o sale de la cola.
 - **Semántica**: origen y destino se congelan al encolar; los conflictos se
@@ -355,11 +357,13 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
   entra como otro backend, sin tocar la UI. El panel dibuja sólo la ventana
-  visible (`Pane::scroll`) y la pantalla **se repinta sólo cuando algo cambió**
+  visible (`Pane::scroll`), la pantalla **se repinta sólo cuando algo cambió**
   (`needs_redraw`/`poll_timeout`: con nada en curso el bucle se bloquea en
-  `event::poll`), con un único cálculo por panel y por cuadro (`panel_data`:
-  índices, contadores y título). Con 200 000 resultados en reposo el proceso
-  queda en 0 % de CPU.
+  `event::poll`) y el bucle procesa las teclas pendientes antes de dibujar. El
+  filtro de búsqueda queda materializado en `Pane::visible` y se rehace sólo al
+  cambiar la consulta o el listado (mover el cursor no re-filtra); los
+  contadores salen de `pane_stats`. Con 200 000 resultados: 0 % de CPU en
+  reposo y 300 flechas en 11 cuadros.
 - **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (unitarios +
   humo de UI con `TestBackend`), `cargo clippy --all-targets`, y
   `file_tunnel --dump-ui 100x30` para revisar la geometría sin terminal.

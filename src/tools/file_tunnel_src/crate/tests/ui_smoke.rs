@@ -463,6 +463,42 @@ fn la_ventana_vuelve_al_inicio_con_home() {
 }
 
 #[test]
+fn el_dialogo_de_archivo_nuevo_pide_el_nombre() {
+    let (_dir, mut app) = setup(1);
+    press(&mut app, KeyCode::Char('n'));
+    let screen = render(&mut app, 100, 30);
+
+    assert!(screen.contains("Nuevo archivo"), "{screen}");
+    assert!(screen.contains("Nombre del archivo nuevo:"), "{screen}");
+    assert!(screen.contains("Enter crea · Esc cancela"), "{screen}");
+}
+
+#[test]
+fn el_dialogo_de_renombrar_muestra_el_nombre_actual() {
+    let (_dir, mut app) = setup(1);
+    app.panes[0].cursor = 1; // archivo00.txt
+    press(&mut app, KeyCode::Char('r'));
+    let screen = render(&mut app, 100, 30);
+
+    assert!(screen.contains("Renombrar «archivo00.txt»:"), "{screen}");
+    assert!(screen.contains("Enter renombra · Esc cancela"), "{screen}");
+}
+
+#[test]
+fn n_crea_el_archivo_y_lo_deja_listado() {
+    let (_dir, mut app) = setup(1);
+    press(&mut app, KeyCode::Char('n'));
+    for ch in "nuevo.txt".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("nuevo.txt"), "{screen}");
+    assert!(screen.contains("archivo creado: nuevo.txt"), "{screen}");
+}
+
+#[test]
 fn el_cursor_sube_sin_quedar_pegado_al_final() {
     let (_dir, mut app) = setup(40);
     press(&mut app, KeyCode::End);

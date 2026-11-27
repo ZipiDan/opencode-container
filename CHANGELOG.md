@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.2.2 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.3.0 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -147,16 +147,26 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   actual de un panel, con filtro en vivo y la subcarpeta relativa por fila
   (`(./sub)` o `(./...final)`). Esc abre la ubicación del resultado y lo deja
   seleccionado; no aplica a la Cola.
+- `file_tunnel` (crear y renombrar): `n` crea un archivo vacío en la carpeta del
+  panel con foco y `N` (alias de `F7`) crea una carpeta, ambos pidiendo el
+  nombre; `r` renombra la entrada bajo el cursor con el nombre actual
+  precargado. No se pisa una entrada existente y los nombres vacíos, con `/` o
+  `.`/`..` se rechazan en el propio diálogo.
 - `file_tunnel` (búsqueda profunda): el recorrido corre en un hilo aparte y la
   cabecera muestra `Contando… N entradas` cada 5000, así se ve que sigue
   trabajando; `Esc` cancela el conteo y devuelve el listado original.
 - `file_tunnel` (rendimiento): la pantalla se repinta **sólo cuando algo
   cambió** (tecla, evento de un worker, aviso que vence): en reposo el bucle se
-  bloquea esperando un evento, sin dibujar. Además cada panel se calcula una
-  sola vez por cuadro (`panel_data` reúne índices, contadores y título) y el
-  panel dibuja sólo la ventana visible. Medido con 200 000 resultados: 9-10 % de
-  CPU en reposo → 0 %, y con filtro escrito 35 % → 0 % (cada cuadro pasó de
-  36,7 ms a 13,1 ms con consulta y de 8,4 ms a 4,5 ms sin consulta).
+  bloquea esperando un evento, sin dibujar, y el bucle procesa las teclas
+  pendientes antes de dibujar, así mantener la flecha apretada no encola un
+  cuadro por tecla. Medido con 200 000 resultados: 9-10 % de CPU en reposo →
+  0 %, y con filtro escrito 35 % → 0 %.
+- `file_tunnel` (búsqueda): el filtro se calcula una vez y se rehace sólo
+  cuando cambia la consulta o el listado; mover el cursor no re-filtra. Con
+  120 000 resultados, 300 flechas: 7,8 s → 0,02 s de CPU (y 11 cuadros en vez
+  de 300).
+- `file_tunnel` (crear y renombrar): al crear o renombrar se refrescan **las dos
+  zonas** que estén mirando esa carpeta, no sólo la del cursor.
 - `file_tunnel` (cola): el borrado de un archivo desde un panel también se
   registra en procesados como `eliminado`, con tamaño y hora.
 - `file_tunnel` (diálogos): las rutas y nombres variables se recortan al ancho
@@ -195,7 +205,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 134 tests unitarios + 31 de humo de UI con `TestBackend` y 1
+- `file_tunnel`: 145 tests unitarios + 34 de humo de UI con `TestBackend` y 1
 de ayuda del CLI (`--help`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.

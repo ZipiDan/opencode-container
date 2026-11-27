@@ -8,13 +8,16 @@
 //! un backend remoto detrás del mismo estado de aplicación.
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config};
-use file_tunnel_core::ui;
+use file_tunnel_core::{shell, ui};
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::execute;
 use ratatui::Terminal;
 
 fn main() {
@@ -60,7 +63,7 @@ fn run_tui(config: Config) -> io::Result<()> {
     let mut app = App::new(config)?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
-    let restore = ratatui::try_restore();
+    let restore = ratatui::try_restore().and_then(|()| show_cursor());
     if let Some(directory) = app.chosen_directory.as_ref() {
         match cwd_file {
             Some(file) => {
@@ -103,8 +106,37 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
                 }
             }
         }
+        // `Ctrl-S`: se le entrega la terminal al shell del usuario y, al salir,
+        // se vuelve a entrar a la TUI (la pantalla se redibuja sola).
+        if let Some(directory) = app.take_shell_request() {
+            open_shell(terminal, app, &directory)?;
+        }
         app.tick();
     }
+    Ok(())
+}
+
+/// La TUI esconde el cursor mientras dibuja: al devolver la terminal hay que
+/// volver a mostrarlo, o el shell queda sin cursor.
+fn show_cursor() -> io::Result<()> {
+    execute!(io::stdout(), Show)
+}
+
+/// Restaura la terminal, corre el shell interactivo y vuelve a la TUI.
+fn open_shell(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    directory: &Path,
+) -> io::Result<()> {
+    ratatui::try_restore()?;
+    show_cursor()?;
+    let outcome = shell::run(directory);
+    *terminal = ratatui::try_init()?;
+    app.after_shell(
+        outcome
+            .err()
+            .map(|err| format!("no se pudo abrir la shell: {err}")),
+    );
     Ok(())
 }
 

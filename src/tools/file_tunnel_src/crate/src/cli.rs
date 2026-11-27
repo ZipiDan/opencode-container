@@ -164,6 +164,7 @@ pub fn print_help() {
     println!("  Ctrl-g                   comprime la cola pendiente en .tar.gz");
     println!("  Ctrl-i / Ctrl-p          comprime la cola pendiente en .zip");
     println!("  Ctrl-d                   descomprime el archivo bajo el cursor");
+    println!("  Ctrl-s                   abre el shell del usuario en la carpeta del panel");
     println!("  a                        agrega el elemento a la cola");
     println!("  Enter                    entra a la carpeta (en archivos no hace nada)");
     println!("  Insert                   agrega o quita de la cola");

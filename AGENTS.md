@@ -279,7 +279,7 @@ gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 ### `file_tunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
-y mover archivos con una TUI de dos paneles. **v0.2.1: sólo modo local**; la
+y mover archivos con una TUI de dos paneles. **v0.2.2: sólo modo local**; la
 etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
 tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
@@ -355,9 +355,11 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
   entra como otro backend, sin tocar la UI. El panel dibuja sólo la ventana
-  visible (`Pane::scroll`, no todas las entradas) y el filtro de búsqueda
-  compara con `eq_ignore_ascii_case` sin asignar memoria por entrada: con
-  200 000 resultados la interfaz queda en ~8 % de un núcleo en reposo.
+  visible (`Pane::scroll`) y la pantalla **se repinta sólo cuando algo cambió**
+  (`needs_redraw`/`poll_timeout`: con nada en curso el bucle se bloquea en
+  `event::poll`), con un único cálculo por panel y por cuadro (`panel_data`:
+  índices, contadores y título). Con 200 000 resultados en reposo el proceso
+  queda en 0 % de CPU.
 - **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (unitarios +
   humo de UI con `TestBackend`), `cargo clippy --all-targets`, y
   `file_tunnel --dump-ui 100x30` para revisar la geometría sin terminal.

@@ -51,84 +51,89 @@ pub fn render(
 
     let compact = inner.width < COMPACT_WIDTH;
     let wide = maximized && inner.width >= WIDE_WIDTH;
-
-    // Al maximizar sobra ancho: el dueño:grupo se adapta al nombre más largo
-    // (hasta 36) y el nombre conserva el resto.
-    let owner_width = if wide {
-        owner_column_width(pane, indices)
-    } else {
-        OWNER_WIDTH
-    };
-    let name_width = if wide {
-        inner
-            .width
-            .saturating_sub(PERM_WIDTH + owner_width + SIZE_WIDTH + FULL_DATE_WIDTH + 4)
-    } else if compact {
-        inner.width
-    } else {
-        inner.width.saturating_sub(SIZE_WIDTH + DATE_WIDTH + 2)
-    };
-
-    // Sólo la ventana visible: armar una fila por entrada en cada cuadro es
-    // inviable con listados de cientos de miles de elementos.
     let viewport = inner.height.saturating_sub(u16::from(wide)) as usize;
-    let total = indices.len();
-    let selected = indices.binary_search(&pane.cursor).ok();
-    let mut offset = pane.scroll.min(total.saturating_sub(viewport));
-    if let Some(position) = selected.filter(|_| viewport > 0) {
-        if position < offset {
-            offset = position;
-        } else if position >= offset + viewport {
-            offset = position + 1 - viewport;
-        }
-    }
-    pane.scroll = offset;
-    let visible = &indices[offset..(offset + viewport).min(total)];
 
-    let rows: Vec<Row> = visible
-        .iter()
-        .map(|&index| &pane.entries[index])
-        .map(|entry| {
-            if wide {
-                Row::new(vec![
-                    name_cell(entry, true, name_width),
-                    permission_cell(entry),
-                    owner_cell(entry),
-                    size_cell(entry),
-                    full_date_cell(entry),
-                ])
-            } else if compact {
-                Row::new(vec![name_cell(entry, false, name_width)])
-            } else {
-                Row::new(vec![
-                    name_cell(entry, false, name_width),
-                    size_cell(entry),
-                    date_cell(entry),
-                ])
+    // Todo lo que lee `visible`/`entries` se arma acá y después se toca el
+    // estado del panel: un solo préstamo inmutable, mutaciones al final.
+    let (rows, widths, selected) = {
+        // Al maximizar sobra ancho: el dueño:grupo se adapta al nombre más
+        // largo (hasta 36) y el nombre conserva el resto.
+        let owner_width = if wide {
+            owner_column_width(pane, indices)
+        } else {
+            OWNER_WIDTH
+        };
+        let name_width = if wide {
+            inner
+                .width
+                .saturating_sub(PERM_WIDTH + owner_width + SIZE_WIDTH + FULL_DATE_WIDTH + 4)
+        } else if compact {
+            inner.width
+        } else {
+            inner.width.saturating_sub(SIZE_WIDTH + DATE_WIDTH + 2)
+        };
+
+        // Sólo la ventana visible: armar una fila por entrada en cada cuadro es
+        // inviable con listados de cientos de miles de elementos.
+        let total = indices.len();
+        let selected = indices.binary_search(&pane.cursor).ok();
+        let mut offset = pane.scroll.min(total.saturating_sub(viewport));
+        if let Some(position) = selected.filter(|_| viewport > 0) {
+            if position < offset {
+                offset = position;
+            } else if position >= offset + viewport {
+                offset = position + 1 - viewport;
             }
-        })
-        .collect();
+        }
+        pane.scroll = offset;
 
-    let widths = if wide {
-        vec![
-            Constraint::Fill(1),
-            Constraint::Length(PERM_WIDTH),
-            Constraint::Length(owner_width),
-            Constraint::Length(SIZE_WIDTH),
-            Constraint::Length(FULL_DATE_WIDTH),
-        ]
-    } else if compact {
-        vec![Constraint::Fill(1)]
-    } else {
-        vec![
-            Constraint::Fill(1),
-            Constraint::Length(SIZE_WIDTH),
-            Constraint::Length(DATE_WIDTH),
-        ]
+        let visible = &indices[offset..(offset + viewport).min(total)];
+        let rows: Vec<Row> = visible
+            .iter()
+            .map(|&index| &pane.entries[index])
+            .map(|entry| {
+                if wide {
+                    Row::new(vec![
+                        name_cell(entry, true, name_width),
+                        permission_cell(entry),
+                        owner_cell(entry),
+                        size_cell(entry),
+                        full_date_cell(entry),
+                    ])
+                } else if compact {
+                    Row::new(vec![name_cell(entry, false, name_width)])
+                } else {
+                    Row::new(vec![
+                        name_cell(entry, false, name_width),
+                        size_cell(entry),
+                        date_cell(entry),
+                    ])
+                }
+            })
+            .collect();
+
+        let widths = if wide {
+            vec![
+                Constraint::Fill(1),
+                Constraint::Length(PERM_WIDTH),
+                Constraint::Length(owner_width),
+                Constraint::Length(SIZE_WIDTH),
+                Constraint::Length(FULL_DATE_WIDTH),
+            ]
+        } else if compact {
+            vec![Constraint::Fill(1)]
+        } else {
+            vec![
+                Constraint::Fill(1),
+                Constraint::Length(SIZE_WIDTH),
+                Constraint::Length(DATE_WIDTH),
+            ]
+        };
+
+        (rows, widths, selected.map(|position| position - offset))
     };
 
-    pane.state
-        .select(selected.map(|position| position - offset));
+    pane.state.select(selected);
 
     let mut table = Table::new(rows, widths)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));

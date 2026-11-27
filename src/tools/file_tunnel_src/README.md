@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.2.1): modo local, completo.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.2.2): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -213,9 +213,10 @@ listado original con su cursor.
   sin límite). Si se alcanza, la cabecera muestra `TOPE N alcanzado` y el
   conteo refleja lo recolectado.
 - El conteo `N de M` no incluye la fila `./` ni `..`.
-- Los listados enormes se dibujan por ventana (sólo las filas visibles) y el
-  filtro compara sin asignar memoria por entrada: escribir en la búsqueda sigue
-  siendo instantáneo y la interfaz no queda trabajando entre tecla y tecla.
+- Los listados enormes se dibujan por ventana (sólo las filas visibles) y la
+  pantalla se repinta **sólo cuando algo cambió**: en reposo el programa no
+  consume CPU, aunque el resultado tenga 200 000 entradas. Escribir en la
+  búsqueda cuesta un filtrado por tecla, no un filtrado por cuadro.
 
 ## Salir con `Q` e integración con el shell
 

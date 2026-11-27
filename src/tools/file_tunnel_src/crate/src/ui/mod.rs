@@ -165,11 +165,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let zones = layout_zones(area, app.visible_count(), app.maximized);
-    header::render(frame, zones.header, app);
-    let left_indices = app.pane_indices(0);
-    let right_indices = app.pane_indices(1);
-    let left_count = app.count_label(0);
-    let right_count = app.count_label(1);
+    // Un solo cálculo por panel y por cuadro: índices, contadores y título.
+    let left = app.panel_data(0);
+    let right = app.panel_data(1);
+    let progress = app.search_progress([&left, &right]);
+    header::render(frame, zones.header, app, progress);
     let left_focus = app.focus == Focus::Left;
     let left_max = app.is_maximized(Focus::Left);
     let right_focus = app.focus == Focus::Right;
@@ -179,8 +179,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             zones.left,
             &mut app.panes[0],
-            &left_indices,
-            &left_count,
+            &left.indices,
+            &left.label,
             left_focus,
             left_max,
         );
@@ -190,8 +190,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             zones.right,
             &mut app.panes[1],
-            &right_indices,
-            &right_count,
+            &right.indices,
+            &right.label,
             right_focus,
             right_max,
         );

@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.2.1 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.2.2 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -150,10 +150,13 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 - `file_tunnel` (búsqueda profunda): el recorrido corre en un hilo aparte y la
   cabecera muestra `Contando… N entradas` cada 5000, así se ve que sigue
   trabajando; `Esc` cancela el conteo y devuelve el listado original.
-- `file_tunnel` (rendimiento): el panel dibuja sólo la ventana visible y el
-  filtro compara sin asignar memoria por entrada, así un listado de búsqueda
-  profunda deja de quemar CPU en reposo (120 000 entradas: ~8 % de un núcleo,
-  antes ~100 %; 30 000: 49 % → 1 %).
+- `file_tunnel` (rendimiento): la pantalla se repinta **sólo cuando algo
+  cambió** (tecla, evento de un worker, aviso que vence): en reposo el bucle se
+  bloquea esperando un evento, sin dibujar. Además cada panel se calcula una
+  sola vez por cuadro (`panel_data` reúne índices, contadores y título) y el
+  panel dibuja sólo la ventana visible. Medido con 200 000 resultados: 9-10 % de
+  CPU en reposo → 0 %, y con filtro escrito 35 % → 0 % (cada cuadro pasó de
+  36,7 ms a 13,1 ms con consulta y de 8,4 ms a 4,5 ms sin consulta).
 - `file_tunnel` (cola): el borrado de un archivo desde un panel también se
   registra en procesados como `eliminado`, con tamaño y hora.
 - `file_tunnel` (diálogos): las rutas y nombres variables se recortan al ancho
@@ -192,7 +195,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 131 tests unitarios + 31 de humo de UI con `TestBackend` y 1
+- `file_tunnel`: 134 tests unitarios + 31 de humo de UI con `TestBackend` y 1
 de ayuda del CLI (`--help`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.

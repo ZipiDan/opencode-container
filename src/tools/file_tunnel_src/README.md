@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.3.0): modo local, completo.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.4.0): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -55,6 +55,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Ctrl-G` | Comprimir la cola pendiente en un `.tar.gz` (gzip) |
 | `Ctrl-I` / `Ctrl-P` | Comprimir la cola pendiente en un `.zip` (deflate) |
 | `Ctrl-D` | Descomprimir el archivo comprimido bajo el cursor |
+| `Ctrl-S` | Abrir el shell del usuario en la carpeta del panel (al salir vuelve la TUI) |
 | `a` | Agregar a la cola y bajar el cursor |
 | `Enter` | Entrar a la carpeta (sobre un archivo no hace nada) |
 | `Insert` | Agregar o quitar de la cola |
@@ -222,6 +223,18 @@ listado original con su cursor.
   de dibujar: mantener la flecha apretada no encola un cuadro por tecla.
 - Crear (`n`, `N`) o renombrar (`r`) refresca **las dos zonas** que estén
   mirando esa carpeta.
+
+## Shell en la carpeta (`Ctrl-S`)
+
+`Ctrl-S` suspende la TUI y abre el **shell del usuario** (`$SHELL`, o `/bin/sh`)
+en la carpeta del panel con foco (si el foco está en la cola, en la de la última
+zona). Hereda la terminal y todo el entorno del proceso: `PATH`, `VIRTUAL_ENV`,
+variables exportadas, etc.; arranca con `-i` para que lea su rc, así que `PS1`,
+alias y el venv activado quedan como en la terminal que lanzó el programa.
+
+Al salir de la shell (`exit` o `Ctrl-D`) se vuelve a la TUI y se recargan los
+paneles, porque el disco pudo cambiar. Una búsqueda profunda en curso se
+conserva: es una foto del árbol.
 
 ## Salir con `Q` e integración con el shell
 

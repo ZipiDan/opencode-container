@@ -629,6 +629,8 @@ pub struct App {
     deep_scan: Option<DeepScanRun>,
     /// Hay que repintar: la pantalla sólo se redibuja cuando algo cambió.
     redraw: bool,
+    /// `Ctrl-S`: carpeta donde el bucle debe abrir la shell del usuario.
+    shell_request: Option<PathBuf>,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -674,6 +676,7 @@ impl App {
             deep_limit: config.deep_limit,
             deep_scan: None,
             redraw: true,
+            shell_request: None,
             maximized: None,
             dialog: None,
             transfer: None,
@@ -893,6 +896,39 @@ impl App {
             truncated: false,
             origin_cursor,
         });
+    }
+
+    /// `Ctrl-S`: pide abrir el shell del usuario en la carpeta con foco (si el
+    /// foco está en la cola, en la de la última zona). Lo ejecuta el bucle.
+    fn request_shell(&mut self) {
+        self.shell_request = Some(self.current_zone_dir());
+    }
+
+    /// El bucle consume la petición y le entrega la terminal al shell.
+    pub fn take_shell_request(&mut self) -> Option<PathBuf> {
+        self.shell_request.take()
+    }
+
+    /// Al volver de la shell el disco pudo cambiar: se recargan los paneles
+    /// (una búsqueda profunda es una foto del árbol y no se toca) y se repinta.
+    pub fn after_shell(&mut self, error: Option<String>) {
+        for index in 0..2 {
+            if !self.pane_in_deep_search(index) {
+                self.reload_pane(index);
+            }
+        }
+        self.mark_redraw();
+        if let Some(error) = error {
+            self.set_message(error);
+        }
+    }
+
+    /// La zona tiene una búsqueda profunda activa (lista virtual del árbol).
+    fn pane_in_deep_search(&self, index: usize) -> bool {
+        let focus = [Focus::Left, Focus::Right][index];
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.deep && search.target == focus)
     }
 
     /// `S`: recorre el árbol en segundo hilo; la UI sigue dibujando el avance.
@@ -1468,6 +1504,9 @@ impl App {
                 self.dialog = Some(Dialog::Help)
             }
             KeyCode::Char('o') => self.activate_queue(),
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.request_shell()
+            }
             KeyCode::Char('s') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.start_search()
             }
@@ -1633,11 +1672,7 @@ impl App {
     /// en búsqueda profunda muestra una foto del árbol, así que no se toca.
     fn refresh_folder(&mut self, folder: &Path) {
         for index in 0..2 {
-            let focus = [Focus::Left, Focus::Right][index];
-            let deep = self
-                .search
-                .as_ref()
-                .is_some_and(|search| search.deep && search.target == focus);
+            let deep = self.pane_in_deep_search(index);
             if self.panes[index].cwd.as_path() == folder && !deep {
                 self.reload_pane(index);
             }
@@ -3230,6 +3265,10 @@ mod tests {
             .collect()
     }
 
+    fn press_ctrl(app: &mut App, ch: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -4791,6 +4830,63 @@ mod tests {
             app.panes[0].visible,
             vec![42],
             "escribir sí rehace el filtro"
+        );
+    }
+
+    #[test]
+    fn ctrl_s_pide_la_shell_en_la_carpeta_del_panel() {
+        let (_dir, mut app) = setup();
+        press_ctrl(&mut app, 's');
+
+        assert_eq!(app.take_shell_request(), Some(app.panes[0].cwd.clone()));
+        assert_eq!(
+            app.take_shell_request(),
+            None,
+            "la petición se consume una sola vez"
+        );
+    }
+
+    #[test]
+    fn ctrl_s_con_foco_en_la_cola_usa_la_ultima_zona() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Tab); // Zona 2
+        press(&mut app, KeyCode::Char('o')); // cola desde la Zona 2
+        press_ctrl(&mut app, 's');
+
+        assert_eq!(app.take_shell_request(), Some(app.panes[1].cwd.clone()));
+    }
+
+    #[test]
+    fn despues_de_la_shell_se_recargan_los_paneles() {
+        let (dir, mut app) = setup();
+        // Lo que "hizo" el usuario en la shell.
+        std::fs::write(dir.path().join("izquierda/desde-shell.txt"), b"x").unwrap();
+        app.clear_redraw();
+
+        app.after_shell(None);
+
+        assert!(app.panes[0]
+            .entries
+            .iter()
+            .any(|entry| entry.name == "desde-shell.txt"));
+        assert!(app.needs_redraw(), "al volver se repinta");
+    }
+
+    #[test]
+    fn despues_de_la_shell_la_busqueda_profunda_sigue_abierta() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub")).unwrap();
+        std::fs::write(dir.path().join("izquierda/sub/a.txt"), b"x").unwrap();
+        app.reload_pane(0);
+        press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
+        assert!(app.search.as_ref().unwrap().deep);
+
+        app.after_shell(None);
+
+        assert!(
+            app.search.as_ref().unwrap().deep,
+            "la foto del árbol no se recarga"
         );
     }
 

@@ -143,6 +143,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("Ctrl-g", "comprimir la cola en .tar.gz"),
         ("Ctrl-i / Ctrl-p", "comprimir la cola en .zip"),
         ("Ctrl-d", "descomprimir el archivo bajo el cursor"),
+        ("Ctrl-s", "abrir el shell del usuario en la carpeta"),
         ("h / F1", "esta ayuda"),
         ("Esc", "sale de la búsqueda · corta el conteo · cancelar"),
         ("Q", "salir dejando la carpeta para cd"),

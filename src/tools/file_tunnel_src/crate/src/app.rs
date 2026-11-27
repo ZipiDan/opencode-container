@@ -301,6 +301,14 @@ pub enum CompressFocus {
     Zone,
 }
 
+/// Lista de autocompletado de rutas: carpetas que empiezan con lo escrito.
+pub struct PathCompletion {
+    /// Texto hasta la última `/`, que se conserva al insertar la opción.
+    pub prefix: String,
+    pub options: Vec<String>,
+    pub selected: usize,
+}
+
 /// Qué se crea en la carpeta del panel: `n` un archivo, `N`/F7 una carpeta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewKind {
@@ -319,6 +327,13 @@ pub enum Dialog {
         path: PathBuf,
         input: String,
         error: Option<String>,
+    },
+    /// `1`/`2`: editor de la ruta de una zona, con autocompletado por `Tab`.
+    Path {
+        zone: usize,
+        input: String,
+        error: Option<String>,
+        completion: Option<PathCompletion>,
     },
     Compress {
         format: archive::Format,
@@ -1553,6 +1568,12 @@ impl App {
             KeyCode::Delete => self.remove_queue_item(),
             KeyCode::F(5) | KeyCode::Char('c') => self.start_transfer(Mode::Copy),
             KeyCode::F(6) | KeyCode::Char('m') => self.start_transfer(Mode::Move),
+            KeyCode::Char('1') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_path_dialog(0)
+            }
+            KeyCode::Char('2') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_path_dialog(1)
+            }
             KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_create_dialog(NewKind::File)
             }
@@ -1572,6 +1593,86 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// `1`/`2`: editor de la ruta del panel (`zone` 0 = Zona 1, 1 = Zona 2).
+    fn open_path_dialog(&mut self, zone: usize) {
+        // Arranca con la ruta actual y `/` final: se sigue escribiendo o se
+        // completa con `Tab` sin tener que borrar nada (Ctrl-U limpia).
+        let mut input = self.panes[zone].cwd.display().to_string();
+        if !input.ends_with('/') {
+            input.push('/');
+        }
+        self.dialog = Some(Dialog::Path {
+            zone,
+            input,
+            error: None,
+            completion: None,
+        });
+    }
+
+    /// `Tab`: completa con la única carpeta que empieza con lo escrito o
+    /// devuelve las opciones para elegir con las flechas.
+    fn path_tab(&self, zone: usize, input: &str) -> Result<PathTab, String> {
+        let base = self.panes[zone].cwd.clone();
+        let (directory, name_prefix) = split_path(input);
+        // Sin carpeta escrita se completa desde la carpeta actual de la zona.
+        let target = if directory.is_empty() {
+            base
+        } else {
+            resolve_path(directory, &base)
+        };
+        let prefix = name_prefix.to_lowercase();
+        let mut matches: Vec<String> = fs::child_dirs(&target)
+            .map_err(|err| format!("no se pudo leer {}: {err}", target.display()))?
+            .into_iter()
+            .filter(|name| name.to_lowercase().starts_with(&prefix))
+            .collect();
+
+        match matches.len() {
+            0 if name_prefix.is_empty() => Err(format!("sin subcarpetas en {}", target.display())),
+            0 => Err(format!("sin coincidencias para «{name_prefix}»")),
+            1 => Ok(PathTab::Filled(format!(
+                "{directory}{}/",
+                matches.remove(0)
+            ))),
+            _ => Ok(PathTab::Options(PathCompletion {
+                prefix: directory.to_string(),
+                options: matches,
+                selected: 0,
+            })),
+        }
+    }
+
+    /// `Enter`: valida la ruta y recarga esa zona con el resultado.
+    fn apply_path(&mut self, zone: usize, input: &str) -> Result<(), String> {
+        let text = input.trim();
+        if text.is_empty() {
+            return Err("el path no puede quedar vacío".to_string());
+        }
+        let base = self.panes[zone].cwd.clone();
+        let target = resolve_path(text, &base);
+        if !target.is_dir() {
+            return Err(format!("no es una carpeta: {}", target.display()));
+        }
+        let target = std::fs::canonicalize(&target).unwrap_or(target);
+
+        let focus = [Focus::Left, Focus::Right][zone];
+        if self.search_target() == Some(focus) {
+            self.search = None;
+            self.search_backup = None;
+        }
+        let show_hidden = self.show_hidden;
+        self.panes[zone]
+            .change_dir(target.clone(), show_hidden)
+            .map_err(|err| format!("no se pudo abrir: {err}"))?;
+
+        self.dialog = None;
+        self.focus = focus;
+        self.maximized = None;
+        let title = self.panes[zone].zone.title();
+        self.set_message(format!("{title} → {}", target.display()));
+        Ok(())
     }
 
     /// `n` crea un archivo; `N`/F7 una carpeta. Siempre en el panel con foco.
@@ -2488,6 +2589,71 @@ impl App {
                 };
                 self.dialog = Some(Dialog::Rename { path, input, error });
             }
+            Dialog::Path {
+                zone,
+                mut input,
+                mut completion,
+                ..
+            } => {
+                let mut error = None;
+                match key.code {
+                    KeyCode::Esc => {
+                        // El primer Esc cierra la lista; el siguiente cancela.
+                        if completion.take().is_none() {
+                            self.dialog = None;
+                            return;
+                        }
+                    }
+                    KeyCode::Tab => match completion.as_mut() {
+                        Some(list) => {
+                            list.selected = (list.selected + 1) % list.options.len();
+                        }
+                        None => match self.path_tab(zone, &input) {
+                            Ok(PathTab::Filled(text)) => input = text,
+                            Ok(PathTab::Options(list)) => completion = Some(list),
+                            Err(message) => error = Some(message),
+                        },
+                    },
+                    KeyCode::Up | KeyCode::Down if completion.is_some() => {
+                        if let Some(list) = completion.as_mut() {
+                            let step = if key.code == KeyCode::Up { -1 } else { 1 };
+                            let last = list.options.len().saturating_sub(1) as isize;
+                            list.selected = (list.selected as isize + step).clamp(0, last) as usize;
+                        }
+                    }
+                    KeyCode::Enter => match completion.take() {
+                        // Aceptar la carpeta sugerida y seguir editando.
+                        Some(list) => {
+                            input = format!("{}{}/", list.prefix, list.options[list.selected]);
+                        }
+                        None => match self.apply_path(zone, &input) {
+                            // `apply_path` cierra el diálogo al cambiar la zona.
+                            Ok(()) => return,
+                            Err(message) => error = Some(message),
+                        },
+                    },
+                    KeyCode::Backspace => {
+                        input.pop();
+                        completion = None;
+                    }
+                    // Ctrl-U: limpia el campo para escribir otra ruta.
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.clear();
+                        completion = None;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.push(ch);
+                        completion = None;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Path {
+                    zone,
+                    input,
+                    error,
+                    completion,
+                });
+            }
             Dialog::Compress {
                 format,
                 mut input,
@@ -3125,6 +3291,40 @@ fn entry_visible(entry: &Entry, query: &str) -> bool {
         EntryKind::Parent => false,
         EntryKind::SearchCancel => true,
         _ => matches_query(&entry.name, query),
+    }
+}
+
+/// Resultado de `Tab` en el editor de rutas.
+enum PathTab {
+    /// Se completó en el campo: seguir editando.
+    Filled(String),
+    /// Hay varias carpetas: mostrar la lista para elegir.
+    Options(PathCompletion),
+}
+
+/// Separa lo escrito en (carpetas con `/` final, prefijo del nombre).
+fn split_path(text: &str) -> (&str, &str) {
+    match text.rfind('/') {
+        Some(position) => (&text[..=position], &text[position + 1..]),
+        None => ("", text),
+    }
+}
+
+/// Resuelve lo escrito: `~` al home, lo absoluto tal cual y lo relativo a
+/// `base`. No toca el disco: valida quien la usa.
+fn resolve_path(text: &str, base: &Path) -> PathBuf {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('~') {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        return home.join(rest.trim_start_matches('/'));
+    }
+    let path = PathBuf::from(text);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
     }
 }
 
@@ -4831,6 +5031,248 @@ mod tests {
             vec![42],
             "escribir sí rehace el filtro"
         );
+    }
+
+    #[test]
+    fn split_path_separa_carpetas_y_nombre() {
+        assert_eq!(split_path("/usr/lo"), ("/usr/", "lo"));
+        assert_eq!(split_path("abc"), ("", "abc"));
+        assert_eq!(split_path("/"), ("/", ""));
+    }
+
+    #[test]
+    fn resolve_path_maneja_home_relativas_y_absolutas() {
+        let base = Path::new("/tmp/base");
+        assert_eq!(resolve_path("/x/y", base), PathBuf::from("/x/y"));
+        assert_eq!(resolve_path("sub", base), PathBuf::from("/tmp/base/sub"));
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        assert_eq!(
+            resolve_path("~/docs", base),
+            PathBuf::from(format!("{home}/docs"))
+        );
+    }
+
+    #[test]
+    fn uno_y_dos_abren_el_editor_con_la_ruta_actual() {
+        let (_dir, mut app) = setup();
+        let actual = format!("{}/", app.panes[0].cwd.display());
+
+        press(&mut app, KeyCode::Char('1'));
+        match &app.dialog {
+            Some(Dialog::Path { zone, input, .. }) => {
+                assert_eq!(*zone, 0);
+                assert_eq!(*input, actual, "la casilla arranca con la ruta actual");
+            }
+            _ => panic!("esperaba el editor de rutas"),
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+
+        press(&mut app, KeyCode::Char('2'));
+        assert!(matches!(app.dialog, Some(Dialog::Path { zone: 1, .. })));
+    }
+
+    #[test]
+    fn ctrl_u_limpia_el_campo_de_la_ruta() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('1'));
+        press_ctrl(&mut app, 'u');
+        match &app.dialog {
+            Some(Dialog::Path { input, .. }) => assert!(input.is_empty()),
+            _ => panic!("esperaba el editor de rutas"),
+        }
+    }
+
+    #[test]
+    fn el_editor_de_rutas_cambia_la_zona_con_un_path_absoluto() {
+        let (dir, mut app) = setup();
+        let destino = dir.path().join("derecha");
+
+        press(&mut app, KeyCode::Char('1'));
+        press_ctrl(&mut app, 'u');
+        for ch in destino.display().to_string().chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.dialog.is_none());
+        assert_eq!(app.panes[0].cwd, std::fs::canonicalize(&destino).unwrap());
+        assert_eq!(app.focus, Focus::Left);
+        assert!(app.message_text().unwrap().contains("Zona 1"));
+    }
+
+    #[test]
+    fn el_editor_de_rutas_resuelve_relativas_desde_la_zona_editada() {
+        let (_dir, mut app) = setup();
+        // Zona 1 = izquierda (tiene carpeta/), Zona 2 = derecha.
+        press(&mut app, KeyCode::Char('2'));
+        press_ctrl(&mut app, 'u');
+        for ch in "../izquierda/carpeta".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.dialog.is_none());
+        assert!(app.panes[1].cwd.ends_with("carpeta"));
+        assert_eq!(app.focus, Focus::Right);
+    }
+
+    #[test]
+    fn un_path_invalido_se_rechaza_y_no_cambia_la_zona() {
+        let (_dir, mut app) = setup();
+        let antes = app.panes[0].cwd.clone();
+        let escrito = "/no/existe/esta/carpeta";
+
+        press(&mut app, KeyCode::Char('1'));
+        press_ctrl(&mut app, 'u');
+        for ch in escrito.chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Path {
+                error: Some(error), ..
+            }) => assert!(error.contains("no es una carpeta"), "{error}"),
+            _ => panic!("el diálogo sigue abierto con el error"),
+        }
+        assert_eq!(app.panes[0].cwd, antes);
+
+        for _ in 0..escrito.len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Path {
+                error: Some(error), ..
+            }) => assert!(error.contains("vacío"), "{error}"),
+            _ => panic!("esperaba el error de path vacío"),
+        }
+        assert_eq!(app.panes[0].cwd, antes);
+    }
+
+    #[test]
+    fn esc_en_el_editor_deja_el_path_anterior() {
+        let (_dir, mut app) = setup();
+        let antes = app.panes[0].cwd.clone();
+        press(&mut app, KeyCode::Char('1'));
+        for ch in "otra/cosa".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Esc);
+
+        assert!(app.dialog.is_none());
+        assert_eq!(app.panes[0].cwd, antes);
+    }
+
+    #[test]
+    fn tab_completa_cuando_hay_una_sola_coincidencia() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir(dir.path().join("izquierda/unica")).unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('1'));
+        for ch in "un".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        match &app.dialog {
+            Some(Dialog::Path {
+                input, completion, ..
+            }) => {
+                assert!(input.ends_with("/unica/"), "{input}");
+                assert!(completion.is_none(), "se completa directo");
+            }
+            _ => panic!("esperaba el editor de rutas"),
+        }
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.panes[0].cwd.ends_with("unica"));
+    }
+
+    #[test]
+    fn tab_con_varias_opciones_muestra_la_lista_y_enter_inserta() {
+        let (dir, mut app) = setup();
+        for name in ["alfa", "beta"] {
+            std::fs::create_dir(dir.path().join("izquierda").join(name)).unwrap();
+        }
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Tab);
+        match &app.dialog {
+            Some(Dialog::Path {
+                completion: Some(list),
+                ..
+            }) => {
+                assert_eq!(
+                    list.options,
+                    vec![
+                        "alfa".to_string(),
+                        "beta".to_string(),
+                        "carpeta".to_string()
+                    ]
+                );
+                assert_eq!(list.selected, 0);
+            }
+            _ => panic!("esperaba la lista de opciones"),
+        }
+
+        // Flecha abajo y Enter: inserta «beta/» y sigue editando.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Path {
+                input, completion, ..
+            }) => {
+                assert!(input.ends_with("/beta/"), "{input}");
+                assert!(completion.is_none(), "Enter cierra la lista");
+            }
+            _ => panic!("el diálogo sigue abierto para seguir editando"),
+        }
+
+        // Segundo Enter: aplica la ruta.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert!(app.panes[0].cwd.ends_with("beta"));
+    }
+
+    #[test]
+    fn esc_cierra_la_lista_sin_cancelar_el_editor() {
+        let (dir, mut app) = setup();
+        for name in ["alfa", "beta"] {
+            std::fs::create_dir(dir.path().join("izquierda").join(name)).unwrap();
+        }
+        app.reload_pane(0);
+        let antes = app.panes[0].cwd.clone();
+
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Esc);
+        match &app.dialog {
+            Some(Dialog::Path { completion, .. }) => assert!(completion.is_none()),
+            _ => panic!("el primer Esc sólo cierra la lista"),
+        }
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.panes[0].cwd, antes);
+    }
+
+    #[test]
+    fn tab_avisa_si_no_hay_coincidencias() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('1'));
+        for ch in "zzz".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+
+        match &app.dialog {
+            Some(Dialog::Path {
+                error: Some(error), ..
+            }) => assert!(error.contains("sin coincidencias"), "{error}"),
+            _ => panic!("esperaba el aviso de sin coincidencias"),
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.4.0): modo local, completo.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.5.0): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -223,6 +223,22 @@ listado original con su cursor.
   de dibujar: mantener la flecha apretada no encola un cuadro por tecla.
 - Crear (`n`, `N`) o renombrar (`r`) refresca **las dos zonas** que estén
   mirando esa carpeta.
+
+## Editar la ruta de una zona (`1` / `2`)
+
+`1` y `2` abren el editor de la ruta de la Zona 1 y la Zona 2, sin importar dónde
+esté el foco. La casilla arranca **con la ruta actual** (y `/` final) para
+seguir escribiendo encima; `Ctrl-U` la limpia si querés empezar de cero.
+
+- **`Enter`** valida y aplica: tiene que ser una carpeta existente. Acepta rutas
+  absolutas, relativas a la carpeta actual de esa zona y `~` para el home. Si no
+  es válida, el diálogo sigue abierto con el error y la zona no cambia.
+  Al aplicar, el foco pasa a esa zona y se recarga.
+- **`Tab`** autocompleta con las subcarpetas: si hay una sola coincidencia la
+  escribe y agrega `/`; si hay varias muestra la lista, se recorre con `↑`/`↓`
+  (o `Tab`) y `Enter` inserta la elegida para seguir editando.
+- **`Esc`** cierra la lista si está abierta; de nuevo `Esc` descarta todo y deja
+  la ruta anterior.
 
 ## Shell en la carpeta (`Ctrl-S`)
 

@@ -8,7 +8,6 @@
 //! un backend remoto detrás del mismo estado de aplicación.
 
 use std::io::{self, Write};
-use std::time::Duration;
 
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config};
@@ -16,8 +15,6 @@ use file_tunnel_core::ui;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::Terminal;
-
-const TICK: Duration = Duration::from_millis(100);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,13 +76,23 @@ fn run_tui(config: Config) -> io::Result<()> {
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.should_quit {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        // Sólo se repinta si algo cambió: en reposo el bucle duerme en `poll`.
+        if app.needs_redraw() {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            app.clear_redraw();
+        }
 
-        if event::poll(TICK)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    app.handle_key(key);
-                }
+        // Con algo en curso se mira cada `TICK`; en reposo se bloquea hasta
+        // que llegue un evento, sin gastar CPU.
+        let ready = match app.poll_timeout() {
+            Some(timeout) => event::poll(timeout)?,
+            None => true,
+        };
+        if ready {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                // Un cambio de tamaño (u otro evento) invalida la pantalla.
+                _ => app.mark_redraw(),
             }
         }
         app.tick();

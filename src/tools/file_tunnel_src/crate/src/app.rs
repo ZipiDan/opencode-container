@@ -29,6 +29,8 @@ use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
 
 /// Cuánto vive un mensaje efímero en la barra de estado.
 pub const MESSAGE_LIFETIME: Duration = Duration::from_secs(6);
+/// Cadencia de la UI cuando hay algo en curso (transferencia, conteo, aviso).
+pub const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -524,6 +526,17 @@ impl DecompressionRun {
     }
 }
 
+/// Datos de un panel para un cuadro: índices visibles y contadores.
+pub struct PanelData {
+    pub indices: Vec<usize>,
+    /// Coincidencias reales, sin la fila `./`.
+    pub matches: usize,
+    /// Entradas del listado, sin `..` ni `./`.
+    pub total: usize,
+    /// Texto del título: el total, `N de M` o `contando`.
+    pub label: String,
+}
+
 /// Escaneo profundo en curso: hilo, panel destino y lo que lleva contado.
 struct DeepScanRun {
     handle: deep_scan::Handle,
@@ -545,6 +558,8 @@ pub struct App {
     pub deep_limit: usize,
     /// Búsqueda profunda en curso: el árbol se recorre en otro hilo.
     deep_scan: Option<DeepScanRun>,
+    /// Hay que repintar: la pantalla sólo se redibuja cuando algo cambió.
+    redraw: bool,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -589,6 +604,7 @@ impl App {
             search_backup: None,
             deep_limit: config.deep_limit,
             deep_scan: None,
+            redraw: true,
             maximized: None,
             dialog: None,
             transfer: None,
@@ -706,17 +722,7 @@ impl App {
     /// Índices visibles de un panel. Con búsqueda activa se oculta `..` y se
     /// mantiene siempre la fila `./`; sin búsqueda, el listado completo.
     pub fn pane_indices(&self, index: usize) -> Vec<usize> {
-        let Some(query) = self.pane_query(index) else {
-            return (0..self.panes[index].entries.len()).collect();
-        };
-
-        self.panes[index]
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry_visible(entry, query))
-            .map(|(position, _)| position)
-            .collect()
+        visible_indices(&self.panes[index].entries, self.pane_query(index))
     }
 
     /// Consulta de búsqueda que filtra el panel, si está activa.
@@ -728,20 +734,36 @@ impl App {
             .map(|search| search.query.as_str())
     }
 
-    /// Contador que va en el título del panel: el total, o `N de M` al buscar.
-    pub fn count_label(&self, index: usize) -> String {
-        if self
+    /// Todo lo que el dibujo necesita de un panel, calculado una sola vez.
+    pub fn panel_data(&self, index: usize) -> PanelData {
+        let indices = self.pane_indices(index);
+        let pane = &self.panes[index];
+        let matches = indices
+            .iter()
+            .filter(|&&position| pane.entries[position].kind != EntryKind::SearchCancel)
+            .count();
+        let total = pane
+            .entries
+            .iter()
+            .filter(|entry| !matches!(entry.kind, EntryKind::Parent | EntryKind::SearchCancel))
+            .count();
+        let label = if self
             .deep_scan
             .as_ref()
             .is_some_and(|run| run.index == index)
         {
-            return "contando".to_string();
+            "contando".to_string()
+        } else if self.pane_query(index).is_some() {
+            format!("{matches} de {total}")
+        } else {
+            total.to_string()
+        };
+        PanelData {
+            indices,
+            matches,
+            total,
+            label,
         }
-        if self.pane_query(index).is_none() {
-            return self.panes[index].item_count().to_string();
-        }
-        let (matches, total) = self.search_counts(index);
-        format!("{matches} de {total}")
     }
 
     fn queue_query(&self) -> Option<&str> {
@@ -752,10 +774,10 @@ impl App {
     }
 
     /// (coincidencias, total de la zona) para la cabecera de búsqueda.
-    pub fn search_progress(&self) -> (usize, usize) {
+    pub fn search_progress(&self, panels: [&PanelData; 2]) -> (usize, usize) {
         match self.search_target() {
-            Some(Focus::Left) => self.search_counts(0),
-            Some(Focus::Right) => self.search_counts(1),
+            Some(Focus::Left) => (panels[0].matches, panels[0].total),
+            Some(Focus::Right) => (panels[1].matches, panels[1].total),
             Some(Focus::Queue) => (
                 self.visible_count(),
                 self.queue
@@ -765,22 +787,6 @@ impl App {
             ),
             None => (0, 0),
         }
-    }
-
-    /// Coincidencias y total reales de un panel, sin `..` ni la fila `./`.
-    fn search_counts(&self, index: usize) -> (usize, usize) {
-        let query = self.pane_query(index).unwrap_or_default();
-        let matches = self.panes[index]
-            .entries
-            .iter()
-            .filter(|entry| entry.kind != EntryKind::SearchCancel && entry_visible(entry, query))
-            .count();
-        let total = self.panes[index]
-            .entries
-            .iter()
-            .filter(|entry| !matches!(entry.kind, EntryKind::Parent | EntryKind::SearchCancel))
-            .count();
-        (matches, total)
     }
 
     fn start_search(&mut self) {
@@ -1228,6 +1234,9 @@ impl App {
             }
         }
 
+        if !events.is_empty() {
+            self.redraw = true;
+        }
         for event in events {
             match event {
                 deep_scan::Event::Progress(count) => {
@@ -1269,13 +1278,40 @@ impl App {
         if let Some((_, at)) = &self.message {
             if at.elapsed() >= MESSAGE_LIFETIME {
                 self.message = None;
+                self.redraw = true;
             }
         }
     }
 
     // ---------------------------------------------------------------- teclas
 
+    /// Marca la pantalla para repintar en el próximo ciclo.
+    pub fn mark_redraw(&mut self) {
+        self.redraw = true;
+    }
+
+    pub fn clear_redraw(&mut self) {
+        self.redraw = false;
+    }
+
+    /// ¿Hace falta dibujar? Sin cambios y sin nada en curso, el bucle duerme:
+    /// así un listado enorme en reposo no consume CPU.
+    pub fn needs_redraw(&self) -> bool {
+        self.redraw || self.is_busy() || self.deep_scan.is_some()
+    }
+
+    /// Espera máxima del bucle antes de volver a mirar el estado. `None`
+    /// bloquea hasta que llegue un evento de la terminal.
+    pub fn poll_timeout(&self) -> Option<Duration> {
+        if self.is_busy() || self.deep_scan.is_some() {
+            return Some(TICK);
+        }
+        let (_, at) = self.message.as_ref()?;
+        Some(MESSAGE_LIFETIME.saturating_sub(at.elapsed()).min(TICK))
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.redraw = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.transfer.is_some() {
                 self.cancel_transfer();
@@ -2413,6 +2449,7 @@ impl App {
     pub fn tick(&mut self) {
         self.expire_message();
         self.poll_deep_scan();
+        let mut changed = false;
 
         let mut events = Vec::new();
         let mut worker_lost = false;
@@ -2473,6 +2510,9 @@ impl App {
                 }
             }
         }
+
+        changed |= !events.is_empty() || !delete_events.is_empty();
+        changed |= !extract_events.is_empty() || !archive_events.is_empty();
 
         let mut finished = None;
         for event in events {
@@ -2694,6 +2734,9 @@ impl App {
                 self.finalize_session(run.mode);
             }
         }
+        if changed {
+            self.redraw = true;
+        }
     }
 
     fn finish_transfer(&mut self, cancelled: bool) {
@@ -2820,7 +2863,19 @@ fn apply_choice(item: &mut QueueItem, choice: ConflictChoice) {
     }
 }
 
-/// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
+/// Índices que se muestran: todo el listado, o el filtro de búsqueda.
+fn visible_indices(entries: &[Entry], query: Option<&str>) -> Vec<usize> {
+    match query {
+        Some(query) => entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry_visible(entry, query))
+            .map(|(position, _)| position)
+            .collect(),
+        None => (0..entries.len()).collect(),
+    }
+}
+
 /// Qué entradas se ven con la búsqueda activa: `..` se oculta y la fila `./`
 /// (cancelar) está siempre.
 fn entry_visible(entry: &Entry, query: &str) -> bool {
@@ -2831,6 +2886,7 @@ fn entry_visible(entry: &Entry, query: &str) -> bool {
     }
 }
 
+/// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
 fn matches_query(text: &str, query: &str) -> bool {
     if query.is_empty() {
         return true;
@@ -2914,6 +2970,10 @@ mod tests {
             cwd_file: None,
             deep_limit: crate::cli::DEFAULT_DEEP_LIMIT,
         }
+    }
+
+    fn progress(app: &App) -> (usize, usize) {
+        app.search_progress([&app.panel_data(0), &app.panel_data(1)])
     }
 
     fn real_indices(app: &App, index: usize) -> Vec<usize> {
@@ -4041,7 +4101,7 @@ mod tests {
     fn el_conteo_de_busqueda_no_incluye_la_fila_punto() {
         let (_dir, mut app) = setup();
         press(&mut app, KeyCode::Char('s'));
-        assert_eq!(app.search_progress(), (2, 2));
+        assert_eq!(progress(&app), (2, 2));
     }
 
     #[test]
@@ -4061,7 +4121,7 @@ mod tests {
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
         assert!(!app.search.as_ref().unwrap().truncated);
-        assert_eq!(app.search_progress(), (3, 3));
+        assert_eq!(progress(&app), (3, 3));
         assert_eq!(app.panes[0].entries.len(), 4, "tres resultados + ./");
     }
 
@@ -4082,7 +4142,7 @@ mod tests {
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
         assert!(app.search.as_ref().unwrap().truncated);
-        assert_eq!(app.search_progress(), (2, 2));
+        assert_eq!(progress(&app), (2, 2));
         assert_eq!(app.panes[0].entries.len(), 3, "dos resultados + ./");
     }
 
@@ -4136,7 +4196,7 @@ mod tests {
             1,
             "mientras cuenta sólo está la fila de cancelar"
         );
-        assert_eq!(app.count_label(0), "contando");
+        assert_eq!(app.panel_data(0).label, "contando");
 
         // Las teclas de navegación no hacen nada hasta que hay resultado.
         press(&mut app, KeyCode::Down);
@@ -4153,7 +4213,7 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.name == "a.txt" && entry.hint.as_deref() == Some("sub")));
-        assert_ne!(app.count_label(0), "contando");
+        assert_ne!(app.panel_data(0).label, "contando");
     }
 
     #[test]
@@ -4211,6 +4271,50 @@ mod tests {
         assert_eq!(app.panes[0].cwd, root);
         assert_eq!(app.panes[0].entries.len(), original_len);
         assert_eq!(app.panes[0].cursor, original_cursor);
+    }
+
+    #[test]
+    fn la_ui_no_repinta_si_nada_cambio() {
+        let (_dir, mut app) = setup();
+        app.clear_redraw();
+        assert!(!app.needs_redraw(), "en reposo no se repinta");
+        assert_eq!(app.poll_timeout(), None, "el bucle duerme hasta un evento");
+
+        press(&mut app, KeyCode::Down);
+        assert!(app.needs_redraw(), "una tecla pide repintar");
+        app.clear_redraw();
+        assert!(!app.needs_redraw());
+    }
+
+    #[test]
+    fn con_operacion_en_curso_repinta_en_cada_tick() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::F(5));
+        app.clear_redraw();
+
+        assert!(app.needs_redraw(), "con transferencia en curso se repinta");
+        assert_eq!(app.poll_timeout(), Some(TICK));
+        wait_finish(&mut app);
+    }
+
+    #[test]
+    fn el_aviso_temporal_no_fuerza_repintar_pero_despierta_el_bucle() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.message_text().is_some());
+
+        app.clear_redraw();
+        assert!(
+            !app.needs_redraw(),
+            "el aviso queda en pantalla sin repintar cada cuadro"
+        );
+        assert!(
+            app.poll_timeout().is_some_and(|timeout| timeout <= TICK),
+            "el bucle se despierta para poder retirarlo"
+        );
     }
 
     #[test]

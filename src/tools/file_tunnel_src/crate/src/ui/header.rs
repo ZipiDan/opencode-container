@@ -16,9 +16,9 @@ use super::{zone_block, zone_title};
 use crate::app::{App, Focus, Pane};
 use crate::format::{sanitize, truncate_middle, truncate_start};
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)) {
     if let Some(search) = &app.search {
-        render_search(frame, area, app, search);
+        render_search(frame, area, app, search, progress);
         return;
     }
 
@@ -33,7 +33,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_search(frame: &mut Frame, area: Rect, app: &App, search: &crate::app::SearchState) {
+fn render_search(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    search: &crate::app::SearchState,
+    progress: (usize, usize),
+) {
     let block = zone_block(zone_title(" Buscar ".to_string(), true), true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -50,7 +56,7 @@ fn render_search(frame: &mut Frame, area: Rect, app: &App, search: &crate::app::
     };
     let available = (inner.width as usize).saturating_sub(prefix.len() + 1);
     let query = truncate_start(&sanitize(&search.query), available);
-    let (found, total) = app.search_progress();
+    let (found, total) = progress;
     let hint = if let Some(scanned) = app.scan_progress() {
         format!("Contando… {scanned} entradas · Esc cancela")
     } else if search.deep {

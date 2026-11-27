@@ -10,6 +10,7 @@ use std::env;
 use std::path::PathBuf;
 
 pub const DEFAULT_DUMP_SIZE: (u16, u16) = (100, 30);
+pub const DEFAULT_DEEP_LIMIT: usize = 200_000;
 
 pub struct Config {
     pub left: PathBuf,
@@ -18,6 +19,8 @@ pub struct Config {
     pub show_hidden: bool,
     /// Archivo donde `Q` escribe la carpeta elegida (integración con el shell).
     pub cwd_file: Option<PathBuf>,
+    /// Tope de entradas de la búsqueda profunda (`S`).
+    pub deep_limit: usize,
 }
 
 pub enum Action {
@@ -33,6 +36,7 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
     let mut verify = false;
     let mut show_hidden = false;
     let mut cwd_file: Option<PathBuf> = None;
+    let mut deep_limit: Option<usize> = None;
     let mut dump: Option<(u16, u16)> = None;
 
     let mut iter = args.iter();
@@ -47,6 +51,15 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
                     .next()
                     .ok_or_else(|| "--cwd-file necesita una ruta".to_string())?;
                 cwd_file = Some(PathBuf::from(value));
+            }
+            "--deep-limit" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--deep-limit necesita un número".to_string())?;
+                let limit = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--deep-limit inválido: {value}"))?;
+                deep_limit = Some(limit);
             }
             "--dump-ui" => {
                 let size = match iter.next() {
@@ -81,6 +94,7 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
         verify,
         show_hidden,
         cwd_file,
+        deep_limit: deep_limit.unwrap_or(DEFAULT_DEEP_LIMIT),
     }))
 }
 
@@ -109,6 +123,7 @@ pub fn default_config() -> Config {
         verify: false,
         show_hidden: false,
         cwd_file: None,
+        deep_limit: DEFAULT_DEEP_LIMIT,
     }
 }
 
@@ -131,6 +146,7 @@ pub fn print_help() {
     println!("  --verify          Verifica SHA-256 después de copiar o mover");
     println!("  --hidden          Muestra archivos ocultos al arrancar");
     println!("  --cwd-file <ruta> Con Q, escribe la carpeta elegida para hacer cd");
+    println!("  --deep-limit <n>  Tope de la búsqueda profunda (0 = sin límite; default 200000)");
     println!("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)");
     println!("  -h, --help        Esta ayuda");
     println!("  -V, --version     Versión");
@@ -142,7 +158,7 @@ pub fn print_help() {
     println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
     println!("  o                        ir a la cola; de nuevo maximiza / restaura");
     println!("  s                        busca/filtra la zona con foco · ./ + Esc cancela");
-    println!("  S                        búsqueda profunda · ./ + Esc cancela (solo paneles)");
+    println!("  S                        búsqueda profunda · cuenta de a 5000 · Esc cancela (solo paneles)");
     println!("  z                        maximiza / restaura la zona activa");
     println!("  Ctrl-z                   comprime la cola pendiente en .tar.zst");
     println!("  Ctrl-g                   comprime la cola pendiente en .tar.gz");
@@ -158,7 +174,7 @@ pub fn print_help() {
     println!("  F7                       crea carpeta");
     println!("  F8                       elimina archivos (el del panel o TODA la cola pendiente)");
     println!("  Ctrl-h                   muestra u oculta archivos ocultos");
-    println!("  Esc                      sale de la búsqueda, cancela la transferencia o sale de la cola");
+    println!("  Esc                      sale de la búsqueda, corta el conteo, cancela la transferencia o sale de la cola");
     println!("  F10 / q                  sale");
     println!("  Q                        sale dejando la carpeta de la zona para cd");
 }
@@ -181,6 +197,21 @@ mod tests {
             }
             _ => panic!("esperaba Run"),
         }
+    }
+
+    #[test]
+    fn deep_limit_se_parsea_y_valida() {
+        match parse(&args(&["--deep-limit", "1234", "/tmp/a"])).unwrap() {
+            Action::Run(config) => assert_eq!(config.deep_limit, 1234),
+            _ => panic!("esperaba Run"),
+        }
+        match parse(&args(&["--deep-limit", "0"])).unwrap() {
+            Action::Run(config) => assert_eq!(config.deep_limit, 0, "0 = sin límite"),
+            _ => panic!("esperaba Run"),
+        }
+        assert_eq!(default_config().deep_limit, 200_000);
+        assert!(parse(&args(&["--deep-limit"])).is_err());
+        assert!(parse(&args(&["--deep-limit", "x"])).is_err());
     }
 
     #[test]

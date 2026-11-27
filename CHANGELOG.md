@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.1.0 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.2.1 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -125,6 +125,51 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `.tar.zst`/`.tar.gz`/`.tgz` o descomprime `.gz`/`.zst` a archivo único, con
   diálogo de Zona 1/2, sin sobrescribir (omite lo existente), rechazo de rutas
   con `..`/absolutas y progreso en segundo plano.
+- `file_tunnel` (búsqueda): `s` filtra en vivo la zona con foco (paneles por
+  nombre, cola por ruta de origen), sin distinguir mayúsculas y en cualquier
+  parte del texto. Las flechas navegan las coincidencias, Enter/Del/F5–F8 operan
+  sobre lo visible y, con la cola filtrada, las operaciones masivas usan solo los
+  pendientes visibles. `Esc` muestra todo y deja el cursor donde estaba.
+- `file_tunnel` (teclas): `a` agrega a la cola; `Enter` pasa a entrar a la
+  carpeta (en archivos no hace nada) y `Insert` sigue agregando/quitando. `Q`
+  sale dejando la carpeta de la zona con foco en `--cwd-file` para integrar con
+  el shell; `q` sale como siempre.
+- `file_tunnel` (búsqueda): durante el filtro se oculta `..` y la primera fila
+  es `./`; con ella seleccionada, `Esc` cancela sin moverse (en la profunda,
+  restaura el listado original).
+- `file_tunnel` (paneles maximizados): `dueño:grupo` se ensancha hasta 36
+  columnas según el nombre más largo y las rutas de búsqueda usan todo el ancho
+  de la columna de nombre.
+- `file_tunnel` (búsqueda): el conteo `N de M` ya no incluye `..` ni la fila
+  `./`; la búsqueda profunda avisa `TOPE N alcanzado` y el tope es configurable
+  con `--deep-limit` (200 000 por defecto; `0` = sin límite).
+- `file_tunnel` (búsqueda profunda): `S` busca recursivamente desde la carpeta
+  actual de un panel, con filtro en vivo y la subcarpeta relativa por fila
+  (`(./sub)` o `(./...final)`). Esc abre la ubicación del resultado y lo deja
+  seleccionado; no aplica a la Cola.
+- `file_tunnel` (búsqueda profunda): el recorrido corre en un hilo aparte y la
+  cabecera muestra `Contando… N entradas` cada 5000, así se ve que sigue
+  trabajando; `Esc` cancela el conteo y devuelve el listado original.
+- `file_tunnel` (rendimiento): el panel dibuja sólo la ventana visible y el
+  filtro compara sin asignar memoria por entrada, así un listado de búsqueda
+  profunda deja de quemar CPU en reposo (120 000 entradas: ~8 % de un núcleo,
+  antes ~100 %; 30 000: 49 % → 1 %).
+- `file_tunnel` (cola): el borrado de un archivo desde un panel también se
+  registra en procesados como `eliminado`, con tamaño y hora.
+- `file_tunnel` (diálogos): las rutas y nombres variables se recortan al ancho
+  del recuadro; un nombre de archivo muy largo ya no hace wrap ni deja las
+  opciones de confirmar/cancelar fuera de la pantalla.
+- `file_tunnel` (zip): `Ctrl-I`/`Ctrl-P` comprimen la cola pendiente en `.zip`
+  (deflate, crate `zip` con features mínimas), con nivel 1–9; `Ctrl-D` extrae
+  `.zip` respetando permisos y symlinks, sin sobrescribir y rechazando Zip Slip.
+  `Ctrl-I` llega como Tab en terminales sin protocolo extendido: ahí se usa
+  `Ctrl-P`.
+- `file_tunnel` (scroll): el estado de la tabla se conserva entre cuadros; al
+  subir en un listado largo el resaltado se mueve dentro de la página en vez de
+  quedar pegado al borde inferior (paneles y cola).
+- `file_tunnel` (compresión): el diálogo de `Ctrl-Z`/`Ctrl-G` permite elegir el
+  nivel (por defecto 6; zstd 1–19, gzip 1–9) con `←`/`→` y lo muestra en el
+  resumen final; `Enter` recorre Nombre → Nivel → Destino.
 - `file_tunnel` (ayuda): las teclas de letra se muestran en minúscula
   (`Ctrl-z`, `Ctrl-g`, `Ctrl-d`, `Ctrl-h`, `F5 / c`, `F6 / m`), tanto en la
   ayuda interna (`F1`/`h`) como en `--help`, igual que las acepta el programa.
@@ -147,7 +192,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 93 tests unitarios + 20 de humo de UI con `TestBackend` y 1
+- `file_tunnel`: 131 tests unitarios + 31 de humo de UI con `TestBackend` y 1
 de ayuda del CLI (`--help`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.

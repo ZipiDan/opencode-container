@@ -36,20 +36,10 @@ pub fn render(
     area: Rect,
     pane: &mut Pane,
     indices: &[usize],
+    count: &str,
     is_active: bool,
     maximized: bool,
-    searching: bool,
 ) {
-    let count = if searching {
-        let total = pane
-            .entries
-            .iter()
-            .filter(|entry| entry.kind != EntryKind::Parent)
-            .count();
-        format!("{} de {}", indices.len(), total)
-    } else {
-        pane.item_count().to_string()
-    };
     let title = if maximized {
         format!(" {} · {} · [z] restaurar ", pane.zone.title(), count)
     } else {
@@ -65,12 +55,7 @@ pub fn render(
     // Al maximizar sobra ancho: el dueño:grupo se adapta al nombre más largo
     // (hasta 36) y el nombre conserva el resto.
     let owner_width = if wide {
-        indices
-            .iter()
-            .map(|&index| owner_group_text(&pane.entries[index]).chars().count() as u16)
-            .max()
-            .unwrap_or(0)
-            .clamp(OWNER_WIDTH, 36)
+        owner_column_width(pane, indices)
     } else {
         OWNER_WIDTH
     };
@@ -84,7 +69,23 @@ pub fn render(
         inner.width.saturating_sub(SIZE_WIDTH + DATE_WIDTH + 2)
     };
 
-    let rows: Vec<Row> = indices
+    // Sólo la ventana visible: armar una fila por entrada en cada cuadro es
+    // inviable con listados de cientos de miles de elementos.
+    let viewport = inner.height.saturating_sub(u16::from(wide)) as usize;
+    let total = indices.len();
+    let selected = indices.binary_search(&pane.cursor).ok();
+    let mut offset = pane.scroll.min(total.saturating_sub(viewport));
+    if let Some(position) = selected.filter(|_| viewport > 0) {
+        if position < offset {
+            offset = position;
+        } else if position >= offset + viewport {
+            offset = position + 1 - viewport;
+        }
+    }
+    pane.scroll = offset;
+    let visible = &indices[offset..(offset + viewport).min(total)];
+
+    let rows: Vec<Row> = visible
         .iter()
         .map(|&index| &pane.entries[index])
         .map(|entry| {
@@ -126,8 +127,8 @@ pub fn render(
         ]
     };
 
-    let selected = indices.iter().position(|&index| index == pane.cursor);
-    pane.state.select(selected);
+    pane.state
+        .select(selected.map(|position| position - offset));
 
     let mut table = Table::new(rows, widths)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -193,6 +194,28 @@ fn name_cell(entry: &Entry, show_target: bool, name_width: u16) -> Cell<'static>
 fn permission_cell(entry: &Entry) -> Cell<'static> {
     Cell::from(entry.permissions.clone().unwrap_or_default())
         .style(Style::default().fg(Color::Gray))
+}
+
+/// Ancho de la columna Dueño: el máximo de una muestra del listado. Recorrer
+/// 200 000 entradas por cuadro para ganar un par de columnas no vale la pena.
+const OWNER_SAMPLE: usize = 1024;
+
+fn owner_column_width(pane: &Pane, indices: &[usize]) -> u16 {
+    indices
+        .iter()
+        .take(OWNER_SAMPLE)
+        .map(|&index| owner_group_len(&pane.entries[index]) as u16)
+        .max()
+        .unwrap_or(0)
+        .clamp(OWNER_WIDTH, 36)
+}
+
+fn owner_group_len(entry: &Entry) -> usize {
+    match (&entry.owner, &entry.group) {
+        (Some(owner), Some(group)) => owner.chars().count() + 1 + group.chars().count(),
+        (Some(owner), None) => owner.chars().count(),
+        _ => 0,
+    }
 }
 
 fn owner_group_text(entry: &Entry) -> String {

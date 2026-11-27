@@ -7,7 +7,7 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.2.0): modo local, completo.** Los dos paneles ven el filesystem de la
+- **Etapa actual (v0.2.1): modo local, completo.** Los dos paneles ven el filesystem de la
   misma máquina.
 - **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
   extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
@@ -22,6 +22,7 @@ file_tunnel /datos /mnt/backup   # carpetas iniciales
 file_tunnel --verify /datos /mnt/backup   # SHA-256 al copiar
 file_tunnel --hidden             # arranca mostrando ocultos
 file_tunnel --dump-ui 100x30     # dibuja la pantalla en stdout y sale (dev)
+file_tunnel --deep-limit 20000   # tope de la búsqueda profunda (default 200000; 0 = sin límite)
 ```
 
 ## Pantalla
@@ -49,7 +50,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `z` | Maximizar / restaurar la zona activa (panel o cola) |
 | `p` | Cola: alternar entre pendientes y procesados (con foco en la cola) |
 | `s` | Buscar/filtrar en la zona con foco (Zona 1, Zona 2 o Cola) |
-| `S` | Búsqueda profunda en subcarpetas (solo paneles) |
+| `S` | Búsqueda profunda en subcarpetas (solo paneles): cuenta en segundo plano y `Esc` cancela |
 | `Ctrl-Z` | Comprimir la cola pendiente en un `.tar.zst` (zstd) |
 | `Ctrl-G` | Comprimir la cola pendiente en un `.tar.gz` (gzip) |
 | `Ctrl-I` / `Ctrl-P` | Comprimir la cola pendiente en un `.zip` (deflate) |
@@ -64,7 +65,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica. El borrado del panel también queda en procesados como `eliminado` |
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
-| `Esc` | Cerrar diálogo, cancelar la transferencia o salir de la cola |
+| `Esc` | Cerrar diálogo, cancelar la transferencia, cortar el conteo de `S` o salir de la cola |
 | `F10` / `q` | Salir sin cambiar de carpeta |
 | `Q` | Salir dejando la carpeta de la zona con foco para hacer `cd` (ver abajo) |
 
@@ -192,6 +193,11 @@ ocultos) y filtra en vivo igual que `s`. Cada resultado muestra su subcarpeta
 relativa entre paréntesis: `nota.txt (./sub/deep)`; si la ruta no entra, se
 recorta al final como `./...final`.
 
+El recorrido corre en **segundo plano**: mientras cuenta, la cabecera muestra
+`Contando… N entradas` (se actualiza cada 5000), el panel queda con la fila
+`./` y la interfaz sigue respondiendo. `Esc` corta el conteo y devuelve el
+listado original con su cursor.
+
 - Las operaciones funcionan sobre el resultado seleccionado: `Enter` encola,
   `F8` borra, `Ctrl+D` descomprime, etc.
 - Durante la búsqueda se oculta `..`; la primera fila es **`./`**: con ella
@@ -203,7 +209,13 @@ recorta al final como `./...final`.
 - `→` sobre una carpeta encontrada entra a ella; `←` equivale a `Esc`.
 - No aplica a la Cola. Cualquier recarga de la carpeta (fin de una copia, un
   borrado) cierra la vista profunda.
-- Límite interno: 50 000 resultados para no bloquear el proceso.
+- **Tope configurable** con `--deep-limit <n>` (200 000 por defecto; `0` =
+  sin límite). Si se alcanza, la cabecera muestra `TOPE N alcanzado` y el
+  conteo refleja lo recolectado.
+- El conteo `N de M` no incluye la fila `./` ni `..`.
+- Los listados enormes se dibujan por ventana (sólo las filas visibles) y el
+  filtro compara sin asignar memoria por entrada: escribir en la búsqueda sigue
+  siendo instantáneo y la interfaz no queda trabajando entre tecla y tecla.
 
 ## Salir con `Q` e integración con el shell
 

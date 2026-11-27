@@ -51,8 +51,17 @@ fn render_search(frame: &mut Frame, area: Rect, app: &App, search: &crate::app::
     let available = (inner.width as usize).saturating_sub(prefix.len() + 1);
     let query = truncate_start(&sanitize(&search.query), available);
     let (found, total) = app.search_progress();
-    let hint = if search.deep {
-        format!("{found} de {total} · Esc va a la ubicación · flechas navegan")
+    let hint = if let Some(scanned) = app.scan_progress() {
+        format!("Contando… {scanned} entradas · Esc cancela")
+    } else if search.deep {
+        if search.truncated {
+            format!(
+                "{found} de {total} · TOPE {} alcanzado · Esc va a la ubicación",
+                app.deep_limit
+            )
+        } else {
+            format!("{found} de {total} · Esc va a la ubicación · flechas navegan")
+        }
     } else {
         format!("{found} de {total} coincidencias · Esc muestra todo · flechas navegan")
     };

@@ -21,6 +21,7 @@ use ratatui::widgets::TableState;
 
 use crate::archive;
 use crate::cli::Config;
+use crate::deep_scan;
 use crate::delete;
 use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
@@ -59,6 +60,8 @@ pub struct SearchState {
     pub target: Focus,
     /// `S`: resultados de subcarpetas en vez del listado vivo de la zona.
     pub deep: bool,
+    /// La búsqueda profunda se detuvo por el tope.
+    pub truncated: bool,
     /// Cursor del panel antes de insertar la fila `./`.
     pub origin_cursor: usize,
 }
@@ -90,6 +93,9 @@ pub struct Pane {
     /// Offset de scroll persistente: sin esto el cursor queda pegado al borde
     /// al subir en listados largos.
     pub state: TableState,
+    /// Primera fila visible. El panel dibuja sólo esta ventana: un listado de
+    /// búsqueda profunda puede tener cientos de miles de entradas.
+    pub scroll: usize,
 }
 
 impl Pane {
@@ -100,6 +106,7 @@ impl Pane {
             entries: Vec::new(),
             cursor: 0,
             state: TableState::default(),
+            scroll: 0,
         }
     }
 
@@ -110,6 +117,7 @@ impl Pane {
         self.entries = entries;
         self.cursor = 0;
         self.state = TableState::default();
+        self.scroll = 0;
         Ok(())
     }
 
@@ -516,6 +524,13 @@ impl DecompressionRun {
     }
 }
 
+/// Escaneo profundo en curso: hilo, panel destino y lo que lleva contado.
+struct DeepScanRun {
+    handle: deep_scan::Handle,
+    index: usize,
+    scanned: usize,
+}
+
 pub struct App {
     pub panes: [Pane; 2],
     pub focus: Focus,
@@ -526,6 +541,10 @@ pub struct App {
     pub search: Option<SearchState>,
     /// Listado original guardado al iniciar una búsqueda profunda.
     search_backup: Option<(Vec<Entry>, usize)>,
+    /// Tope de entradas de la búsqueda profunda.
+    pub deep_limit: usize,
+    /// Búsqueda profunda en curso: el árbol se recorre en otro hilo.
+    deep_scan: Option<DeepScanRun>,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -568,6 +587,8 @@ impl App {
             queue_state: TableState::default(),
             search: None,
             search_backup: None,
+            deep_limit: config.deep_limit,
+            deep_scan: None,
             maximized: None,
             dialog: None,
             transfer: None,
@@ -685,12 +706,7 @@ impl App {
     /// Índices visibles de un panel. Con búsqueda activa se oculta `..` y se
     /// mantiene siempre la fila `./`; sin búsqueda, el listado completo.
     pub fn pane_indices(&self, index: usize) -> Vec<usize> {
-        let focus = if index == 0 {
-            Focus::Left
-        } else {
-            Focus::Right
-        };
-        let Some(search) = self.search.as_ref().filter(|search| search.target == focus) else {
+        let Some(query) = self.pane_query(index) else {
             return (0..self.panes[index].entries.len()).collect();
         };
 
@@ -698,12 +714,34 @@ impl App {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.kind != EntryKind::Parent)
-            .filter(|(_, entry)| {
-                entry.kind == EntryKind::SearchCancel || matches_query(&entry.name, &search.query)
-            })
+            .filter(|(_, entry)| entry_visible(entry, query))
             .map(|(position, _)| position)
             .collect()
+    }
+
+    /// Consulta de búsqueda que filtra el panel, si está activa.
+    fn pane_query(&self, index: usize) -> Option<&str> {
+        let focus = [Focus::Left, Focus::Right][index];
+        self.search
+            .as_ref()
+            .filter(|search| search.target == focus)
+            .map(|search| search.query.as_str())
+    }
+
+    /// Contador que va en el título del panel: el total, o `N de M` al buscar.
+    pub fn count_label(&self, index: usize) -> String {
+        if self
+            .deep_scan
+            .as_ref()
+            .is_some_and(|run| run.index == index)
+        {
+            return "contando".to_string();
+        }
+        if self.pane_query(index).is_none() {
+            return self.panes[index].item_count().to_string();
+        }
+        let (matches, total) = self.search_counts(index);
+        format!("{matches} de {total}")
     }
 
     fn queue_query(&self) -> Option<&str> {
@@ -716,22 +754,8 @@ impl App {
     /// (coincidencias, total de la zona) para la cabecera de búsqueda.
     pub fn search_progress(&self) -> (usize, usize) {
         match self.search_target() {
-            Some(Focus::Left) => (
-                self.pane_indices(0).len(),
-                self.panes[0]
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.kind != EntryKind::Parent)
-                    .count(),
-            ),
-            Some(Focus::Right) => (
-                self.pane_indices(1).len(),
-                self.panes[1]
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.kind != EntryKind::Parent)
-                    .count(),
-            ),
+            Some(Focus::Left) => self.search_counts(0),
+            Some(Focus::Right) => self.search_counts(1),
             Some(Focus::Queue) => (
                 self.visible_count(),
                 self.queue
@@ -741,6 +765,22 @@ impl App {
             ),
             None => (0, 0),
         }
+    }
+
+    /// Coincidencias y total reales de un panel, sin `..` ni la fila `./`.
+    fn search_counts(&self, index: usize) -> (usize, usize) {
+        let query = self.pane_query(index).unwrap_or_default();
+        let matches = self.panes[index]
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != EntryKind::SearchCancel && entry_visible(entry, query))
+            .count();
+        let total = self.panes[index]
+            .entries
+            .iter()
+            .filter(|entry| !matches!(entry.kind, EntryKind::Parent | EntryKind::SearchCancel))
+            .count();
+        (matches, total)
     }
 
     fn start_search(&mut self) {
@@ -763,12 +803,14 @@ impl App {
             query: String::new(),
             target: self.focus,
             deep: false,
+            truncated: false,
             origin_cursor,
         });
     }
 
+    /// `S`: recorre el árbol en segundo hilo; la UI sigue dibujando el avance.
     fn start_deep_search(&mut self) {
-        if self.search.is_some() {
+        if self.search.is_some() || self.deep_scan.is_some() {
             return;
         }
         let Some(index) = self.focused_pane() else {
@@ -776,16 +818,13 @@ impl App {
             return;
         };
         let root = self.panes[index].cwd.clone();
-        let mut entries = collect_deep(&root, self.show_hidden);
-        if entries.is_empty() {
-            self.set_message("no hay archivos en las subcarpetas");
-            return;
-        }
         self.search_backup = Some((self.panes[index].entries.clone(), self.panes[index].cursor));
-        entries.insert(0, search_cancel_entry(&root));
-        self.panes[index].entries = entries;
+        // Mientras cuenta se muestra sólo la fila de cancelar; el resultado
+        // reemplaza el listado cuando llega.
+        self.panes[index].entries = vec![search_cancel_entry(&root)];
         self.panes[index].cursor = 0;
         self.panes[index].state = TableState::default();
+        self.panes[index].scroll = 0;
         self.search = Some(SearchState {
             query: String::new(),
             target: if index == 0 {
@@ -794,8 +833,60 @@ impl App {
                 Focus::Right
             },
             deep: true,
+            truncated: false,
             origin_cursor: 0,
         });
+        self.deep_scan = Some(DeepScanRun {
+            handle: deep_scan::spawn(root, self.show_hidden, self.deep_limit),
+            index,
+            scanned: 0,
+        });
+    }
+
+    /// Entradas contadas hasta ahora, si hay una búsqueda profunda en curso.
+    pub fn scan_progress(&self) -> Option<usize> {
+        self.deep_scan.as_ref().map(|run| run.scanned)
+    }
+
+    /// Esc durante el conteo: corta el hilo y devuelve el listado original.
+    fn cancel_deep_scan(&mut self) {
+        let Some(run) = self.deep_scan.take() else {
+            return;
+        };
+        run.handle.stop();
+        self.restore_search_backup(run.index);
+        self.search = None;
+        self.set_message("búsqueda profunda cancelada");
+    }
+
+    fn finish_deep_scan(&mut self, mut entries: Vec<Entry>, truncated: bool) {
+        let Some(run) = self.deep_scan.take() else {
+            return;
+        };
+        if entries.is_empty() {
+            self.restore_search_backup(run.index);
+            self.search = None;
+            self.set_message("no hay archivos en las subcarpetas");
+            return;
+        }
+        entries.insert(0, search_cancel_entry(&self.panes[run.index].cwd));
+        self.panes[run.index].entries = entries;
+        self.panes[run.index].cursor = 0;
+        self.panes[run.index].state = TableState::default();
+        self.panes[run.index].scroll = 0;
+        if let Some(search) = &mut self.search {
+            search.truncated = truncated;
+        }
+    }
+
+    fn restore_search_backup(&mut self, index: usize) {
+        let Some((entries, cursor)) = self.search_backup.take() else {
+            return;
+        };
+        self.panes[index].cursor = cursor.min(entries.len().saturating_sub(1));
+        self.panes[index].entries = entries;
+        self.panes[index].state = TableState::default();
+        self.panes[index].scroll = 0;
     }
 
     fn navigate_to(&mut self, index: usize, directory: PathBuf, select: &Path) {
@@ -1120,6 +1211,45 @@ impl App {
         }
     }
 
+    /// Avance o resultado del escaneo profundo en curso.
+    fn poll_deep_scan(&mut self) {
+        let mut events = Vec::new();
+        let mut lost = false;
+        if let Some(run) = &self.deep_scan {
+            loop {
+                match run.handle.rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for event in events {
+            match event {
+                deep_scan::Event::Progress(count) => {
+                    if let Some(run) = &mut self.deep_scan {
+                        run.scanned = count;
+                    }
+                }
+                deep_scan::Event::Done { entries, truncated } => {
+                    self.finish_deep_scan(entries, truncated)
+                }
+            }
+        }
+
+        if lost {
+            if let Some(run) = self.deep_scan.take() {
+                self.restore_search_backup(run.index);
+                self.search = None;
+                self.set_message("la búsqueda profunda se cortó");
+            }
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.transfer.is_some()
             || self.compression.is_some()
@@ -1163,6 +1293,19 @@ impl App {
 
         if let Some(dialog) = self.dialog.take() {
             self.handle_dialog_key(dialog, key);
+            return;
+        }
+
+        // Mientras la búsqueda profunda cuenta, sólo se puede cancelar o salir.
+        if self.deep_scan.is_some() {
+            match key.code {
+                KeyCode::Esc => self.cancel_deep_scan(),
+                KeyCode::Char('q') | KeyCode::F(10) => self.request_quit(),
+                KeyCode::Char('Q') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.request_quit_with_dir()
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -2269,6 +2412,7 @@ impl App {
 
     pub fn tick(&mut self) {
         self.expire_message();
+        self.poll_deep_scan();
 
         let mut events = Vec::new();
         let mut worker_lost = false;
@@ -2677,9 +2821,27 @@ fn apply_choice(item: &mut QueueItem, choice: ConflictChoice) {
 }
 
 /// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
+/// Qué entradas se ven con la búsqueda activa: `..` se oculta y la fila `./`
+/// (cancelar) está siempre.
+fn entry_visible(entry: &Entry, query: &str) -> bool {
+    match entry.kind {
+        EntryKind::Parent => false,
+        EntryKind::SearchCancel => true,
+        _ => matches_query(&entry.name, query),
+    }
+}
+
 fn matches_query(text: &str, query: &str) -> bool {
     if query.is_empty() {
         return true;
+    }
+    // Camino rápido sin asignar memoria: cada cuadro recorre todo el listado.
+    if text.is_ascii() && query.is_ascii() {
+        let needle = query.as_bytes();
+        return text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
     }
     text.to_lowercase().contains(&query.to_lowercase())
 }
@@ -2705,45 +2867,6 @@ fn search_cancel_entry(cwd: &Path) -> Entry {
         link_target: None,
         hint: None,
     }
-}
-
-const DEEP_LIMIT: usize = 50_000;
-
-/// Recorre el árbol desde `root` y devuelve una foto de todos los descendientes
-/// con su subcarpeta relativa. No sigue symlinks (evita ciclos).
-fn collect_deep(root: &Path, show_hidden: bool) -> Vec<Entry> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::list_dir(&directory, show_hidden) else {
-            continue;
-        };
-        for mut entry in entries {
-            let relative = entry
-                .path
-                .parent()
-                .and_then(|parent| parent.strip_prefix(root).ok())
-                .map(|parent| parent.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            entry.hint = Some(relative);
-            if entry.kind == EntryKind::Dir {
-                pending.push(entry.path.clone());
-            }
-            found.push(entry);
-            if found.len() >= DEEP_LIMIT {
-                break;
-            }
-        }
-        if found.len() >= DEEP_LIMIT {
-            break;
-        }
-    }
-    found.sort_by(|a, b| {
-        a.hint
-            .cmp(&b.hint)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    found
 }
 
 fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
@@ -2789,6 +2912,7 @@ mod tests {
             verify: false,
             show_hidden: false,
             cwd_file: None,
+            deep_limit: crate::cli::DEFAULT_DEEP_LIMIT,
         }
     }
 
@@ -3152,6 +3276,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("la compresión no terminó a tiempo");
+    }
+
+    /// Bombea el ciclo hasta que la búsqueda profunda entregue su resultado.
+    fn wait_scan(app: &mut App) {
+        for _ in 0..300 {
+            app.tick();
+            if app.scan_progress().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("la búsqueda profunda no terminó a tiempo");
     }
 
     fn wait_finish(app: &mut App) {
@@ -3807,6 +3943,7 @@ mod tests {
         app.reload_pane(0);
 
         press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
         assert!(app.search.as_ref().unwrap().deep);
         for ch in "FINDME".chars() {
             press(&mut app, KeyCode::Char(ch));
@@ -3855,6 +3992,7 @@ mod tests {
         let root = app.panes[0].cwd.clone();
 
         press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
         for ch in "zzz".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -3872,6 +4010,7 @@ mod tests {
         app.reload_pane(0);
 
         press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
         for ch in "dir".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -3889,12 +4028,62 @@ mod tests {
         app.reload_pane(0);
 
         press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
         for ch in "dir".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
         press(&mut app, KeyCode::Right);
         assert!(!app.is_searching());
         assert!(app.panes[0].cwd.ends_with("sub/dir"));
+    }
+
+    #[test]
+    fn el_conteo_de_busqueda_no_incluye_la_fila_punto() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.search_progress(), (2, 2));
+    }
+
+    #[test]
+    fn limite_cero_no_trunca() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("izquierda");
+        let right = dir.path().join("derecha");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut cfg = config(&left, &right);
+        cfg.deep_limit = 0;
+        let mut app = App::new(cfg).unwrap();
+
+        press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
+        assert!(!app.search.as_ref().unwrap().truncated);
+        assert_eq!(app.search_progress(), (3, 3));
+        assert_eq!(app.panes[0].entries.len(), 4, "tres resultados + ./");
+    }
+
+    #[test]
+    fn el_tope_profundo_avisa_y_no_cuenta_la_fila() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("izquierda");
+        let right = dir.path().join("derecha");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut cfg = config(&left, &right);
+        cfg.deep_limit = 2;
+        let mut app = App::new(cfg).unwrap();
+
+        press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
+        assert!(app.search.as_ref().unwrap().truncated);
+        assert_eq!(app.search_progress(), (2, 2));
+        assert_eq!(app.panes[0].entries.len(), 3, "dos resultados + ./");
     }
 
     #[test]
@@ -3931,6 +4120,76 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.kind == EntryKind::SearchCancel));
+    }
+
+    #[test]
+    fn la_busqueda_profunda_cuenta_en_segundo_plano() {
+        let (dir, mut app) = setup();
+        std::fs::create_dir_all(dir.path().join("izquierda/sub")).unwrap();
+        std::fs::write(dir.path().join("izquierda/sub/a.txt"), b"x").unwrap();
+        app.reload_pane(0);
+
+        press(&mut app, KeyCode::Char('S'));
+        assert_eq!(app.scan_progress(), Some(0), "arranca el conteo");
+        assert_eq!(
+            app.panes[0].entries.len(),
+            1,
+            "mientras cuenta sólo está la fila de cancelar"
+        );
+        assert_eq!(app.count_label(0), "contando");
+
+        // Las teclas de navegación no hacen nada hasta que hay resultado.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.panes[0].cursor, 0);
+
+        wait_scan(&mut app);
+        assert!(app.scan_progress().is_none());
+        assert_eq!(
+            app.panes[0].entries.len(),
+            5,
+            "uno.txt + carpeta + sub/ + a.txt + ./"
+        );
+        assert!(app.panes[0]
+            .entries
+            .iter()
+            .any(|entry| entry.name == "a.txt" && entry.hint.as_deref() == Some("sub")));
+        assert_ne!(app.count_label(0), "contando");
+    }
+
+    #[test]
+    fn s_profunda_sin_archivos_avisa_y_vuelve_al_listado() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("izquierda");
+        let right = dir.path().join("derecha");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let mut app = App::new(config(&left, &right)).unwrap();
+        let original_len = app.panes[0].entries.len();
+
+        press(&mut app, KeyCode::Char('S'));
+        wait_scan(&mut app);
+
+        assert!(!app.is_searching());
+        assert_eq!(app.panes[0].entries.len(), original_len);
+        assert!(app.message_text().unwrap().contains("subcarpetas"));
+    }
+
+    #[test]
+    fn esc_cancela_el_conteo_profundo_y_restaura_el_listado() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 1;
+        let original_cursor = app.panes[0].cursor;
+        let original_len = app.panes[0].entries.len();
+
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.scan_progress().is_some());
+        press(&mut app, KeyCode::Esc);
+
+        assert!(app.scan_progress().is_none());
+        assert!(!app.is_searching());
+        assert_eq!(app.panes[0].entries.len(), original_len);
+        assert_eq!(app.panes[0].cursor, original_cursor);
+        assert!(app.message_text().unwrap().contains("cancelada"));
     }
 
     #[test]

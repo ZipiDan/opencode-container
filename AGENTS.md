@@ -279,7 +279,7 @@ gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 ### `file_tunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
-y mover archivos con una TUI de dos paneles. **v0.1.0: sólo modo local**; la
+y mover archivos con una TUI de dos paneles. **v0.2.1: sólo modo local**; la
 etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
 tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
@@ -294,14 +294,21 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   `z` maximiza/restaura la zona activa (panel o cola; maximizado el panel suma
   permisos, dueño:grupo, fecha con segundos y destino del symlink), `Ctrl-Z`/`Ctrl-G`
   comprimen la cola pendiente en `.tar.zst`/`.tar.gz` (diálogo nombre + Zona 1/2),
-  `Ctrl-D` descomprime el archivo bajo el cursor (`.tar.*` extrae, `.gz`/`.zst`
-  archivo único) eligiendo Zona 1/2, `p` alterna la cola entre pendientes y
+  `s` busca/filtra la zona con foco (paneles por nombre, cola por ruta; sin
+  mayúsculas y en cualquier parte), `S` hace búsqueda profunda en subcarpetas
+  desde la carpeta actual (solo paneles; muestra la subcarpeta relativa y Esc
+  salta a la ubicación), `Ctrl-I`/`Ctrl-P` comprimen en `.zip` (deflate), `Ctrl-D` descomprime el
+  archivo bajo el cursor (`.tar.*`/`.zip` extraen, `.gz`/`.zst` archivo único)
+  eligiendo Zona 1/2, `p` alterna la cola entre pendientes y
   procesados (con foco en la cola), `F8` en pendientes elimina **masivamente** todos los
   archivos de la cola (confirmación con cantidad, borrado en segundo plano); en
-  procesados no aplica (Del quita una entrada),
-  `Enter`/`Insert` agregan a la cola, `Del` quita, `F5`/`C` copian, `F6`/`M`
-  mueven, `F7` crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos,
-  `h`/`F1` ayuda, `F10`/`q` sale, `Esc` cancela o sale de la cola.
+  procesados no aplica (Del quita una entrada); el borrado desde un panel
+  también queda en procesados como `eliminado`,
+  `a` agrega a la cola, `Enter` entra a la carpeta (en archivos no hace nada),
+  `Insert` agrega/quita, `Del` quita, `F5`/`C` copian, `F6`/`M` mueven, `F7`
+  crea carpeta, `F8` borra (confirmación), `Ctrl-H` ocultos, `h`/`F1` ayuda,
+  `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
+  en `--cwd-file` para que el wrapper haga `cd`, `Esc` cancela o sale de la cola.
 - **Semántica**: origen y destino se congelan al encolar; los conflictos se
   preguntan **antes** de arrancar (sobrescribir/saltar/renombrar/aplicar a
   todos); copia a `.ftpart` + rename; recursivo con permisos y mtime; symlinks
@@ -315,8 +322,28 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   pendientes es otro procesamiento masivo: elimina del disco todos los
   pendientes (diálogo con elementos/archivos/bytes), en segundo plano, y cada
   uno pasa al historial como `eliminado`. En procesados `F8` no aplica.
-- **Compresión `Ctrl-Z`/`Ctrl-G`**: empaqueta los pendientes en `.tar.zst`
-  (zstd 6) o `.tar.gz` (gzip 6, `flate2`+`miniz_oxide`, Rust puro) con nombre y
+- **Búsqueda `s`**: filtro en vivo de la zona con foco (Zona 1, Zona 2 o Cola)
+  sin distinguir mayúsculas; las flechas navegan solo coincidencias, `Insert`/`Del`
+  y F5–F8 operan sobre lo visible, y con la cola filtrada las operaciones
+  masivas usan solo los pendientes visibles. Durante la búsqueda se oculta
+  `..`; la fila `./` arriba del todo cancela con `Esc` sin moverse; sobre un resultado, `Esc` muestra todo y
+  conserva el cursor. `Tab` cambia de panel sin cortar la búsqueda.
+- **Búsqueda profunda `S`**: foto recursiva del árbol de la carpeta actual
+  (sin seguir symlinks) que corre en un hilo (`deep_scan`): la cabecera muestra
+  `Contando… N entradas` cada 5000, `Esc` corta el conteo y devuelve el listado
+  original, y el panel queda con la fila `./` mientras cuenta; cada fila muestra `(./subcarpeta)`
+  o `(./...final)`. Se oculta `..`; la fila `./` cancela con `Esc` y restaura
+  el listado original; sobre un resultado, `Esc` abre su carpeta y lo selecciona (sin
+  coincidencias, vuelve a la raíz). Solo paneles: en la Cola no aplica. Tope
+  configurable con `--deep-limit` (200 000 por defecto; `0` = sin límite); al alcanzarlo la
+  cabecera avisa `TOPE N alcanzado`. El conteo no incluye `./` ni `..`. El ancho
+  del hint se adapta a la columna de nombre.
+- **Salida `Q`**: igual que `q` pero escribe la carpeta de la zona con foco en
+  `--cwd-file <ruta>` para que una función de shell haga `cd`; sin el flag sale
+  como `q`. Un proceso no puede cambiar el cwd del shell padre.
+- **Compresión `Ctrl-Z`/`Ctrl-G`/`Ctrl-I`**: empaqueta los pendientes en
+  `.tar.zst` (zstd), `.tar.gz` (gzip) o `.zip` (deflate, crate `zip`) con nivel
+  configurable (6 por defecto) y nombre y
   Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en
   un hilo aparte con progreso, cancela con Esc y escribe con temporal `O_EXCL` +
   rename. Usa las crates `zstd` y `flate2` directas; no toca el módulo de
@@ -327,7 +354,10 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   en segundo plano.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
-  entra como otro backend, sin tocar la UI.
+  entra como otro backend, sin tocar la UI. El panel dibuja sólo la ventana
+  visible (`Pane::scroll`, no todas las entradas) y el filtro de búsqueda
+  compara con `eq_ignore_ascii_case` sin asignar memoria por entrada: con
+  200 000 resultados la interfaz queda en ~8 % de un núcleo en reposo.
 - **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (unitarios +
   humo de UI con `TestBackend`), `cargo clippy --all-targets`, y
   `file_tunnel --dump-ui 100x30` para revisar la geometría sin terminal.

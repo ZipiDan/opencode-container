@@ -21,6 +21,7 @@ fn config(left: &Path, right: &Path) -> Config {
         verify: false,
         show_hidden: false,
         cwd_file: None,
+        deep_limit: file_tunnel_core::cli::DEFAULT_DEEP_LIMIT,
     }
 }
 
@@ -46,6 +47,18 @@ fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Bombea el ciclo hasta que la búsqueda profunda entregue su resultado.
+fn wait_scan(app: &mut App) {
+    for _ in 0..300 {
+        app.tick();
+        if app.scan_progress().is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("la búsqueda profunda no terminó a tiempo");
 }
 
 fn press(app: &mut App, code: KeyCode) {
@@ -259,6 +272,80 @@ fn la_busqueda_muestra_la_fila_para_cancelar() {
 }
 
 #[test]
+fn la_busqueda_profunda_muestra_el_conteo_y_como_cancelar() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("sub/a.txt"), b"x").unwrap();
+
+    let mut app = App::new(config(&left, &right)).unwrap();
+    press(&mut app, KeyCode::Char('S'));
+    let screen = render(&mut app, 120, 30);
+
+    assert!(screen.contains("Contando… 0 entradas"), "{screen}");
+    assert!(screen.contains("Esc cancela"), "{screen}");
+    assert!(screen.contains("Zona 1 · contando"), "{screen}");
+
+    wait_scan(&mut app);
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("de 2"), "el total no cuenta ./:\n{screen}");
+    assert!(!screen.contains("Contando"), "{screen}");
+}
+
+#[test]
+fn esc_cancela_el_conteo_de_la_busqueda_profunda() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("sub/a.txt"), b"x").unwrap();
+    std::fs::write(left.join("visible.txt"), b"x").unwrap();
+
+    let mut app = App::new(config(&left, &right)).unwrap();
+    press(&mut app, KeyCode::Char('S'));
+    assert!(app.scan_progress().is_some());
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.scan_progress().is_none(), "el conteo se cortó");
+    assert!(!app.is_searching(), "vuelve al listado normal");
+
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("Ubicaciones"), "{screen}");
+    assert!(screen.contains("visible.txt"), "restaura el listado");
+    assert!(
+        app.message_text()
+            .is_some_and(|text| text.contains("cancelada")),
+        "avisa la cancelación"
+    );
+}
+
+#[test]
+fn la_busqueda_profunda_avisa_si_se_trunca() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(left.join(name), b"x").unwrap();
+    }
+    let mut cfg = config(&left, &right);
+    cfg.deep_limit = 1;
+    let mut app = App::new(cfg).unwrap();
+
+    press(&mut app, KeyCode::Char('S'));
+    wait_scan(&mut app);
+    let screen = render(&mut app, 120, 30);
+    assert!(
+        screen.contains("TOPE 1"),
+        "falta el aviso de tope:\n{screen}"
+    );
+}
+
+#[test]
 fn la_busqueda_profunda_muestra_la_subcarpeta() {
     let dir = tempfile::tempdir().unwrap();
     let left = dir.path().join("izquierda");
@@ -269,6 +356,7 @@ fn la_busqueda_profunda_muestra_la_subcarpeta() {
 
     let mut app = App::new(config(&left, &right)).unwrap();
     press(&mut app, KeyCode::Char('S'));
+    wait_scan(&mut app);
     for ch in "nota".chars() {
         press(&mut app, KeyCode::Char(ch));
     }
@@ -327,17 +415,65 @@ fn la_cola_cambia_entre_pendientes_y_procesados() {
 }
 
 #[test]
+fn la_ventana_muestra_el_cursor_al_final_sin_dibujar_el_inicio() {
+    let (_dir, mut app) = setup(300);
+    press(&mut app, KeyCode::End);
+    let screen = render(&mut app, 100, 30);
+
+    let pane = &app.panes[0];
+    let last = pane.entries.last().unwrap().name.clone();
+    let first_drawn = pane.entries[pane.scroll].name.clone();
+    assert_eq!(
+        pane.cursor,
+        pane.entries.len() - 1,
+        "End va a la última fila"
+    );
+    assert!(pane.scroll > 0, "la ventana se corrió");
+
+    assert!(screen.contains(&last), "el cursor debe verse:\n{screen}");
+    assert!(
+        screen.contains(&first_drawn),
+        "la primera fila dibujada es la del offset:\n{screen}"
+    );
+    assert!(
+        !screen.contains("archivo00.txt"),
+        "no dibuja el arranque del listado:\n{screen}"
+    );
+    assert_eq!(
+        pane.state.selected(),
+        Some(pane.cursor - pane.scroll),
+        "la fila resaltada es la del cursor dentro de la ventana"
+    );
+}
+
+#[test]
+fn la_ventana_vuelve_al_inicio_con_home() {
+    let (_dir, mut app) = setup(300);
+    press(&mut app, KeyCode::End);
+    render(&mut app, 100, 30);
+    press(&mut app, KeyCode::Home);
+    let screen = render(&mut app, 100, 30);
+
+    assert_eq!(app.panes[0].scroll, 0);
+    assert!(screen.contains("archivo00.txt"), "{screen}");
+    assert!(
+        !screen.contains("archivo99.txt"),
+        "no dibuja el final:\n{screen}"
+    );
+}
+
+#[test]
 fn el_cursor_sube_sin_quedar_pegado_al_final() {
     let (_dir, mut app) = setup(40);
     press(&mut app, KeyCode::End);
     render(&mut app, 100, 30);
-    let fondo = app.panes[0].state.offset();
+    let fondo = app.panes[0].scroll;
     assert!(fondo > 0, "debería estar scrolleado");
 
     // Al subir, el cursor se mueve dentro de la página; el offset no cambia.
     press(&mut app, KeyCode::Up);
     render(&mut app, 100, 30);
-    assert_eq!(app.panes[0].state.offset(), fondo);
+    assert_eq!(app.panes[0].scroll, fondo);
     assert_eq!(app.panes[0].cursor, 39);
 
     // Hasta llegar al tope de la página el offset sigue igual.
@@ -345,7 +481,7 @@ fn el_cursor_sube_sin_quedar_pegado_al_final() {
         press(&mut app, KeyCode::Up);
         render(&mut app, 100, 30);
     }
-    assert_eq!(app.panes[0].state.offset(), fondo);
+    assert_eq!(app.panes[0].scroll, fondo);
     assert_eq!(app.panes[0].cursor, 34);
 }
 

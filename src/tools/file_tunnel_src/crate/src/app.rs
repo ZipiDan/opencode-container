@@ -98,6 +98,18 @@ pub struct Pane {
     /// Primera fila visible. El panel dibuja sólo esta ventana: un listado de
     /// búsqueda profunda puede tener cientos de miles de entradas.
     pub scroll: usize,
+    /// Resultado del filtro: índices visibles según la consulta. Se rehace sólo
+    /// cuando cambia la consulta o el listado, nunca al mover el cursor.
+    visible: Vec<usize>,
+    visible_key: Option<VisibleKey>,
+    /// Sube con cada cambio de `entries` (invalida `visible`).
+    revision: u64,
+}
+
+/// Con qué consulta y con qué listado se calculó `visible`.
+struct VisibleKey {
+    revision: u64,
+    query: Option<String>,
 }
 
 impl Pane {
@@ -109,6 +121,9 @@ impl Pane {
             cursor: 0,
             state: TableState::default(),
             scroll: 0,
+            visible: Vec::new(),
+            visible_key: None,
+            revision: 0,
         }
     }
 
@@ -116,7 +131,7 @@ impl Pane {
     fn change_dir(&mut self, cwd: PathBuf, show_hidden: bool) -> io::Result<()> {
         let entries = build_entries(&cwd, show_hidden)?;
         self.cwd = cwd;
-        self.entries = entries;
+        self.set_entries(entries);
         self.cursor = 0;
         self.state = TableState::default();
         self.scroll = 0;
@@ -126,9 +141,51 @@ impl Pane {
     fn load(&mut self, show_hidden: bool) -> io::Result<()> {
         let cwd = self.cwd.clone();
         let entries = build_entries(&cwd, show_hidden)?;
-        self.entries = entries;
+        self.set_entries(entries);
         self.clamp_cursor();
         Ok(())
+    }
+
+    /// Reemplaza el listado: el filtro materializado queda vencido.
+    fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.touch();
+    }
+
+    fn insert_entry(&mut self, index: usize, entry: Entry) {
+        self.entries.insert(index, entry);
+        self.touch();
+    }
+
+    fn remove_entry(&mut self, index: usize) -> Entry {
+        let entry = self.entries.remove(index);
+        self.touch();
+        entry
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    /// Rehace el filtro sólo si cambió el listado o la consulta: mover el
+    /// cursor con las flechas no cuesta un recorrido de 200 000 entradas.
+    fn sync_visible(&mut self, query: Option<&str>) {
+        let fresh = self
+            .visible_key
+            .as_ref()
+            .is_some_and(|key| key.revision == self.revision && key.query.as_deref() == query);
+        if fresh {
+            return;
+        }
+        self.visible = visible_indices(&self.entries, query);
+        self.visible_key = Some(VisibleKey {
+            revision: self.revision,
+            query: query.map(str::to_string),
+        });
     }
 
     fn clamp_cursor(&mut self) {
@@ -244,9 +301,22 @@ pub enum CompressFocus {
     Zone,
 }
 
+/// Qué se crea en la carpeta del panel: `n` un archivo, `N`/F7 una carpeta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewKind {
+    File,
+    Dir,
+}
+
 pub enum Dialog {
     Help,
-    Mkdir {
+    Create {
+        kind: NewKind,
+        input: String,
+        error: Option<String>,
+    },
+    Rename {
+        path: PathBuf,
         input: String,
         error: Option<String>,
     },
@@ -526,9 +596,8 @@ impl DecompressionRun {
     }
 }
 
-/// Datos de un panel para un cuadro: índices visibles y contadores.
-pub struct PanelData {
-    pub indices: Vec<usize>,
+/// Contadores de un panel para el cuadro: coincidencias, total y título.
+pub struct PaneStats {
     /// Coincidencias reales, sin la fila `./`.
     pub matches: usize,
     /// Entradas del listado, sin `..` ni `./`.
@@ -721,8 +790,20 @@ impl App {
 
     /// Índices visibles de un panel. Con búsqueda activa se oculta `..` y se
     /// mantiene siempre la fila `./`; sin búsqueda, el listado completo.
-    pub fn pane_indices(&self, index: usize) -> Vec<usize> {
-        visible_indices(&self.panes[index].entries, self.pane_query(index))
+    pub fn pane_indices(&mut self, index: usize) -> Vec<usize> {
+        self.sync_visible(index);
+        self.panes[index].visible().to_vec()
+    }
+
+    /// Deja el filtro del panel al día con su consulta actual.
+    fn sync_visible(&mut self, index: usize) {
+        let focus = [Focus::Left, Focus::Right][index];
+        let query = self
+            .search
+            .as_ref()
+            .filter(|search| search.target == focus)
+            .map(|search| search.query.as_str());
+        self.panes[index].sync_visible(query);
     }
 
     /// Consulta de búsqueda que filtra el panel, si está activa.
@@ -734,11 +815,12 @@ impl App {
             .map(|search| search.query.as_str())
     }
 
-    /// Todo lo que el dibujo necesita de un panel, calculado una sola vez.
-    pub fn panel_data(&self, index: usize) -> PanelData {
-        let indices = self.pane_indices(index);
+    /// Contadores y título del panel, con el filtro ya sincronizado.
+    pub fn pane_stats(&mut self, index: usize) -> PaneStats {
+        self.sync_visible(index);
         let pane = &self.panes[index];
-        let matches = indices
+        let matches = pane
+            .visible()
             .iter()
             .filter(|&&position| pane.entries[position].kind != EntryKind::SearchCancel)
             .count();
@@ -758,8 +840,7 @@ impl App {
         } else {
             total.to_string()
         };
-        PanelData {
-            indices,
+        PaneStats {
             matches,
             total,
             label,
@@ -774,7 +855,7 @@ impl App {
     }
 
     /// (coincidencias, total de la zona) para la cabecera de búsqueda.
-    pub fn search_progress(&self, panels: [&PanelData; 2]) -> (usize, usize) {
+    pub fn search_progress(&self, panels: [&PaneStats; 2]) -> (usize, usize) {
         match self.search_target() {
             Some(Focus::Left) => (panels[0].matches, panels[0].total),
             Some(Focus::Right) => (panels[1].matches, panels[1].total),
@@ -799,7 +880,7 @@ impl App {
                 let index = if self.focus == Focus::Left { 0 } else { 1 };
                 let cursor = self.panes[index].cursor;
                 let cancel = search_cancel_entry(&self.panes[index].cwd);
-                self.panes[index].entries.insert(0, cancel);
+                self.panes[index].insert_entry(0, cancel);
                 self.panes[index].cursor += 1;
                 self.panes[index].state = TableState::default();
                 cursor
@@ -827,7 +908,7 @@ impl App {
         self.search_backup = Some((self.panes[index].entries.clone(), self.panes[index].cursor));
         // Mientras cuenta se muestra sólo la fila de cancelar; el resultado
         // reemplaza el listado cuando llega.
-        self.panes[index].entries = vec![search_cancel_entry(&root)];
+        self.panes[index].set_entries(vec![search_cancel_entry(&root)]);
         self.panes[index].cursor = 0;
         self.panes[index].state = TableState::default();
         self.panes[index].scroll = 0;
@@ -876,7 +957,7 @@ impl App {
             return;
         }
         entries.insert(0, search_cancel_entry(&self.panes[run.index].cwd));
-        self.panes[run.index].entries = entries;
+        self.panes[run.index].set_entries(entries);
         self.panes[run.index].cursor = 0;
         self.panes[run.index].state = TableState::default();
         self.panes[run.index].scroll = 0;
@@ -890,7 +971,7 @@ impl App {
             return;
         };
         self.panes[index].cursor = cursor.min(entries.len().saturating_sub(1));
-        self.panes[index].entries = entries;
+        self.panes[index].set_entries(entries);
         self.panes[index].state = TableState::default();
         self.panes[index].scroll = 0;
     }
@@ -1001,7 +1082,7 @@ impl App {
                 if cancel {
                     if let Some((entries, cursor)) = self.search_backup.take() {
                         self.panes[index].cursor = cursor.min(entries.len().saturating_sub(1));
-                        self.panes[index].entries = entries;
+                        self.panes[index].set_entries(entries);
                         self.panes[index].state = TableState::default();
                     }
                     return;
@@ -1044,7 +1125,7 @@ impl App {
                 .position(|entry| entry.kind == EntryKind::SearchCancel);
             let cancel_selected = cancel_position == Some(self.panes[index].cursor);
             if let Some(position) = cancel_position {
-                self.panes[index].entries.remove(position);
+                self.panes[index].remove_entry(position);
                 if cancel_selected {
                     self.panes[index].cursor = origin;
                 } else if self.panes[index].cursor > position {
@@ -1067,20 +1148,25 @@ impl App {
     }
 
     fn advance_pane(&mut self, index: usize, delta: isize) {
-        let indices = self.pane_indices(index);
-        if indices.is_empty() {
-            return;
-        }
-        let current = indices
-            .iter()
-            .position(|&position| position == self.panes[index].cursor);
-        let next = match current {
-            Some(position) => {
-                (position as isize + delta).clamp(0, indices.len() as isize - 1) as usize
+        self.sync_visible(index);
+        // Los índices van en orden: alcanza una búsqueda binaria y no se copia
+        // la lista (mover el cursor tiene que ser barato con 200 000 filas).
+        let target = {
+            let pane = &self.panes[index];
+            let indices = pane.visible();
+            if indices.is_empty() {
+                return;
             }
-            None => 0,
+            let current = indices.binary_search(&pane.cursor).ok();
+            let next = match current {
+                Some(position) => {
+                    (position as isize + delta).clamp(0, indices.len() as isize - 1) as usize
+                }
+                None => 0,
+            };
+            indices[next]
         };
-        self.panes[index].cursor = indices[next];
+        self.panes[index].cursor = target;
     }
 
     fn clamp_queue_cursor(&mut self) {
@@ -1428,12 +1514,16 @@ impl App {
             KeyCode::Delete => self.remove_queue_item(),
             KeyCode::F(5) | KeyCode::Char('c') => self.start_transfer(Mode::Copy),
             KeyCode::F(6) | KeyCode::Char('m') => self.start_transfer(Mode::Move),
-            KeyCode::F(7) => {
-                self.dialog = Some(Dialog::Mkdir {
-                    input: String::new(),
-                    error: None,
-                })
+            KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_create_dialog(NewKind::File)
             }
+            KeyCode::Char('N') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_create_dialog(NewKind::Dir)
+            }
+            KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_rename_dialog()
+            }
+            KeyCode::F(7) => self.open_create_dialog(NewKind::Dir),
             KeyCode::F(8) => {
                 if self.focus == Focus::Queue {
                     self.ask_bulk_delete();
@@ -1442,6 +1532,126 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `n` crea un archivo; `N`/F7 una carpeta. Siempre en el panel con foco.
+    fn open_create_dialog(&mut self, kind: NewKind) {
+        if self.focused_pane().is_none() {
+            self.set_message("crear es solo para los paneles");
+            return;
+        }
+        self.dialog = Some(Dialog::Create {
+            kind,
+            input: String::new(),
+            error: None,
+        });
+    }
+
+    /// `r`: renombra la entrada bajo el cursor, con el nombre actual cargado.
+    fn open_rename_dialog(&mut self) {
+        let Some(index) = self.focused_pane() else {
+            self.set_message("renombrar es solo para los paneles");
+            return;
+        };
+        let Some(entry) = self.panes[index].selected() else {
+            self.set_message("no hay nada que renombrar");
+            return;
+        };
+        if matches!(entry.kind, EntryKind::Parent | EntryKind::SearchCancel) {
+            self.set_message("esa fila no se renombra");
+            return;
+        }
+        self.dialog = Some(Dialog::Rename {
+            path: entry.path.clone(),
+            input: entry.name.clone(),
+            error: None,
+        });
+    }
+
+    /// Crea un archivo vacío o una carpeta en la carpeta del panel con foco.
+    fn create_entry(&mut self, kind: NewKind, name: &str) -> Result<(), String> {
+        let index = self
+            .focused_pane()
+            .ok_or_else(|| "crear es solo para los paneles".to_string())?;
+        let path = self.panes[index].cwd.join(name);
+        if path.exists() {
+            return Err(format!("ya existe: {name}"));
+        }
+        let created = match kind {
+            NewKind::File => std::fs::File::create(&path).map(|_| ()),
+            NewKind::Dir => std::fs::create_dir(&path),
+        };
+        created.map_err(|err| format!("no se pudo crear: {err}"))?;
+
+        self.dialog = None;
+        let folder = self.panes[index].cwd.clone();
+        self.refresh_folder(&folder);
+        self.select_name(index, name);
+        let message = match kind {
+            NewKind::File => format!("archivo creado: {name}"),
+            NewKind::Dir => format!("carpeta creada: {name}"),
+        };
+        self.set_message(message);
+        Ok(())
+    }
+
+    /// Renombra dentro de la misma carpeta, conservando el cursor sobre la
+    /// entrada resultante.
+    fn rename_entry(&mut self, path: &Path, name: &str) -> Result<(), String> {
+        let index = self
+            .focused_pane()
+            .ok_or_else(|| "renombrar es solo para los paneles".to_string())?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "no se puede renombrar la raíz".to_string())?;
+        let current = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name == current {
+            self.dialog = None;
+            return Ok(());
+        }
+        valid_name(name)?;
+
+        let target = parent.join(name);
+        if target.exists() {
+            return Err(format!("ya existe: {name}"));
+        }
+        std::fs::rename(path, &target).map_err(|err| format!("no se pudo renombrar: {err}"))?;
+
+        self.dialog = None;
+        self.refresh_folder(parent);
+        self.select_name(index, name);
+        self.set_message(format!("renombrado: {current} → {name}"));
+        Ok(())
+    }
+
+    /// Recarga los paneles que están mirando `folder`: dos zonas pueden ver la
+    /// misma carpeta y un cambio en disco tiene que aparecer en ambas. Un panel
+    /// en búsqueda profunda muestra una foto del árbol, así que no se toca.
+    fn refresh_folder(&mut self, folder: &Path) {
+        for index in 0..2 {
+            let focus = [Focus::Left, Focus::Right][index];
+            let deep = self
+                .search
+                .as_ref()
+                .is_some_and(|search| search.deep && search.target == focus);
+            if self.panes[index].cwd.as_path() == folder && !deep {
+                self.reload_pane(index);
+            }
+        }
+    }
+
+    /// Deja el cursor sobre la entrada `name` del panel (ya recargado).
+    fn select_name(&mut self, index: usize, name: &str) {
+        if let Some(position) = self.panes[index]
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+        {
+            self.panes[index].cursor = position;
         }
     }
 
@@ -2205,46 +2415,43 @@ impl App {
                     self.dialog = Some(Dialog::Error { title, lines });
                 }
             }
-            Dialog::Mkdir {
-                mut input,
-                mut error,
+            Dialog::Create {
+                kind, mut input, ..
             } => {
-                match key.code {
-                    KeyCode::Esc => {
+                let error = match edit_name(&mut input, key) {
+                    NameEdit::Cancel => {
                         self.dialog = None;
                         return;
                     }
-                    KeyCode::Enter => {
-                        let name = input.trim().to_string();
-                        if name.is_empty() {
-                            error = Some("el nombre no puede quedar vacío".to_string());
-                        } else if name == "." || name == ".." || name.contains('/') {
-                            error = Some("nombre inválido".to_string());
-                        } else {
-                            let index = self.focused_pane().unwrap_or(0);
-                            let path = self.panes[index].cwd.join(&name);
-                            match std::fs::create_dir(&path) {
-                                Ok(()) => {
-                                    self.dialog = None;
-                                    self.reload_pane(index);
-                                    self.set_message(format!("carpeta creada: {name}"));
-                                    return;
-                                }
-                                Err(err) => error = Some(format!("no se pudo crear: {err}")),
-                            }
-                        }
+                    // Escribir limpia el error anterior.
+                    NameEdit::Typing => None,
+                    NameEdit::Submit(name) => match valid_name(&name) {
+                        Err(message) => Some(message),
+                        Ok(()) => match self.create_entry(kind, &name) {
+                            // `create_entry` cierra el diálogo al crear.
+                            Ok(()) => return,
+                            Err(message) => Some(message),
+                        },
+                    },
+                };
+                self.dialog = Some(Dialog::Create { kind, input, error });
+            }
+            Dialog::Rename {
+                path, mut input, ..
+            } => {
+                let error = match edit_name(&mut input, key) {
+                    NameEdit::Cancel => {
+                        self.dialog = None;
+                        return;
                     }
-                    KeyCode::Backspace => {
-                        input.pop();
-                        error = None;
-                    }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        input.push(ch);
-                        error = None;
-                    }
-                    _ => {}
-                }
-                self.dialog = Some(Dialog::Mkdir { input, error });
+                    NameEdit::Typing => None,
+                    NameEdit::Submit(name) => match self.rename_entry(&path, &name) {
+                        // `rename_entry` cierra el diálogo al terminar.
+                        Ok(()) => return,
+                        Err(message) => Some(message),
+                    },
+                };
+                self.dialog = Some(Dialog::Rename { path, input, error });
             }
             Dialog::Compress {
                 format,
@@ -2886,6 +3093,44 @@ fn entry_visible(entry: &Entry, query: &str) -> bool {
     }
 }
 
+/// Resultado de editar el nombre en un diálogo de un solo campo.
+enum NameEdit {
+    /// Sigue escribiendo; cualquier edición limpia el error anterior.
+    Typing,
+    /// Esc: cerrar sin cambios.
+    Cancel,
+    /// Enter: el nombre recortado, listo para validar.
+    Submit(String),
+}
+
+fn edit_name(input: &mut String, key: KeyEvent) -> NameEdit {
+    match key.code {
+        KeyCode::Esc => NameEdit::Cancel,
+        KeyCode::Enter => NameEdit::Submit(input.trim().to_string()),
+        KeyCode::Backspace => {
+            input.pop();
+            NameEdit::Typing
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.push(ch);
+            NameEdit::Typing
+        }
+        _ => NameEdit::Typing,
+    }
+}
+
+/// Nombre de una entrada dentro de una carpeta: no vacío, sin separadores y
+/// sin las filas especiales `..`/`.`.
+fn valid_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("el nombre no puede quedar vacío".to_string());
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err("nombre inválido".to_string());
+    }
+    Ok(())
+}
+
 /// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
 fn matches_query(text: &str, query: &str) -> bool {
     if query.is_empty() {
@@ -2972,11 +3217,13 @@ mod tests {
         }
     }
 
-    fn progress(app: &App) -> (usize, usize) {
-        app.search_progress([&app.panel_data(0), &app.panel_data(1)])
+    fn progress(app: &mut App) -> (usize, usize) {
+        let left = app.pane_stats(0);
+        let right = app.pane_stats(1);
+        app.search_progress([&left, &right])
     }
 
-    fn real_indices(app: &App, index: usize) -> Vec<usize> {
+    fn real_indices(app: &mut App, index: usize) -> Vec<usize> {
         app.pane_indices(index)
             .into_iter()
             .filter(|&position| app.panes[index].entries[position].kind != EntryKind::SearchCancel)
@@ -3791,7 +4038,7 @@ mod tests {
             press(&mut app, KeyCode::Char(ch));
         }
 
-        let filtrados = real_indices(&app, 0);
+        let filtrados = real_indices(&mut app, 0);
         assert_eq!(filtrados.len(), 1, "solo Alfa coincide con AL");
         let seleccion = &app.panes[0].entries[filtrados[0]];
         assert_eq!(seleccion.name, "Alfa.txt");
@@ -3854,7 +4101,7 @@ mod tests {
         for ch in "FORME".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
-        let filtrados = real_indices(&app, 0);
+        let filtrados = real_indices(&mut app, 0);
         assert_eq!(filtrados.len(), 1);
         assert_eq!(app.panes[0].entries[filtrados[0]].name, "Informe-FINAL.pdf");
     }
@@ -3886,7 +4133,7 @@ mod tests {
         for ch in "aa".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
-        assert_eq!(real_indices(&app, 0).len(), 3);
+        assert_eq!(real_indices(&mut app, 0).len(), 3);
         let primero = app.panes[0].cursor;
         assert_eq!(app.panes[0].entries[primero].name, "aa1.txt");
 
@@ -4009,7 +4256,7 @@ mod tests {
             press(&mut app, KeyCode::Char(ch));
         }
 
-        let indices = real_indices(&app, 0);
+        let indices = real_indices(&mut app, 0);
         assert_eq!(indices.len(), 2);
         let hint = |app: &App, name: &str| {
             app.panes[0]
@@ -4074,7 +4321,7 @@ mod tests {
         for ch in "dir".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
-        assert_eq!(real_indices(&app, 0).len(), 1);
+        assert_eq!(real_indices(&mut app, 0).len(), 1);
         press(&mut app, KeyCode::Esc);
 
         assert!(app.panes[0].cwd.ends_with("sub"));
@@ -4101,7 +4348,7 @@ mod tests {
     fn el_conteo_de_busqueda_no_incluye_la_fila_punto() {
         let (_dir, mut app) = setup();
         press(&mut app, KeyCode::Char('s'));
-        assert_eq!(progress(&app), (2, 2));
+        assert_eq!(progress(&mut app), (2, 2));
     }
 
     #[test]
@@ -4121,7 +4368,7 @@ mod tests {
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
         assert!(!app.search.as_ref().unwrap().truncated);
-        assert_eq!(progress(&app), (3, 3));
+        assert_eq!(progress(&mut app), (3, 3));
         assert_eq!(app.panes[0].entries.len(), 4, "tres resultados + ./");
     }
 
@@ -4142,7 +4389,7 @@ mod tests {
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
         assert!(app.search.as_ref().unwrap().truncated);
-        assert_eq!(progress(&app), (2, 2));
+        assert_eq!(progress(&mut app), (2, 2));
         assert_eq!(app.panes[0].entries.len(), 3, "dos resultados + ./");
     }
 
@@ -4196,7 +4443,7 @@ mod tests {
             1,
             "mientras cuenta sólo está la fila de cancelar"
         );
-        assert_eq!(app.panel_data(0).label, "contando");
+        assert_eq!(app.pane_stats(0).label, "contando");
 
         // Las teclas de navegación no hacen nada hasta que hay resultado.
         press(&mut app, KeyCode::Down);
@@ -4213,7 +4460,7 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.name == "a.txt" && entry.hint.as_deref() == Some("sub")));
-        assert_ne!(app.panel_data(0).label, "contando");
+        assert_ne!(app.pane_stats(0).label, "contando");
     }
 
     #[test]
@@ -4271,6 +4518,280 @@ mod tests {
         assert_eq!(app.panes[0].cwd, root);
         assert_eq!(app.panes[0].entries.len(), original_len);
         assert_eq!(app.panes[0].cursor, original_cursor);
+    }
+
+    #[test]
+    fn n_crea_un_archivo_en_el_panel_con_foco() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt: el cursor se mueve al archivo nuevo
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Create {
+                kind: NewKind::File,
+                ..
+            })
+        ));
+        for ch in "nota.txt".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        let path = dir.path().join("izquierda/nota.txt");
+        assert!(path.exists(), "el archivo se creó");
+        assert_eq!(std::fs::read(&path).unwrap(), b"", "nace vacío");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "nota.txt");
+        assert!(app.message_text().unwrap().contains("archivo creado"));
+    }
+
+    #[test]
+    fn n_mayuscula_y_f7_crean_carpeta() {
+        let (dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('N'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Create {
+                kind: NewKind::Dir,
+                ..
+            })
+        ));
+        for ch in "nueva".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(dir.path().join("izquierda/nueva").is_dir());
+        assert!(app.message_text().unwrap().contains("carpeta creada"));
+
+        press(&mut app, KeyCode::F(7));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Create {
+                kind: NewKind::Dir,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn r_renombra_con_el_nombre_actual_cargado() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('r'));
+
+        match &app.dialog {
+            Some(Dialog::Rename { input, .. }) => assert_eq!(input, "uno.txt"),
+            _ => panic!("esperaba el diálogo de renombrar"),
+        }
+        for _ in 0.."uno.txt".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for ch in "renombrado.txt".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(!dir.path().join("izquierda/uno.txt").exists());
+        assert!(dir.path().join("izquierda/renombrado.txt").exists());
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.panes[0].entries[app.panes[0].cursor].name,
+            "renombrado.txt"
+        );
+        assert!(app.message_text().unwrap().contains("renombrado"));
+    }
+
+    #[test]
+    fn r_con_el_mismo_nombre_no_hace_nada() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.dialog.is_none());
+        assert!(dir.path().join("izquierda/uno.txt").exists());
+    }
+
+    #[test]
+    fn r_no_renombra_el_padre() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 0; // ..
+        press(&mut app, KeyCode::Char('r'));
+
+        assert!(app.dialog.is_none());
+        assert!(app.message_text().unwrap().contains("no se renombra"));
+    }
+
+    #[test]
+    fn crear_y_renombrar_no_pisan_lo_que_existe() {
+        let (dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "carpeta".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Create {
+                error: Some(error), ..
+            }) => assert!(error.contains("ya existe")),
+            _ => panic!("el diálogo sigue abierto con el error"),
+        }
+        assert!(dir.path().join("izquierda/carpeta").is_dir());
+
+        press(&mut app, KeyCode::Esc);
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('r'));
+        for _ in 0.."uno.txt".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for ch in "carpeta".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Rename {
+                error: Some(error), ..
+            }) => assert!(error.contains("ya existe")),
+            _ => panic!("esperaba el error de nombre ocupado"),
+        }
+        assert!(dir.path().join("izquierda/uno.txt").exists());
+    }
+
+    #[test]
+    fn los_nombres_vacios_o_con_barra_se_rechazan() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Create {
+                error: Some(error), ..
+            }) => assert!(error.contains("vacío")),
+            _ => panic!("esperaba error de nombre vacío"),
+        }
+
+        for ch in "a/b".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Create {
+                error: Some(error), ..
+            }) => assert!(error.contains("inválido")),
+            _ => panic!("esperaba error de nombre inválido"),
+        }
+    }
+
+    #[test]
+    fn crear_y_renombrar_son_solo_para_los_paneles() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('o')); // foco en la cola
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.dialog.is_none());
+        assert!(app.message_text().unwrap().contains("paneles"));
+
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.dialog.is_none());
+    }
+
+    /// Dos zonas mirando la misma carpeta tienen que ver el mismo disco.
+    fn misma_carpeta() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("izquierda");
+        std::fs::create_dir(&folder).unwrap();
+        let app = App::new(config(&folder, &folder)).unwrap();
+        (dir, app)
+    }
+
+    fn nombres(app: &App, index: usize) -> Vec<String> {
+        app.panes[index]
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn crear_refresca_las_dos_zonas_que_miran_la_misma_carpeta() {
+        let (_dir, mut app) = misma_carpeta();
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "nuevo.txt".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(nombres(&app, 0).contains(&"nuevo.txt".to_string()));
+        assert!(
+            nombres(&app, 1).contains(&"nuevo.txt".to_string()),
+            "la otra zona también lo ve"
+        );
+
+        // Y una carpeta, por la misma vía.
+        press(&mut app, KeyCode::Char('N'));
+        for ch in "nueva".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(nombres(&app, 1).contains(&"nueva".to_string()));
+    }
+
+    #[test]
+    fn renombrar_refresca_las_dos_zonas_que_miran_la_misma_carpeta() {
+        let (_dir, mut app) = misma_carpeta();
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "viejo.txt".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        // El cursor quedó sobre el archivo nuevo: renombrarlo.
+        press(&mut app, KeyCode::Char('r'));
+        for _ in 0.."viejo.txt".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for ch in "nuevo.txt".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        for index in 0..2 {
+            let lista = nombres(&app, index);
+            assert!(lista.contains(&"nuevo.txt".to_string()), "zona {index}");
+            assert!(!lista.contains(&"viejo.txt".to_string()), "zona {index}");
+        }
+    }
+
+    #[test]
+    fn el_filtro_se_rehace_solo_cuando_cambia_algo() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('s'));
+        app.sync_visible(0);
+
+        // Centinela con la clave vigente: si se recalculara, se perdería.
+        let consulta = app.search.as_ref().unwrap().query.clone();
+        app.panes[0].visible = vec![42];
+        app.panes[0].visible_key = Some(VisibleKey {
+            revision: app.panes[0].revision,
+            query: Some(consulta),
+        });
+
+        press(&mut app, KeyCode::Down);
+        app.sync_visible(0);
+        assert_eq!(
+            app.panes[0].visible,
+            vec![42],
+            "mover el cursor no rehace el filtro"
+        );
+
+        press(&mut app, KeyCode::Char('u'));
+        app.sync_visible(0);
+        assert_ne!(
+            app.panes[0].visible,
+            vec![42],
+            "escribir sí rehace el filtro"
+        );
     }
 
     #[test]

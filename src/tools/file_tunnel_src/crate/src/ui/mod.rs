@@ -165,9 +165,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let zones = layout_zones(area, app.visible_count(), app.maximized);
-    // Un solo cálculo por panel y por cuadro: índices, contadores y título.
-    let left = app.panel_data(0);
-    let right = app.panel_data(1);
+    // Un solo cálculo por panel y por cuadro: contadores y título (el filtro
+    // se rehace sólo si cambió la consulta o el listado).
+    let left = app.pane_stats(0);
+    let right = app.pane_stats(1);
     let progress = app.search_progress([&left, &right]);
     header::render(frame, zones.header, app, progress);
     let left_focus = app.focus == Focus::Left;
@@ -179,7 +180,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             zones.left,
             &mut app.panes[0],
-            &left.indices,
             &left.label,
             left_focus,
             left_max,
@@ -190,7 +190,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             zones.right,
             &mut app.panes[1],
-            &right.indices,
             &right.label,
             right_focus,
             right_max,

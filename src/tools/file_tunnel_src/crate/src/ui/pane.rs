@@ -35,7 +35,6 @@ pub fn render(
     frame: &mut Frame,
     area: Rect,
     pane: &mut Pane,
-    indices: &[usize],
     count: &str,
     is_active: bool,
     maximized: bool,
@@ -55,7 +54,9 @@ pub fn render(
 
     // Todo lo que lee `visible`/`entries` se arma acá y después se toca el
     // estado del panel: un solo préstamo inmutable, mutaciones al final.
-    let (rows, widths, selected) = {
+    let (rows, widths, selected, offset) = {
+        let indices = pane.visible();
+
         // Al maximizar sobra ancho: el dueño:grupo se adapta al nombre más
         // largo (hasta 36) y el nombre conserva el resto.
         let owner_width = if wide {
@@ -85,8 +86,6 @@ pub fn render(
                 offset = position + 1 - viewport;
             }
         }
-        pane.scroll = offset;
-
         let visible = &indices[offset..(offset + viewport).min(total)];
         let rows: Vec<Row> = visible
             .iter()
@@ -130,9 +129,15 @@ pub fn render(
             ]
         };
 
-        (rows, widths, selected.map(|position| position - offset))
+        (
+            rows,
+            widths,
+            selected.map(|position| position - offset),
+            offset,
+        )
     };
 
+    pane.scroll = offset;
     pane.state.select(selected);
 
     let mut table = Table::new(rows, widths)

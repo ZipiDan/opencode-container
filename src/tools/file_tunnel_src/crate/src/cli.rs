@@ -171,7 +171,9 @@ pub fn print_help() {
     println!("  p                        cola: alterna pendientes / procesados");
     println!("  F5 / c                   copia la cola (o el elemento actual)");
     println!("  F6 / m                   mueve la cola (o el elemento actual)");
-    println!("  F7                       crea carpeta");
+    println!("  n                        crea un archivo vacío en la carpeta del panel");
+    println!("  N / F7                   crea una carpeta");
+    println!("  r                        renombra la entrada bajo el cursor");
     println!("  F8                       elimina archivos (el del panel o TODA la cola pendiente)");
     println!("  Ctrl-h                   muestra u oculta archivos ocultos");
     println!("  Esc                      sale de la búsqueda, corta el conteo, cancela la transferencia o sale de la cola");

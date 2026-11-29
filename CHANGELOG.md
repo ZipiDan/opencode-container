@@ -17,6 +17,10 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **`sqlite3` en la imagen**: cliente CLI de SQLite (Debian 3.46.1, un único
+  paquete nuevo porque `libsqlite3-0` ya viene con Python) para consultar bases
+  sin escribir un script de Python: `-header -column`, `.mode json` y
+  `-readonly` para abrir bases vivas como `opencode.db` sin riesgo de escritura.
 - **`port_tunnel` 0.1.0**: extensión genérica de `rosh_tunnel` sobre el mismo
   núcleo. Modo **puerto** (bypass TCP simétrico, multiplexado con streams,
   half-close y buffers acotados) y modo **exec** (`--exec` fijo en el server;

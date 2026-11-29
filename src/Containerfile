@@ -23,6 +23,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     gnupg \
     openssh-client \
     jq \
+    sqlite3 \
     ripgrep \
     bash \
     sudo \

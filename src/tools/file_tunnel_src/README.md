@@ -7,12 +7,15 @@ Gestor de archivos a pantalla completa en modo texto: dos paneles, cola de
 selección, copia y movimiento con progreso, velocidad y ETA. Todo dentro de una
 sola ventana, con recuadros redondeados.
 
-- **Etapa actual (v0.5.0): modo local, completo.** Los dos paneles ven el filesystem de la
-  misma máquina.
-- **Etapa siguiente: modo cliente-servidor.** El panel derecho podrá ser un
-  extremo remoto sobre el mismo canal autenticado de `rosh_tunnel`/`port_tunnel`
-  (`tunnel_core`), con token de un solo uso y ticket de reanudación. El binario
-  es el mismo.
+- **Modo local**: los dos paneles ven el filesystem de la misma máquina.
+- **Modo remoto (v1.0.0)**: una zona puede ser un extremo por SSH o un enlace
+  **directo** por Noise sobre TCP. El servidor es el **mismo binario**
+  (`serve`), se despliega solo por SSH y comparte el canal autenticado de
+  `rosh_tunnel`/`port_tunnel` (`tunnel_core`) con token de un solo uso. Es el
+  primer release estable del programa (protocolo `FT/1` **7**).
+
+Ninguna de las dos zonas avisa si hay red de por medio: los paneles, la cola y
+las teclas son las mismas.
 
 ## Uso
 
@@ -23,6 +26,15 @@ file_tunnel --verify /datos /mnt/backup   # SHA-256 al copiar
 file_tunnel --hidden             # arranca mostrando ocultos
 file_tunnel --dump-ui 100x30     # dibuja la pantalla en stdout y sale (dev)
 file_tunnel --deep-limit 20000   # tope de la búsqueda profunda (default 200000; 0 = sin límite)
+
+# Remoto por SSH (deploy automático del servidor y enlace propio):
+file_tunnel /datos ssh://yo@host:2222/srv/datos
+file_tunnel /datos yo@host:/srv/datos          # forma corta (puerto 22)
+file_tunnel /datos yo@host:/srv/datos --jump bastion,segundo   # multihop con ssh -J
+
+# Enlace directo: el servidor escucha y el cliente conecta por Noise.
+# (en el servidor)  file_tunnel serve --listen 127.0.0.1:4096
+# (en el cliente)   file_tunnel /datos file-tunnel://host:4096/srv/datos
 ```
 
 ## Pantalla
@@ -127,6 +139,11 @@ Los tres usan el mismo diálogo:
 - **Nivel**: arranca en el nivel por defecto **6**; rango 1–19 para zstd y 1–9
   para gzip y zip. Con el foco en el nivel, `←`/`→` lo ajusta.
 - **Destino**: `1` para Zona 1 o `2` para Zona 2 (la carpeta actual del panel).
+  Tanto el **origen** como el **destino** pueden ser remotos. Los orígenes
+  remotos se descargan a un temporal local antes de empaquetar; el paquete se
+  arma localmente y, si el destino es remoto, se sube al endpoint (temporal
+  `.ftpart` + `rename`). Así tar y zip comparten un único escritor (zip necesita
+  `Seek`, que un stream remoto no ofrece).
   `Enter` recorre Nombre → Nivel → Destino; mientras el foco está en el nombre,
   los dígitos se escriben en el nombre.
 
@@ -145,7 +162,9 @@ la hora, igual que los copiados y movidos. Si la compresión falla o se cancela,
 siguen pendientes.
 
 El tar incluye carpetas (recursivo), archivos y symlinks con sus permisos, uid,
-gid y mtime. ZIP conserva permisos y symlinks, pero no uid/gid y el mtime tiene
+gid y mtime. En un **origen remoto** los permisos y el mtime sí se preservan, pero
+el uid/gid numérico no viaja por el protocolo: queda el del usuario que corre
+`file_tunnel`. ZIP conserva permisos y symlinks, pero no uid/gid y el mtime tiene
 resolución de 2 segundos (limitación del formato). Los archivos especiales se omiten. Si dos orígenes traen el mismo
 nombre de primer nivel, el segundo entra como `nombre.1` para no pisarse al
 extraer. Se escribe en un temporal `O_EXCL` y se renombra al final.
@@ -274,6 +293,99 @@ Con esa función, `ft` abre el gestor y `Q` te deja en la carpeta que estabas
 mirando; `q` te deja donde estabas. Si no se pasa `--cwd-file`, `Q` sale igual
 que `q`.
 
+## Zonas remotas
+
+Una zona es remota cuando su ruta lleva endpoint: `[usuario@]host[:puerto][:/ruta]`,
+`ssh://usuario@host:puerto/ruta` o `file-tunnel://host:puerto/ruta`. El puerto de
+`ssh://` es el de SSH (22 si se omite); el de `file-tunnel://` es el del
+**listener** (22 es error: ese es SSH). Los saltos se agregan al final con
+`//via=bastion,segundo` o con `--jump bastion,segundo`.
+
+### Transportes
+
+| Transporte | Cuándo | Qué hace |
+|---|---|---|
+| `exec` | sin binario, otra arquitectura o `--no-deploy` | Un `ssh` por operación; `list`/`stat` piden `stat -c` |
+| enlace SSH | por defecto con binario | `ssh host -- file_tunnel serve --stdio`: `FT/1` sobre sus pipes |
+| directo | `file-tunnel://…` o listener anunciado | Noise sobre TCP contra `serve --listen`; sin `ssh` |
+
+El cliente prueba en ese orden y cae al siguiente con un aviso de una línea en
+la barra. Un fallo de conexión **no** aborta el arranque: la zona queda vacía
+con el motivo y la otra sigue usable.
+
+### Deploy
+
+Antes de hablar `FT/1`, el cliente pregunta (`probe`) si el remoto ya tiene el
+binario y, si no, lo copia verificado: hash SHA-256 del binario local, ruta por
+contenido en `~/.cache/file_tunnel/bin/<prefijo>/file_tunnel`, chequeo de
+arquitectura (`Linux x86_64` es lo único con binario en v1) y `temperatura`
+atómica (`.tmp` + `rename`). `--no-deploy` salta todo y usa `exec`.
+
+### Enlace directo (Noise)
+
+- **Token**: 32 bytes, **un solo uso y atómico**, vive en RAM. Lo genera el
+  **cliente** y lo entrega con `SetToken` por el canal SSH que ya autenticó
+  `ssh`; en modo manual lo genera e imprime el **servidor** y el cliente lo pide
+  por `stdin`. Nunca viaja por `argv`, ni a los logs (su `Debug` sale
+  redactado), ni a disco. El handshake lo **reclama** antes de empezar: con
+  varias conexiones concurrentes y la misma credencial, sólo una abre sesión.
+- **`serve`**: `--listen <ip:puerto>` (alias `--bind`), `--both` para atender
+  stdio y listener a la vez. Sin flag, el listener es **loopback**; fuera de
+  loopback avisa en su terminal **y en la barra de la zona** (expone archivos
+  **y shell** a quien tenga el token).
+- **`--bind <ip:puerto>` (cliente)**: pide al servidor remoto un listener
+  (`serve --both --listen …`) y, tras el bootstrap SSH, conecta por Noise. El
+  servidor anuncia la dirección en `Hello.listener` y el cliente la usa.
+- **`--direct-timeout <dur>`**: espera del intento directo (default 3 s, `0` =
+  sin límite). Si falla, la sesión sigue por el canal SSH.
+- **Ciclo de vida**: `--idle-timeout` (deslizante, default 1 h) y
+  `--session-lifetime` (absoluto) cierran el listener; `--both` **sobrevive** al
+  cierre del canal SSH (`SIGHUP` ignorado). El idle **no** corta un PTY con
+  trabajo en curso: cuenta la salida del shell y detecta el comando en primer
+  plano (`tcgetpgrp`); `--session-lifetime` sí corta siempre. La reconexión de
+  la v1 es **reiniciar**: la reanudación viaja en `.part` + manifiesto.
+
+### Transferencia remota
+
+- **Sparse**: los huecos del origen se preservan (`SEEK_HOLE`/`SEEK_DATA`) y el
+  tamaño lógico se fija con `set_len`; el hash se calcula sobre el contenido
+  lógico. `--no-sparse` materializa los huecos.
+- **Reanudación**: el estado autoritativo vive en el **cliente**
+  (`$XDG_STATE_HOME/file_tunnel/resume/<hash>.manifest`, `0600` en un dir
+  `0700`), y el servidor sólo informa el tamaño y el hash del prefijo del
+  `.part`. Antes de seguir se trunca a lo **durable** (nunca más que eso), y un
+  `.part` inconsistente, un origen cambiado o un archivo con huecos hacen
+  **reiniciar**. La barra muestra `resume: N%` mientras se reanuda.
+- **Lock**: `.nombre.ftpart` + `.nombre.ftpart.lock` (`O_EXCL`); un segundo
+  escritor recibe `Busy`.
+- **GC**: `--part-ttl` (default 7 d, `0` desactiva) barre `.ftpart`/locks
+  huérfanos sin seguir symlinks; el cliente barre antes de cada tanda y el
+  servidor cada 64 operaciones. El contador va a la barra.
+- **Copia server-side**: cuando origen y destino están en el mismo endpoint, el
+  `rename`/copia lo hace el servidor sin mover los bytes por el cable.
+- **Límite**: `--remote-bandwidth` (alias `--limit-rate`/`--bwlimit`) reparte una
+  cubeta por endpoint entre las dos zonas, en subida y bajada.
+
+### Shell en una zona remota (`Ctrl-S`)
+
+En una zona local abre tu `$SHELL -i`. En una zona por `ssh` (o `exec`) abre
+`ssh -t` con el cwd del panel. En una zona de **enlace** abre un PTY del propio
+servidor (`$SHELL -l`, `TIOCSWINSZ`, `Ctrl-C` con job control), sin depender de
+que el remoto tenga `sshd` en ese modo. El guard de la terminal restaura raw,
+colores y cursor pase lo que pase.
+
+### Matriz
+
+| Plataforma | Cliente v1 | Servidor v1 | Modo |
+|---|---|---|---|
+| Linux x86_64 (musl estático) | sí | sí | enlace SSH / directo / exec |
+| Linux aarch64, armv7 | — | — | `exec` (post-v1: build musl) |
+| FreeBSD / OpenBSD | — | — | `exec` (post-v1: build nativo) |
+| macOS | — | — | `exec` (post-v1: build nativo) |
+
+Si no hay binario para la arquitectura del remoto, el cliente **no intenta
+deployar**: avisa y sigue en `exec`.
+
 ## Semántica de la transferencia
 
 - **Origen y destino se congelan al agregar**: el destino es la carpeta del otro
@@ -305,7 +417,7 @@ que `q`.
 
 ```
 src/
-  main.rs        arranque, terminal, bucle de eventos
+  main.rs        arranque, terminal, bucle de eventos, subcomandos
   cli.rs         argumentos (sin clap)
   app.rs         estado, reducer de teclas, diálogos
   format.rs      tamaños, velocidades, ETA, recorte de rutas
@@ -313,29 +425,86 @@ src/
   fs/copy.rs     copia/movimiento con progreso y verificación
   fs/time.rs     mtime en hora local (libc)
   transfer.rs    worker de la cola y eventos
+  remote/        protocolo FT/1, transportes y servidor
+    protocol     tramas y códec (VERSION 7)
+    framed       perfil SSH: [u32 BE len][u8 tipo][payload] + zstd por trama
+    canal        `Canal<Frame>`: el contrato que comparten SSH y directo
+    enlace       `EnlaceBackend`: el `FsBackend` remoto (mismo para los dos)
+    server       `serve --stdio|--listen|--both`, handshake y handlers
+    listener     TcpListener del directo, idle/lifetime
+    direct       Noise sobre TCP (`tunnel_core`), token en RAM
+    relay        copia con sparse, reanudación, `.part` y locks
+    manifest     estado de reanudación del cliente
+    exec         backend `exec` (un `ssh` por operación)
+    deploy       probe + deploy verificado del binario
   ui/            cabecera, paneles, cola, estado y diálogos
 ```
 
 La UI sólo dibuja el estado de `App`; no toca el disco. El motor corre en un
-hilo aparte y manda eventos por canal. Para la etapa remota, el panel derecho
-tendrá otro backend detrás de las mismas operaciones (`fs::list_dir`,
-`fs::copy_path`, …) sin cambiar la UI.
+hilo aparte y manda eventos por canal. Cada panel tiene un `FsBackend`: local,
+`exec` o `EnlaceBackend` (SSH o directo) — la UI no distingue.
+
+El servidor es el mismo binario (`file_tunnel serve`): no inicializa la TUI,
+nunca escribe a `stdout` fuera del framing y atiende un pedido por vuelta.
 
 ## Build y tests
 
 ```bash
 cd src/tools/file_tunnel_src/crate
-cargo build
-cargo test                  # unitarios + humo de UI con backend de test
-cargo clippy --all-targets
-./build_static.sh           # binario static-pie -> src/tools/file_tunnel
+cargo build                       # con el enlace directo (feature `direct`)
+cargo build --no-default-features # SSH-only: no arrastra `snow`
+cargo test                        # unitarios + integración + humo de UI
+cargo clippy --all-targets -- -D warnings
+bash build_static.sh              # x86_64-unknown-linux-musl -> src/tools/file_tunnel
+#   y reescribe SHA256SUMS en el mismo paso; se verifica con:
+sha256sum -c ../SHA256SUMS
 ```
 
-`--dump-ui` permite revisar la geometría sin terminal interactiva.
+`--dump-ui AxA` dibuja la pantalla en `stdout` y sale: sirve para revisar la
+geometría sin terminal interactiva (también en CI).
+
+**Matriz de build**: el binario que se distribuye es `x86_64-unknown-linux-musl`
+(static-pie). aarch64/armv7, BSD y macOS quedan **post-v1**: en esas
+arquitecturas el cliente no deploya y usa `exec`.
+
+**Dependencias**: `tunnel_wire` (framing `Wire` + zstd por trama) y, con la
+feature `direct`, `tunnel_core` (Noise y el `Channel`), las mismas que los
+túneles. `--no-default-features` deja el binario SSH-only sin `snow`.
+
+### E2E
+
+Además de la suite hermética (sin red), hay dos E2E que **no corren por
+defecto**, con `#[ignore]` y variables de entorno:
+
+```bash
+# 1) sshd real + enlace directo + transferencia con corte/reanudación + ssh -J.
+#    Necesita un `sshd` instalado y una IP no-loopback del host.
+FT_E2E_SSHD=/usr/sbin/sshd FT_E2E_IP=192.0.2.10 \
+  cargo test --test e2e_directo -- --ignored --test-threads=1
+
+# 2) deploy + exec contra un sshd propio (host de laboratorio).
+FT_E2E_HOST=192.0.2.10 FT_E2E_PORT=22 FT_E2E_USER=yo FT_E2E_KEY=~/.ssh/id_ed25519 \
+  cargo test --test e2e_sshd -- --ignored
+
+# 3) dos contenedores Podman (opcional, CI): red interna, sin `pull`.
+bash ../tests/e2e_dos_contenedores.sh
+```
+
+Sin variables, los E2E se saltean; con variables incompletas **fallan** (un
+salteo silencioso sería un falso verde).
 
 ## Límites conocidos de la v1
 
-- Sólo modo local.
-- Sin reanudación de copias interrumpidas ni límite de ancho de banda.
-- Sin workers paralelos: la cola es secuencial.
-- El borrado no va a papelera: es definitivo y pide confirmación.
+- **Un binario por arquitectura**: sólo Linux x86_64 (musl). El resto usa
+  `exec`; no hay builds cruzados.
+- **Sin relay propio**: los saltos son `ssh -J`; el `ttl` de las tramas está
+  reservado y se ignora (ADR-0010).
+- **Reconexión = reiniciar**: no hay canje de sesión en caliente; la copia se
+  reanuda por `.part` + manifiesto.
+- **Un `.part` con huecos no se reanuda**: se reinicia y se reescribe entero
+  (mismo contenido lógico).
+- **Sin workers paralelos**: la cola es secuencial.
+- **El borrado no va a papelera**: es definitivo y pide confirmación.
+- **Un listener fuera de loopback es shell remoto**: además de archivos, da un
+  PTY. La única puerta es el token (un solo uso); `ssh -L` sigue siendo el
+  respaldo recomendado.

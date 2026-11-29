@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 0.5.0 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 1.0.0 y núcleo `tunnel_core` 0.5.0
 
 ### Added
 
@@ -35,6 +35,34 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   rename; recursivo con permisos y mtime; symlinks recreados; mover con
   `rename` y caída a copia+borrado; `--verify` SHA-256 opcional. La etapa
   cliente-servidor reutilizará `tunnel_core` con dominio propio `FTN1`.
+- **`file_tunnel` 1.0.0 (modo remoto estable)**: una zona puede ser un extremo por SSH
+  o un **enlace directo** por Noise sobre TCP. Enlace propio `FT/1` (VERSION 7)
+  con framing + zstd por trama, servidor en el mismo binario (`serve --stdio`,
+  `--listen`, `--both`), deploy verificado por hash con `probe`, `exec` como red
+  de seguridad y aviso en la barra. Token de 32 bytes de un solo uso en RAM
+  (`SetToken` por el canal SSH, o por terminal y `stdin` en modo manual): nunca
+  en `argv`, logs ni disco. `--bind`/`--direct-timeout`/`--idle-timeout`/
+  `--session-lifetime`, topes server-side (`--max-streams`, `--deep-limit`,
+  bytes por `Read`), copia sparse con reanudación (`.part` + manifiesto en el
+  cliente, lock `O_EXCL`, GC con `--part-ttl`), copia server-side, límite por
+  endpoint y PTY propio para `Ctrl-S`. Multihop con `ssh -J` (sin relay propio);
+  `ttl` reservado e ignorado. Matriz v1: sólo Linux x86_64-musl; el resto cae a
+  `exec`.
+- **`file_tunnel` (UI)**: la barra muestra `modo: …` (p. ej.
+  `directo (Noise) host:4096`) para las zonas remotas y `resume: N%` mientras un
+  elemento se reanuda (se limpia al primer byte nuevo).
+- **`file_tunnel` 1.0.0 (release)**: binario x86_64-musl congelado
+  (`sha256 a9b4ae85c52a454a7faf9b559a1f8eeb1f5bd22e54608361fb86f2c46d4503bc`),
+  `probe --json` y `Hello.app` en `1.0.0`, protocolo `FT/1` 7 sin cambios.
+  `build_static.sh` **firma solo** (`SHA256SUMS` en el mismo paso del `mv`,
+  G3-06). Fixes del gate G3 aplicados: token atómico con reclamo (`EnUso`) y
+  `Debug` redactado (G3-01), el `--idle-timeout` no corta un PTY con trabajo en
+  curso y `--session-lifetime` es el tope duro (G3-02), `DeepScan { limit: 0 }`
+  hereda el tope del servidor (G3-03), hash **antes** de ejecutar el binario
+  remoto (G3-04), aviso de listener no-loopback en la barra (G3-05), cupo de
+  conexiones atómico (G3-07), `finish` con `#[must_use]` (G3-12), `O_NOFOLLOW`
+  en `OpenWrite` (G3-10) y plazo de silencio en el lector de `exec` (G3-11).
+  E2E real 4/4 el 2026-11-29 (`documents/reports/e2e-2026-11-29.md`).
 - **`tunnel_core`**: `src/tools/tunnel_src/crate` pasa a un paquete con lib
   compartida (`auth`, `net`, `ticket`, `compress`, `bindaddr`, `log`, `proc`,
   `codec`, `wire`) y dos bins. `rosh_tunnel` conserva versión, CLI, tramas,
@@ -220,8 +248,10 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 161 tests unitarios + 36 de humo de UI con `TestBackend` y 1
-de ayuda del CLI (`--help`).
+- `file_tunnel`: 574 tests (unitarios, integración con `ssh` falso, buffers y
+  `sshd` real, humo de UI con `TestBackend` y CLI), más 4 E2E opt-in con
+  `#[ignore]` (sshd efímero: enlace directo, corte/reanudación, GC y `ssh -J`) y
+  `--no-default-features` sin `snow`.
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.
 - `cargo test` + `tests/e2e.sh` (regresión rosh) + `tests/e2e_port.sh` (puerto:

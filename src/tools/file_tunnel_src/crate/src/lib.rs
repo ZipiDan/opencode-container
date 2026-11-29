@@ -15,6 +15,7 @@ pub mod deep_scan;
 pub mod delete;
 pub mod format;
 pub mod fs;
+pub mod remote;
 pub mod shell;
 pub mod transfer;
 pub mod ui;

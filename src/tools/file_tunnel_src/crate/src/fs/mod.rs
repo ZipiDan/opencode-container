@@ -8,6 +8,7 @@
 //! conjunto de operaciones; la UI no distingue cuál está activo.
 
 pub mod copy;
+pub mod extents;
 pub mod owner;
 pub mod time;
 
@@ -16,12 +17,18 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub use copy::{copy_path, move_path, CopyReport, Options};
+pub use extents::{extents, Extent};
 
 use crate::format::sanitize;
+// `Entry.path` es un `Location`: el ciclo `fs::Entry ↔ remote::Location` se
+// resuelve importando el tipo del módulo remoto (no hay ciclo de *tamaño*:
+// `Entry` contiene `Location` y `Location` sólo contiene `PathBuf`/`EntryKind`).
+use crate::remote::location::Location;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     /// Fila sintética `../` que agrega el panel; nunca sale de `read_dir`.
     Parent,
@@ -36,13 +43,20 @@ pub enum EntryKind {
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
-    pub path: PathBuf,
+    /// Dónde vive la entrada. Hoy siempre `Location::Local`; el panel remoto
+    /// (H03) usa `Location::Remote` con el mismo `Entry`.
+    pub path: Location,
     pub kind: EntryKind,
     pub size: Option<u64>,
+    /// mtime crudo: es lo que viaja por el cable (`Timestamp`) y de donde
+    /// salen las dos cadenas de abajo.
+    pub mtime: Option<SystemTime>,
     /// `YYYY-MM-DD HH:MM`, para las vistas normales.
     pub modified: Option<String>,
     /// `YYYY-MM-DD HH:MM:SS`, para el panel maximizado.
     pub modified_full: Option<String>,
+    /// `st_mode` crudo (con el tipo): lo que viaja por el cable.
+    pub mode: Option<u32>,
     /// `-rw-r--r--`, `drwxr-xr-x`, `lrwxrwxrwx`, …
     pub permissions: Option<String>,
     pub owner: Option<String>,
@@ -86,14 +100,10 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         } else {
             (EntryKind::Other, None)
         };
-        let modified = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .map(time::format_mtime);
-        let modified_full = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .map(time::format_mtime_seconds);
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let modified = mtime.map(time::format_mtime);
+        let modified_full = mtime.map(time::format_mtime_seconds);
+        let mode = meta.as_ref().map(|m| m.mode());
         let permissions = meta.as_ref().map(|m| format_permissions(m.mode(), kind));
         let (owner, group) = match &meta {
             Some(meta) => {
@@ -101,11 +111,11 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
                 let gid = meta.gid();
                 let owner = users
                     .entry(uid)
-                    .or_insert_with(|| owner::user_name(uid).or_else(|| Some(uid.to_string())))
+                    .or_insert_with(|| Some(owner::user_label(uid)))
                     .clone();
                 let group = groups
                     .entry(gid)
-                    .or_insert_with(|| owner::group_name(gid).or_else(|| Some(gid.to_string())))
+                    .or_insert_with(|| Some(owner::group_label(gid)))
                     .clone();
                 (owner, group)
             }
@@ -121,11 +131,13 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
 
         entries.push(Entry {
             name: sanitize(&raw_name),
-            path: dirent.path(),
+            path: Location::local(dirent.path()),
             kind,
             size,
+            mtime,
             modified,
             modified_full,
+            mode,
             permissions,
             owner,
             group,
@@ -134,11 +146,7 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         });
     }
 
-    entries.sort_by(|a, b| {
-        kind_rank(a.kind)
-            .cmp(&kind_rank(b.kind))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    sort_entries(&mut entries);
     Ok(entries)
 }
 
@@ -194,6 +202,17 @@ pub fn format_permissions(mode: u32, kind: EntryKind) -> String {
     out
 }
 
+/// Orden de los paneles: carpetas primero, después archivos, enlaces y el
+/// resto; dentro de cada grupo, alfabético sin distinguir mayúsculas. Lo usan
+/// el backend local y el `exec`, para que un listado remoto se vea igual.
+pub(crate) fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| {
+        kind_rank(a.kind)
+            .cmp(&kind_rank(b.kind))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 fn kind_rank(kind: EntryKind) -> u8 {
     match kind {
         EntryKind::Parent => 0,
@@ -229,6 +248,19 @@ pub fn measure(path: &Path) -> (u64, usize) {
         // Symlink o especial: cuenta como un elemento, sin bytes.
         (0, 1)
     }
+}
+
+/// Ruta canónica de una carpeta existente. Centraliza `canonicalize` para que
+/// `app.rs` no toque `std::fs` de mutación ni de resolución.
+pub fn canonical_dir(path: &Path) -> io::Result<PathBuf> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no es una carpeta: {}", path.display()),
+        ));
+    }
+    fs::canonicalize(path)
 }
 
 /// Borra un archivo o un árbol completo. `remove_dir_all` no sigue symlinks

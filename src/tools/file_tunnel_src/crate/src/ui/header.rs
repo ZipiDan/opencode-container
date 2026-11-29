@@ -94,7 +94,7 @@ fn zone_line(pane: &Pane, is_active: bool, width: u16) -> Line<'static> {
     let marker = if is_active { "▸" } else { " " };
     let label = format!("{marker} {}  ", pane.zone.title());
     let path_width = (width as usize).saturating_sub(label.len());
-    let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), path_width);
+    let path = truncate_middle(&sanitize(&pane.cwd.to_string()), path_width);
 
     let label_style = if is_active {
         Style::default()

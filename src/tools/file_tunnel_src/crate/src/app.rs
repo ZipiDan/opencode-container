@@ -14,17 +14,23 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::archive;
-use crate::cli::Config;
+use crate::cli::{Config, TransportHint, ZoneSpec};
 use crate::deep_scan;
 use crate::delete;
 use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
+use crate::remote::backend::{FsBackend, FsError, LocalBackend};
+use crate::remote::conexion::{self, Opciones};
+use crate::remote::location::{Location, RemotePath};
+use crate::remote::ssh::SshOptions;
+use crate::shell::ShellTarget;
 use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
 
 /// Cuánto vive un mensaje efímero en la barra de estado.
@@ -89,7 +95,9 @@ impl JobState {
 
 pub struct Pane {
     pub zone: Zone,
-    pub cwd: PathBuf,
+    /// Carpeta del panel. Hoy siempre `Location::Local`; el panel remoto (H03)
+    /// usa el mismo tipo (ADR-0002/ADR-0013).
+    pub cwd: Location,
     pub entries: Vec<Entry>,
     pub cursor: usize,
     /// Offset de scroll persistente: sin esto el cursor queda pegado al borde
@@ -113,7 +121,7 @@ struct VisibleKey {
 }
 
 impl Pane {
-    fn empty(zone: Zone, cwd: PathBuf) -> Self {
+    fn empty(zone: Zone, cwd: Location) -> Self {
         Self {
             zone,
             cwd,
@@ -128,8 +136,13 @@ impl Pane {
     }
 
     /// Cambia de carpeta y recarga; si el listado falla, no toca el estado.
-    fn change_dir(&mut self, cwd: PathBuf, show_hidden: bool) -> io::Result<()> {
-        let entries = build_entries(&cwd, show_hidden)?;
+    fn change_dir(
+        &mut self,
+        backend: &dyn FsBackend,
+        cwd: Location,
+        show_hidden: bool,
+    ) -> io::Result<()> {
+        let entries = load_entries(backend, &cwd, show_hidden)?;
         self.cwd = cwd;
         self.set_entries(entries);
         self.cursor = 0;
@@ -138,9 +151,9 @@ impl Pane {
         Ok(())
     }
 
-    fn load(&mut self, show_hidden: bool) -> io::Result<()> {
+    fn load(&mut self, backend: &dyn FsBackend, show_hidden: bool) -> io::Result<()> {
         let cwd = self.cwd.clone();
-        let entries = build_entries(&cwd, show_hidden)?;
+        let entries = load_entries(backend, &cwd, show_hidden)?;
         self.set_entries(entries);
         self.clamp_cursor();
         Ok(())
@@ -267,8 +280,8 @@ impl QueueView {
 }
 
 pub struct QueueItem {
-    pub source: PathBuf,
-    pub target: PathBuf,
+    pub source: Location,
+    pub target: Location,
     pub is_dir: bool,
     pub size: u64,
     pub files: usize,
@@ -276,6 +289,9 @@ pub struct QueueItem {
     pub state: JobState,
     pub operation: Operation,
     pub error: Option<String>,
+    /// El origen lo produjo la cola (`archive`) y ya está comprimido: el canal
+    /// no intenta recomprimirlo (H04-02).
+    pub already_compressed: bool,
     /// Momento en que el worker terminó este elemento; `None` mientras espera.
     pub finished_at: Option<SystemTime>,
 }
@@ -324,7 +340,7 @@ pub enum Dialog {
         error: Option<String>,
     },
     Rename {
-        path: PathBuf,
+        path: Location,
         input: String,
         error: Option<String>,
     },
@@ -343,11 +359,11 @@ pub enum Dialog {
         error: Option<String>,
     },
     Decompress {
-        path: PathBuf,
+        path: Location,
         kind: archive::Kind,
     },
     ConfirmDelete {
-        path: PathBuf,
+        path: Location,
         is_dir: bool,
     },
     ConfirmBulkDelete {
@@ -480,6 +496,9 @@ pub struct CompressionRun {
     pub items: Vec<usize>,
     pub operation: Operation,
     pub cancelled: bool,
+    /// Archivo que produce la compresión: si termina bien queda marcado como
+    /// artefacto de la cola.
+    pub output: Location,
 }
 
 impl CompressionRun {
@@ -490,6 +509,7 @@ impl CompressionRun {
         level: i32,
         items: Vec<usize>,
         operation: Operation,
+        output: Location,
     ) -> Self {
         Self {
             rx: handle.rx,
@@ -507,6 +527,7 @@ impl CompressionRun {
             items,
             operation,
             cancelled: false,
+            output,
         }
     }
 
@@ -621,6 +642,88 @@ pub struct PaneStats {
     pub label: String,
 }
 
+/// Una zona con su backend ya resuelto: local, enlace SSH o `exec`.
+///
+/// El backend es por zona (ADR-0002): dos paneles pueden estar en endpoints
+/// distintos y cada operación va al de su `Location`.
+pub struct Zona {
+    /// De dónde salió y por qué transporte: `Q` y la barra lo necesitan.
+    pub spec: ZoneSpec,
+    /// Compartido con el worker de transferencia (`arc` clonado por trabajo).
+    pub backend: Arc<dyn FsBackend>,
+    /// Cómo se conectó (`local`, `enlace SSH`, `exec`), para la barra.
+    pub modo: String,
+    /// `None` si el backend responde; si no, por qué no hay enlace.
+    pub error: Option<String>,
+    /// Carpeta con la que abre el panel: el `$HOME` remoto si la zona se
+    /// escribió sin ruta.
+    pub cwd: Location,
+}
+
+impl Zona {
+    /// Resuelve el backend y la carpeta inicial de una zona.
+    ///
+    /// Un fallo de conexión **no** es error de arranque: la zona queda con el
+    /// motivo en `error` y sin entradas, y la otra sigue usable. Sólo una ruta
+    /// local inválida sigue siendo fatal (como antes de H03).
+    fn resolver(mut spec: ZoneSpec, remotas: &Opciones) -> io::Result<Zona> {
+        let (backend, modo, error, home) = match spec.location.clone() {
+            Location::Local(path) => {
+                // El local valida al arrancar y **canonicaliza** la carpeta: así
+                // `file_tunnel .` muestra la ruta absoluta en la cabecera (no un
+                // `.` suelto) y `..` desde ahí resuelve bien.
+                spec.location = absolute_dir(&path)?;
+                (
+                    Arc::new(LocalBackend::new()) as Arc<dyn FsBackend>,
+                    "local".to_string(),
+                    None,
+                    None,
+                )
+            }
+            Location::Remote { endpoint, .. } => {
+                // `file-tunnel://` es el listener directo (token por `stdin`,
+                // sin SSH); `ssh://` y `exec://` hacen el bootstrap y, si el
+                // servidor anuncia listener, intentan el directo (H08).
+                let conexion = match spec.transport {
+                    TransportHint::Direct => conexion::por_directo(&endpoint, remotas),
+                    _ => conexion::por_ssh(&endpoint, remotas),
+                };
+                (
+                    conexion.backend,
+                    conexion.modo,
+                    conexion.error,
+                    conexion.home,
+                )
+            }
+        };
+        let cwd = carpeta_inicial(&spec, home);
+        Ok(Zona {
+            spec,
+            backend,
+            modo,
+            error,
+            cwd,
+        })
+    }
+}
+
+/// Carpeta con la que abre una zona.
+///
+/// Con `home = true` (zona escrita sin ruta) es el `$HOME` del remoto, que
+/// informa el `HELLO`; si no se supo, queda la ruta escrita como marcador.
+fn carpeta_inicial(spec: &ZoneSpec, home: Option<PathBuf>) -> Location {
+    if !spec.home {
+        return spec.location.clone();
+    }
+    match (&spec.location, home) {
+        (Location::Remote { endpoint, .. }, Some(home)) => match RemotePath::new(home) {
+            Ok(path) => Location::remote(endpoint.clone(), path),
+            Err(_) => spec.location.clone(),
+        },
+        _ => spec.location.clone(),
+    }
+}
+
 /// Escaneo profundo en curso: hilo, panel destino y lo que lleva contado.
 struct DeepScanRun {
     handle: deep_scan::Handle,
@@ -630,6 +733,9 @@ struct DeepScanRun {
 
 pub struct App {
     pub panes: [Pane; 2],
+    /// Backend de cada zona: local, enlace SSH o `exec`. El panel remoto usa el
+    /// mismo trait `FsBackend` que el local (ADR-0002).
+    pub zonas: [Zona; 2],
     pub focus: Focus,
     pub queue: Vec<QueueItem>,
     pub queue_cursor: usize,
@@ -644,8 +750,8 @@ pub struct App {
     deep_scan: Option<DeepScanRun>,
     /// Hay que repintar: la pantalla sólo se redibuja cuando algo cambió.
     redraw: bool,
-    /// `Ctrl-S`: carpeta donde el bucle debe abrir la shell del usuario.
-    shell_request: Option<PathBuf>,
+    /// `Ctrl-S`: qué shell abrir (local, `ssh -t` o PTY propio).
+    shell_request: Option<ShellTarget>,
     /// Zona que ocupa toda la pantalla (panel o cola). `None` es el layout
     /// normal.
     pub maximized: Option<Focus>,
@@ -656,11 +762,22 @@ pub struct App {
     pub deletion: Option<DeletionRun>,
     pub show_hidden: bool,
     pub verify: bool,
+    /// `--no-sparse`: materializa los huecos en las copias.
+    pub no_sparse: bool,
+    /// `--part-ttl`: vida de los temporales huérfanos (`0` = sin GC).
+    pub part_ttl: std::time::Duration,
     pub summary: Option<String>,
+    /// `resume: N%` de la transferencia en curso (H06/H08): desde qué
+    /// porcentaje se reanuda el elemento actual. Se limpia al primer byte
+    /// nuevo, así no queda un cartel viejo si el motor reinició.
+    pub resume: Option<(u64, u64)>,
     pub message: Option<(String, Instant)>,
     pub should_quit: bool,
     /// Carpeta elegida con `Q` para que el wrapper haga `cd`.
-    pub chosen_directory: Option<PathBuf>,
+    pub chosen_directory: Option<Location>,
+    /// Artefactos que produjo `archive` en esta sesión. Es la **única** fuente
+    /// de la marca `already_compressed` (H04-02): nada se decide por extensión.
+    artefactos: Vec<Location>,
     pending_mode: Option<Mode>,
     /// Panel al que se vuelve al salir de la cola con Tab o Esc.
     queue_return: Option<Focus>,
@@ -673,14 +790,32 @@ pub struct App {
 }
 
 impl App {
+    /// Dos zonas locales: lo que usan los tests y `--dump-ui`.
     pub fn new(config: Config) -> io::Result<Self> {
-        let left = absolute_dir(&config.left)?;
-        let right = absolute_dir(&config.right)?;
+        let zonas = [
+            ZoneSpec::local(config.left.clone()),
+            ZoneSpec::local(config.right.clone()),
+        ];
+        App::con_zones(config, zonas, &Opciones::default())
+    }
+
+    /// Dos zonas cualesquiera: el backend de cada una se resuelve acá.
+    pub fn con_zones(config: Config, zonas: [ZoneSpec; 2], remotas: &Opciones) -> io::Result<Self> {
+        let izquierda = Zona::resolver(zonas[0].clone(), remotas)?;
+        let derecha = Zona::resolver(zonas[1].clone(), remotas)?;
+        App::con_zonas(config, [izquierda, derecha])
+    }
+
+    /// Con las zonas ya resueltas: es el punto de entrada de los tests (un
+    /// backend propio por zona) y lo que usa [`App::con_zones`].
+    pub fn con_zonas(config: Config, zonas: [Zona; 2]) -> io::Result<Self> {
+        let [izquierda, derecha] = zonas;
         let mut app = Self {
             panes: [
-                Pane::empty(Zone::Left, left),
-                Pane::empty(Zone::Right, right),
+                Pane::empty(Zone::Left, izquierda.cwd.clone()),
+                Pane::empty(Zone::Right, derecha.cwd.clone()),
             ],
+            zonas: [izquierda, derecha],
             focus: Focus::Left,
             queue: Vec::new(),
             queue_cursor: 0,
@@ -700,10 +835,14 @@ impl App {
             deletion: None,
             show_hidden: config.show_hidden,
             verify: config.verify,
+            no_sparse: config.no_sparse,
+            part_ttl: config.part_ttl,
             summary: None,
+            resume: None,
             message: None,
             should_quit: false,
             chosen_directory: None,
+            artefactos: Vec::new(),
             pending_mode: None,
             queue_return: None,
             session_started: None,
@@ -712,7 +851,68 @@ impl App {
         };
         app.reload_pane(0);
         app.reload_pane(1);
+        app.avisar_zonas();
         Ok(app)
+    }
+
+    /// Backend que atiende una ruta: el de la zona cuyo endpoint coincide.
+    fn backend_for(&self, path: &Location) -> &dyn FsBackend {
+        self.zonas[self.zona_de(path)].backend.as_ref()
+    }
+
+    /// El `Arc` del backend de una ruta: es lo que se le pasa al worker.
+    fn backend_arc(&self, path: &Location) -> Arc<dyn FsBackend> {
+        Arc::clone(&self.zonas[self.zona_de(path)].backend)
+    }
+
+    /// Zona de una ruta: la del endpoint para un remoto, la primera local para
+    /// un local. Sin coincidencia se usa la primera (el backend contestará
+    /// `Unsupported` en vez de romper).
+    fn zona_de(&self, path: &Location) -> usize {
+        match path {
+            Location::Local(_) => self
+                .zonas
+                .iter()
+                .position(|zona| zona.spec.is_local())
+                .unwrap_or(0),
+            Location::Remote { endpoint, .. } => self
+                .zonas
+                .iter()
+                .position(|zona| zona.spec.endpoint() == Some(endpoint))
+                .unwrap_or(0),
+        }
+    }
+
+    /// Primera pintada de la barra: errores de conexión y, si hay algo remoto,
+    /// el modo y el destino (los paneles ya muestran `host:22:/ruta`).
+    fn avisar_zonas(&mut self) {
+        let errores: Vec<String> = self
+            .zonas
+            .iter()
+            .enumerate()
+            .filter_map(|(index, zona)| {
+                zona.error
+                    .as_ref()
+                    .map(|error| format!("{} sin enlace: {error}", self.panes[index].zone.title()))
+            })
+            .collect();
+        if !errores.is_empty() {
+            self.set_message(errores.join(" · "));
+        }
+        self.summary = self.resumen_zonas();
+    }
+
+    /// Línea del resumen inactivo con las zonas remotas. `None` si todas son
+    /// locales: así la barra de siempre no cambia.
+    fn resumen_zonas(&self) -> Option<String> {
+        let partes: Vec<String> = self
+            .zonas
+            .iter()
+            .zip(self.panes.iter())
+            .filter(|(zona, _)| !zona.spec.is_local())
+            .map(|(zona, panel)| format!("modo: {} · remoto: {}", zona.modo, panel.cwd))
+            .collect();
+        (!partes.is_empty()).then(|| partes.join("  ·  "))
     }
 
     fn reload_pane(&mut self, index: usize) {
@@ -730,17 +930,24 @@ impl App {
             // de tener sentido.
             self.search = None;
         }
+        // Una zona sin enlace no insiste: el motivo ya está en la barra y
+        // reintentar por tecla sólo sumaría latencia.
+        if self.zonas[index].error.is_some() {
+            self.panes[index].set_entries(Vec::new());
+            return;
+        }
         let show_hidden = self.show_hidden;
-        if let Err(err) = self.panes[index].load(show_hidden) {
+        if let Err(err) = self.panes[index].load(self.zonas[index].backend.as_ref(), show_hidden) {
             self.set_message(format!("no se pudo leer la carpeta: {err}"));
             // Si borraron la carpeta que estábamos mirando, subir a la primera
             // que exista evita dejar el panel apuntando al vacío.
-            if !self.panes[index].cwd.is_dir() {
+            let backend = self.zonas[index].backend.as_ref();
+            if !backend.is_dir_following(&self.panes[index].cwd) {
                 let mut candidate = self.panes[index].cwd.clone();
                 while let Some(parent) = candidate.parent() {
-                    candidate = parent.to_path_buf();
-                    if candidate.is_dir() {
-                        let _ = self.panes[index].change_dir(candidate, show_hidden);
+                    candidate = parent;
+                    if backend.is_dir_following(&candidate) {
+                        let _ = self.panes[index].change_dir(backend, candidate, show_hidden);
                         return;
                     }
                 }
@@ -776,7 +983,7 @@ impl App {
             .enumerate()
             .filter(|(_, item)| self.queue_view.matches(item.state))
             .filter(|(_, item)| {
-                query.is_none_or(|query| matches_query(&item.source.to_string_lossy(), query))
+                query.is_none_or(|query| matches_query(&item.source.to_string(), query))
             })
             .map(|(index, _)| index)
             .collect()
@@ -791,9 +998,7 @@ impl App {
         self.queue
             .iter()
             .filter(|item| self.queue_view.matches(item.state))
-            .filter(|item| {
-                query.is_none_or(|query| matches_query(&item.source.to_string_lossy(), query))
-            })
+            .filter(|item| query.is_none_or(|query| matches_query(&item.source.to_string(), query)))
             .map(|item| item.size)
             .sum()
     }
@@ -913,14 +1118,39 @@ impl App {
         });
     }
 
-    /// `Ctrl-S`: pide abrir el shell del usuario en la carpeta con foco (si el
-    /// foco está en la cola, en la de la última zona). Lo ejecuta el bucle.
+    /// `Ctrl-S`: pide abrir la shell en la carpeta con foco (si el foco está en
+    /// la cola, en la de la última zona). Lo ejecuta el bucle.
+    ///
+    /// Cómo se abre depende de la zona (módulo `pty-shell`): local → shell del
+    /// usuario; remota con enlace propio → PTY (H07-03); remota por `exec` o
+    /// SSH → `ssh -t` (H07-01).
     fn request_shell(&mut self) {
-        self.shell_request = Some(self.current_zone_dir());
+        let index = self.zona_actual();
+        // La carpeta del panel (donde está parado el usuario), no la de la
+        // zona: si navegó a `sub`, la shell abre en `sub`.
+        let cwd = self.panes[index].cwd.clone();
+        let target = match &cwd {
+            Location::Local(path) => ShellTarget::Local(path.clone()),
+            Location::Remote { endpoint, path } => {
+                if self.zonas[index].backend.supports_pty() {
+                    ShellTarget::Pty {
+                        backend: Arc::clone(&self.zonas[index].backend),
+                        cwd,
+                    }
+                } else {
+                    ShellTarget::Ssh {
+                        endpoint: endpoint.clone(),
+                        opts: SshOptions::from_endpoint(endpoint),
+                        cwd: path.clone(),
+                    }
+                }
+            }
+        };
+        self.shell_request = Some(target);
     }
 
-    /// El bucle consume la petición y le entrega la terminal al shell.
-    pub fn take_shell_request(&mut self) -> Option<PathBuf> {
+    /// El bucle consume la petición y le entrega la terminal a la shell.
+    pub fn take_shell_request(&mut self) -> Option<ShellTarget> {
         self.shell_request.take()
     }
 
@@ -975,7 +1205,14 @@ impl App {
             origin_cursor: 0,
         });
         self.deep_scan = Some(DeepScanRun {
-            handle: deep_scan::spawn(root, self.show_hidden, self.deep_limit),
+            // Con el `Arc` de la zona el recorrido corre en su hilo también en
+            // remoto (una `List` por carpeta).
+            handle: deep_scan::spawn(
+                self.backend_arc(&root),
+                root,
+                self.show_hidden,
+                self.deep_limit,
+            ),
             index,
             scanned: 0,
         });
@@ -1027,16 +1264,17 @@ impl App {
         self.panes[index].scroll = 0;
     }
 
-    fn navigate_to(&mut self, index: usize, directory: PathBuf, select: &Path) {
+    fn navigate_to(&mut self, index: usize, directory: Location, select: &Location) {
         let show_hidden = self.show_hidden;
-        if let Err(err) = self.panes[index].change_dir(directory, show_hidden) {
+        let backend = self.zonas[index].backend.as_ref();
+        if let Err(err) = self.panes[index].change_dir(backend, directory, show_hidden) {
             self.set_message(format!("no se pudo abrir la carpeta: {err}"));
             return;
         }
         if let Some(position) = self.panes[index]
             .entries
             .iter()
-            .position(|entry| entry.path == select)
+            .position(|entry| entry.path == *select)
         {
             self.panes[index].cursor = position;
         }
@@ -1144,14 +1382,14 @@ impl App {
                         let directory = hit
                             .path
                             .parent()
-                            .map(Path::to_path_buf)
                             .unwrap_or_else(|| self.panes[index].cwd.clone());
                         self.navigate_to(index, directory, &hit.path);
                     }
                     None => {
                         let cwd = self.panes[index].cwd.clone();
                         let show_hidden = self.show_hidden;
-                        let _ = self.panes[index].change_dir(cwd, show_hidden);
+                        let backend = self.zonas[index].backend.as_ref();
+                        let _ = self.panes[index].change_dir(backend, cwd, show_hidden);
                     }
                 }
                 return;
@@ -1253,7 +1491,7 @@ impl App {
             .queue
             .iter()
             .filter(|item| item.state == JobState::Pending)
-            .filter(|item| query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q)))
+            .filter(|item| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
             .collect();
         if pending.is_empty() {
             self.set_message("no hay pendientes para eliminar");
@@ -1279,28 +1517,73 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
-            .filter(|(_, item)| {
-                query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
-            })
+            .filter(|(_, item)| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
             .map(|(index, _)| index)
             .collect();
         if pending.is_empty() {
             return Err("no hay pendientes para eliminar".to_string());
         }
-        let items = pending
+        // El backend remoto no es `Send` (el enlace vive en este hilo), así
+        // que lo remoto se borra acá y sólo lo local va al worker. En la
+        // práctica son pocos elementos: la cola remota todavía no transfiere.
+        let (remotos, locales): (Vec<usize>, Vec<usize>) = pending
+            .iter()
+            .copied()
+            .partition(|&index| !self.queue[index].source.is_local());
+        self.borrar_remotos(&remotos);
+
+        if locales.is_empty() {
+            self.dialog = None;
+            return Ok(());
+        }
+        let items = locales
             .iter()
             .map(|&index| delete::Item {
                 index,
                 path: self.queue[index].source.clone(),
             })
             .collect();
-        let bytes = pending.iter().map(|&index| self.queue[index].size).sum();
+        let bytes = locales.iter().map(|&index| self.queue[index].size).sum();
 
         let handle = delete::spawn(items);
-        self.deletion = Some(DeletionRun::new(handle, pending.len(), bytes));
+        self.deletion = Some(DeletionRun::new(handle, locales.len(), bytes));
         self.summary = None;
         self.dialog = None;
         Ok(())
+    }
+
+    /// Borrado remoto **sincrónico**.
+    ///
+    /// El enlace no se puede mover a otro hilo (no es `Send`) y mandarlo a un
+    /// worker obligaría a bloquear la UI esperándolo igual. Se hace acá, con
+    /// aviso en la barra, y la cola queda marcada como un borrado más.
+    fn borrar_remotos(&mut self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let empezado = Instant::now();
+        let mut ok = 0usize;
+        let mut bytes = 0u64;
+        let mut errores = Vec::new();
+        for &index in indices {
+            let path = self.queue[index].source.clone();
+            let resultado = self
+                .backend_for(&path)
+                .remove(&path, true)
+                .map_err(|error| error.to_string());
+            match &resultado {
+                Ok(()) => {
+                    ok += 1;
+                    bytes += self.queue[index].size;
+                }
+                Err(error) => errores.push((path.to_string(), error.clone())),
+            }
+            self.mark_deleted(index, resultado, SystemTime::now());
+        }
+        self.reload_pane(0);
+        self.reload_pane(1);
+        self.clamp_queue_cursor();
+        self.reportar_borrado(ok, bytes, errores, empezado.elapsed(), false);
     }
 
     fn cancel_deletion(&mut self) {
@@ -1318,39 +1601,76 @@ impl App {
         self.reload_pane(0);
         self.reload_pane(1);
         self.clamp_queue_cursor();
-
-        let mut text = format!(
-            "Eliminado: {} elementos ({}) en {}",
+        self.reportar_borrado(
             run.ok,
-            format_bytes(run.bytes),
-            format_eta(run.started.elapsed())
+            run.bytes,
+            run.errors,
+            run.started.elapsed(),
+            cancelled,
         );
-        if !run.errors.is_empty() {
-            text.push_str(&format!(" · {} con error", run.errors.len()));
+    }
+
+    /// Resumen y, si hubo fallas, el diálogo. Lo comparten el borrado del
+    /// worker (local) y el sincrónico (remoto).
+    fn reportar_borrado(
+        &mut self,
+        ok: usize,
+        bytes: u64,
+        errores: Vec<(String, String)>,
+        transcurrido: Duration,
+        cancelado: bool,
+    ) {
+        let mut text = format!(
+            "Eliminado: {ok} elementos ({}) en {}",
+            format_bytes(bytes),
+            format_eta(transcurrido)
+        );
+        if !errores.is_empty() {
+            text.push_str(&format!(" · {} con error", errores.len()));
         }
-        if cancelled {
+        if cancelado {
             text.push_str(" · cancelado");
         }
         self.summary = Some(text);
 
-        if !run.errors.is_empty() {
-            let mut lines = vec![format!(
-                "{} elemento(s) no se pudieron borrar:",
-                run.errors.len()
-            )];
-            for (source, error) in run.errors.iter().take(8) {
-                lines.push(source.clone());
-                lines.push(format!("  {error}"));
+        if errores.is_empty() {
+            return;
+        }
+        let mut lines = vec![format!(
+            "{} elemento(s) no se pudieron borrar:",
+            errores.len()
+        )];
+        for (source, error) in errores.iter().take(8) {
+            lines.push(source.clone());
+            lines.push(format!("  {error}"));
+        }
+        if errores.len() > 8 {
+            lines.push(format!("… y {} más", errores.len() - 8));
+        }
+        lines.push(String::new());
+        lines.push("Enter o Esc para cerrar".to_string());
+        self.dialog = Some(Dialog::Error {
+            title: "Error de borrado".to_string(),
+            lines,
+        });
+    }
+
+    /// Marca un ítem de la cola como borrado (o fallido), con su hora.
+    fn mark_deleted(&mut self, index: usize, resultado: Result<(), String>, cuando: SystemTime) {
+        let Some(item) = self.queue.get_mut(index) else {
+            return;
+        };
+        item.finished_at = Some(cuando);
+        match resultado {
+            Ok(()) => {
+                item.state = JobState::Done;
+                item.operation = Operation::Delete;
+                item.error = None;
             }
-            if run.errors.len() > 8 {
-                lines.push(format!("… y {} más", run.errors.len() - 8));
+            Err(error) => {
+                item.state = JobState::Failed;
+                item.error = Some(error);
             }
-            lines.push(String::new());
-            lines.push("Enter o Esc para cerrar".to_string());
-            self.dialog = Some(Dialog::Error {
-                title: "Error de borrado".to_string(),
-                lines,
-            });
         }
     }
 
@@ -1416,6 +1736,11 @@ impl App {
             if at.elapsed() >= MESSAGE_LIFETIME {
                 self.message = None;
                 self.redraw = true;
+                // Sin resumen de la última operación, vuelve el `modo:` de las
+                // zonas remotas (es lo que se ve en reposo).
+                if self.summary.is_none() {
+                    self.summary = self.resumen_zonas();
+                }
             }
         }
     }
@@ -1598,8 +1923,14 @@ impl App {
     /// `1`/`2`: editor de la ruta del panel (`zone` 0 = Zona 1, 1 = Zona 2).
     fn open_path_dialog(&mut self, zone: usize) {
         // Arranca con la ruta actual y `/` final: se sigue escribiendo o se
-        // completa con `Tab` sin tener que borrar nada (Ctrl-U limpia).
-        let mut input = self.panes[zone].cwd.display().to_string();
+        // completa con `Tab` sin tener que borrar nada (Ctrl-U limpia). En
+        // remoto se edita la ruta: el endpoint no se cambia desde acá y el
+        // diálogo ya lo muestra.
+        let cwd = &self.panes[zone].cwd;
+        let mut input = match cwd.remote_path() {
+            Some(path) => path.as_path().display().to_string(),
+            None => cwd.to_string(),
+        };
         if !input.ends_with('/') {
             input.push('/');
         }
@@ -1617,20 +1948,34 @@ impl App {
         let base = self.panes[zone].cwd.clone();
         let (directory, name_prefix) = split_path(input);
         // Sin carpeta escrita se completa desde la carpeta actual de la zona.
-        let target = if directory.is_empty() {
-            base
-        } else {
-            resolve_path(directory, &base)
+        let target = match &base {
+            Location::Local(_) => {
+                if directory.is_empty() {
+                    Location::local(ruta_local(&base).to_path_buf())
+                } else {
+                    Location::local(resolve_path(directory, ruta_local(&base)))
+                }
+            }
+            Location::Remote { endpoint, path } => {
+                let escrito = if directory.is_empty() {
+                    path.as_path().to_path_buf()
+                } else {
+                    path.as_path().join(directory)
+                };
+                let remota = RemotePath::new(escrito)
+                    .map_err(|_| format!("ruta remota inválida: {directory}"))?;
+                Location::remote(endpoint.clone(), remota)
+            }
         };
         let prefix = name_prefix.to_lowercase();
-        let mut matches: Vec<String> = fs::child_dirs(&target)
-            .map_err(|err| format!("no se pudo leer {}: {err}", target.display()))?
+        let mut matches: Vec<String> = self
+            .subcarpetas(&target)?
             .into_iter()
             .filter(|name| name.to_lowercase().starts_with(&prefix))
             .collect();
 
         match matches.len() {
-            0 if name_prefix.is_empty() => Err(format!("sin subcarpetas en {}", target.display())),
+            0 if name_prefix.is_empty() => Err(format!("sin subcarpetas en {target}")),
             0 => Err(format!("sin coincidencias para «{name_prefix}»")),
             1 => Ok(PathTab::Filled(format!(
                 "{directory}{}/",
@@ -1644,6 +1989,25 @@ impl App {
         }
     }
 
+    /// Subcarpetas de `dir` para el autocompletado: en local con `child_dirs`
+    /// y en remoto con el `List` del backend (mismo criterio: sólo carpetas).
+    fn subcarpetas(&self, dir: &Location) -> Result<Vec<String>, String> {
+        if let Some(ruta) = dir.local_path() {
+            return fs::child_dirs(ruta)
+                .map_err(|err| format!("no se pudo leer {}: {err}", ruta.display()));
+        }
+        let mut nombres: Vec<String> = self
+            .backend_for(dir)
+            .list(dir, true)
+            .map_err(|error| format!("no se pudo leer {dir}: {error}"))?
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.name)
+            .collect();
+        nombres.sort_by_key(|nombre| nombre.to_lowercase());
+        Ok(nombres)
+    }
+
     /// `Enter`: valida la ruta y recarga esa zona con el resultado.
     fn apply_path(&mut self, zone: usize, input: &str) -> Result<(), String> {
         let text = input.trim();
@@ -1651,11 +2015,23 @@ impl App {
             return Err("el path no puede quedar vacío".to_string());
         }
         let base = self.panes[zone].cwd.clone();
-        let target = resolve_path(text, &base);
-        if !target.is_dir() {
-            return Err(format!("no es una carpeta: {}", target.display()));
-        }
-        let target = std::fs::canonicalize(&target).unwrap_or(target);
+        let target = match &base {
+            // Local: se resuelve y canonicaliza como siempre (valida carpeta).
+            Location::Local(_) => {
+                let escrito = resolve_path(text, ruta_local(&base));
+                let canonical = fs::canonical_dir(&escrito)
+                    .map_err(|_| format!("no es una carpeta: {}", escrito.display()))?;
+                Location::local(canonical)
+            }
+            // Remoto: se normaliza en el cliente y el servidor valida al
+            // listar. `~` no se expande (es la del usuario remoto: H04).
+            Location::Remote { endpoint, path } => {
+                let escrito = path.as_path().join(text);
+                let remota = RemotePath::new(escrito)
+                    .map_err(|_| format!("ruta remota inválida: {text}"))?;
+                Location::remote(endpoint.clone(), remota)
+            }
+        };
 
         let focus = [Focus::Left, Focus::Right][zone];
         if self.search_target() == Some(focus) {
@@ -1663,15 +2039,16 @@ impl App {
             self.search_backup = None;
         }
         let show_hidden = self.show_hidden;
+        let backend = self.zonas[zone].backend.as_ref();
         self.panes[zone]
-            .change_dir(target.clone(), show_hidden)
+            .change_dir(backend, target.clone(), show_hidden)
             .map_err(|err| format!("no se pudo abrir: {err}"))?;
 
         self.dialog = None;
         self.focus = focus;
         self.maximized = None;
         let title = self.panes[zone].zone.title();
-        self.set_message(format!("{title} → {}", target.display()));
+        self.set_message(format!("{title} → {target}"));
         Ok(())
     }
 
@@ -1714,13 +2091,20 @@ impl App {
         let index = self
             .focused_pane()
             .ok_or_else(|| "crear es solo para los paneles".to_string())?;
-        let path = self.panes[index].cwd.join(name);
-        if path.exists() {
-            return Err(format!("ya existe: {name}"));
-        }
-        let created = match kind {
-            NewKind::File => std::fs::File::create(&path).map(|_| ()),
-            NewKind::Dir => std::fs::create_dir(&path),
+        let Some(path) = self.panes[index].cwd.join(name) else {
+            return Err(format!("nombre inválido: {name}"));
+        };
+        // Crear = abrir el temporal y cerrarlo (M-02) o `mkdir`; todo por el
+        // backend de la zona, sin `std::fs` acá.
+        let created = {
+            let backend = self.backend_for(&path);
+            if backend.exists(&path) {
+                return Err(format!("ya existe: {name}"));
+            }
+            match kind {
+                NewKind::File => backend.open_write(&path, 0).and_then(|sink| sink.finish()),
+                NewKind::Dir => backend.mkdir(&path),
+            }
         };
         created.map_err(|err| format!("no se pudo crear: {err}"))?;
 
@@ -1738,7 +2122,7 @@ impl App {
 
     /// Renombra dentro de la misma carpeta, conservando el cursor sobre la
     /// entrada resultante.
-    fn rename_entry(&mut self, path: &Path, name: &str) -> Result<(), String> {
+    fn rename_entry(&mut self, path: &Location, name: &str) -> Result<(), String> {
         let index = self
             .focused_pane()
             .ok_or_else(|| "renombrar es solo para los paneles".to_string())?;
@@ -1755,14 +2139,19 @@ impl App {
         }
         valid_name(name)?;
 
-        let target = parent.join(name);
-        if target.exists() {
+        let Some(target) = parent.join(name) else {
+            return Err(format!("nombre inválido: {name}"));
+        };
+        let backend = self.backend_for(path);
+        if backend.exists(&target) {
             return Err(format!("ya existe: {name}"));
         }
-        std::fs::rename(path, &target).map_err(|err| format!("no se pudo renombrar: {err}"))?;
+        backend
+            .rename(path, &target)
+            .map_err(|err| format!("no se pudo renombrar: {err}"))?;
 
         self.dialog = None;
-        self.refresh_folder(parent);
+        self.refresh_folder(&parent);
         self.select_name(index, name);
         self.set_message(format!("renombrado: {current} → {name}"));
         Ok(())
@@ -1771,10 +2160,10 @@ impl App {
     /// Recarga los paneles que están mirando `folder`: dos zonas pueden ver la
     /// misma carpeta y un cambio en disco tiene que aparecer en ambas. Un panel
     /// en búsqueda profunda muestra una foto del árbol, así que no se toca.
-    fn refresh_folder(&mut self, folder: &Path) {
+    fn refresh_folder(&mut self, folder: &Location) {
         for index in 0..2 {
             let deep = self.pane_in_deep_search(index);
-            if self.panes[index].cwd.as_path() == folder && !deep {
+            if self.panes[index].cwd == *folder && !deep {
                 self.reload_pane(index);
             }
         }
@@ -1829,16 +2218,36 @@ impl App {
         self.should_quit = true;
     }
 
-    fn current_zone_dir(&self) -> PathBuf {
-        let index = match self.focus {
+    /// Carpeta elegida con `Q` como URI (`ZoneSpec::to_uri`): ruta plana en
+    /// local, `ssh://…` o `file-tunnel://…` en remoto. `None` si no se eligió.
+    pub fn chosen_uri(&self) -> Option<String> {
+        let location = self.chosen_directory.as_ref()?;
+        let spec = match location {
+            Location::Local(path) => ZoneSpec::local(path.clone()),
+            Location::Remote { .. } => ZoneSpec {
+                location: location.clone(),
+                transport: self.zonas[self.zona_de(location)].spec.transport,
+                // Ya hay una carpeta concreta: la URI la lleva siempre.
+                home: false,
+            },
+        };
+        Some(spec.to_uri())
+    }
+
+    fn current_zone_dir(&self) -> Location {
+        self.panes[self.zona_actual()].cwd.clone()
+    }
+
+    /// Zona con foco (en la cola, la última que tuvo foco).
+    fn zona_actual(&self) -> usize {
+        match self.focus {
             Focus::Left => 0,
             Focus::Right => 1,
             Focus::Queue => match self.queue_return {
                 Some(Focus::Right) => 1,
                 _ => 0,
             },
-        };
-        self.panes[index].cwd.clone()
+        }
     }
 
     /// Tab sólo alterna los paneles. Para salir de la cola devuelve el foco al
@@ -1975,12 +2384,13 @@ impl App {
             return;
         };
         let pane = &self.panes[index];
-        let Some(parent) = pane.cwd.parent().map(Path::to_path_buf) else {
+        let Some(parent) = pane.cwd.parent() else {
             return;
         };
         let old = pane.cwd.clone();
         let show_hidden = self.show_hidden;
-        if let Err(err) = self.panes[index].change_dir(parent, show_hidden) {
+        let backend = self.zonas[index].backend.as_ref();
+        if let Err(err) = self.panes[index].change_dir(backend, parent, show_hidden) {
             self.set_message(format!("no se pudo subir: {err}"));
             return;
         }
@@ -2009,7 +2419,8 @@ impl App {
             return;
         }
         let is_dir = entry.kind == EntryKind::Dir
-            || (entry.kind == EntryKind::Symlink && entry.path.is_dir());
+            || (entry.kind == EntryKind::Symlink
+                && self.backend_for(&entry.path).is_dir_following(&entry.path));
         if !is_dir {
             return;
         }
@@ -2018,7 +2429,8 @@ impl App {
             self.search_backup = None;
         }
         let show_hidden = self.show_hidden;
-        if let Err(err) = self.panes[index].change_dir(entry.path, show_hidden) {
+        let backend = self.zonas[index].backend.as_ref();
+        if let Err(err) = self.panes[index].change_dir(backend, entry.path, show_hidden) {
             self.set_message(format!("no se pudo entrar: {err}"));
             self.reload_pane(index);
         }
@@ -2057,7 +2469,10 @@ impl App {
         }
 
         let target_dir = self.panes[1 - index].cwd.clone();
-        let target = target_dir.join(&entry.name);
+        let Some(target) = target_dir.join(&entry.name) else {
+            self.set_message("nombre inválido para el destino");
+            return;
+        };
         if target == entry.path {
             self.set_message("origen y destino son la misma ruta");
             return;
@@ -2068,8 +2483,10 @@ impl App {
             return;
         }
 
-        let (size, files) = if is_dir {
-            fs::measure(&entry.path)
+        // Un árbol remoto costaría un recorrido por cada elemento encolado:
+        // se encola el tamaño que muestra el panel (H04 lo calcula al copiar).
+        let (size, files) = if is_dir && entry.path.is_local() {
+            fs::measure(ruta_local(&entry.path))
         } else {
             (entry.size.unwrap_or(0), 1)
         };
@@ -2084,6 +2501,10 @@ impl App {
             state: JobState::Pending,
             operation: Operation::Copy,
             error: None,
+            // Sin heurística por extensión: sólo se marca lo que esta cola
+            // comprimió (`artefactos`). Un `.zip` que ya existía decide por el
+            // umbral del 10 %.
+            already_compressed: self.artefactos.contains(&entry.path),
             finished_at: None,
         });
         self.advance_pane(index, 1);
@@ -2106,7 +2527,7 @@ impl App {
         };
         let item = self.queue.remove(index);
         self.clamp_queue_cursor();
-        self.set_message(format!("quitado de la cola: {}", item.source.display()));
+        self.set_message(format!("quitado de la cola: {}", item.source));
     }
 
     fn start_transfer(&mut self, mode: Mode) {
@@ -2139,7 +2560,7 @@ impl App {
             .filter(|item| {
                 query
                     .as_deref()
-                    .is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+                    .is_none_or(|q| matches_query(&item.source.to_string(), q))
             })
             .count();
         if actionable == 0 && query.is_none() {
@@ -2152,7 +2573,7 @@ impl App {
             .filter(|item| {
                 query
                     .as_deref()
-                    .is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+                    .is_none_or(|q| matches_query(&item.source.to_string(), q))
             })
             .count();
         if actionable == 0 {
@@ -2180,7 +2601,7 @@ impl App {
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
             .filter(|(_, item)| {
-                session_filter.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+                session_filter.is_none_or(|q| matches_query(&item.source.to_string(), q))
             })
             .map(|(index, _)| index)
             .collect();
@@ -2192,7 +2613,10 @@ impl App {
         let conflicts: Vec<usize> = pending
             .iter()
             .copied()
-            .filter(|&index| self.queue[index].target.exists())
+            .filter(|&index| {
+                let destino = &self.queue[index].target;
+                self.backend_for(destino).exists(destino)
+            })
             .collect();
 
         self.pending_mode = Some(mode);
@@ -2214,7 +2638,7 @@ impl App {
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
             .filter(|(_, item)| {
-                session_filter.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
+                session_filter.is_none_or(|q| matches_query(&item.source.to_string(), q))
             })
             .map(|(index, _)| index)
             .collect();
@@ -2237,6 +2661,15 @@ impl App {
                     action: item.action,
                     size: item.size,
                     files: item.files,
+                    // R-5: el tamaño que mostró la cola. En un árbol no hay
+                    // tope fijo: cada archivo verifica contra su `Stat`.
+                    identity: transfer::SourceIdentity::desde(
+                        (!item.is_dir).then_some(item.size),
+                        None,
+                    ),
+                    already_compressed: item.already_compressed,
+                    origin: self.backend_arc(&item.source),
+                    destino: self.backend_arc(&item.target),
                 }
             })
             .collect();
@@ -2247,7 +2680,14 @@ impl App {
         if self.session_started.is_none() {
             self.session_started = Some(Instant::now());
         }
-        let handle = transfer::spawn(jobs, self.verify);
+        let handle = transfer::spawn(
+            jobs,
+            transfer::Ajustes {
+                verify: self.verify,
+                no_sparse: self.no_sparse,
+                part_ttl: self.part_ttl,
+            },
+        );
         self.transfer = Some(TransferRun::new(
             handle,
             mode,
@@ -2307,17 +2747,27 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
-            .filter(|(_, item)| {
-                query.is_none_or(|q| matches_query(&item.source.to_string_lossy(), q))
-            })
+            .filter(|(_, item)| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
             .map(|(index, _)| index)
             .collect();
         if items.is_empty() {
             return Err("no hay pendientes que coincidan con la búsqueda".to_string());
         }
-        let sources: Vec<PathBuf> = items
+        // Los orígenes pueden ser locales o remotos: los remotos se descargan a
+        // un temporal local dentro de `archive`.
+        let sources: Vec<archive::Source> = items
             .iter()
-            .map(|&index| self.queue[index].source.clone())
+            .map(|&index| {
+                let location = self.queue[index].source.clone();
+                if location.is_local() {
+                    archive::Source::Local(ruta_local(&location).to_path_buf())
+                } else {
+                    archive::Source::Remote(archive::RemoteSource {
+                        backend: self.backend_arc(&location),
+                        location,
+                    })
+                }
+            })
             .collect();
         let operation = match format {
             archive::Format::Zstd => Operation::CompressZstd,
@@ -2329,20 +2779,30 @@ impl App {
         if name == "." || name == ".." || name.contains('/') || name.is_empty() {
             return Err("nombre inválido: sin carpetas y distinto de . y ..".to_string());
         }
-        let target = self.panes[zone].cwd.join(&name);
-        if target.exists() {
+        let Some(target) = self.panes[zone].cwd.join(&name) else {
+            return Err("nombre inválido: sin carpetas y distinto de . y ..".to_string());
+        };
+        if self.backend_for(&target).exists(&target) {
             return Err(format!("ya existe {name}; elegí otro nombre"));
         }
+        let destination = if target.is_local() {
+            archive::Destination::Local(ruta_local(&target).to_path_buf())
+        } else {
+            archive::Destination::Remote(archive::RemoteUpload {
+                backend: self.backend_arc(&target),
+                target: target.clone(),
+            })
+        };
 
         let level = format.clamp_level(level);
         let handle = archive::spawn(archive::Job {
             sources,
-            output: target,
+            destination,
             format,
             level,
         });
         self.compression = Some(CompressionRun::new(
-            handle, name, format, level, items, operation,
+            handle, name, format, level, items, operation, target,
         ));
         self.summary = None;
         self.dialog = None;
@@ -2372,7 +2832,11 @@ impl App {
             self.set_message("elegí un archivo comprimido (.gz, .zst, .tar.gz, .tar.zst)");
             return;
         }
-        let Some(kind) = archive::Kind::detect(&entry.path) else {
+        if !entry.path.is_local() {
+            self.set_message("descompresión remota en H04");
+            return;
+        }
+        let Some(kind) = archive::Kind::detect(ruta_local(&entry.path)) else {
             self.set_message("formato no soportado: .gz, .zst, .tar.gz o .tar.zst");
             return;
         };
@@ -2385,22 +2849,25 @@ impl App {
     fn start_decompression(
         &mut self,
         zone: usize,
-        path: PathBuf,
+        path: Location,
         kind: archive::Kind,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("hay una operación en curso".to_string());
+        }
+        if !path.is_local() || !self.panes[zone].cwd.is_local() {
+            return Err("descompresión remota en H04".to_string());
         }
         let destination = self.panes[zone].cwd.clone();
         let destination_label = self.panes[zone].zone.title().to_string();
         let source_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
+            .unwrap_or_else(|| path.to_string());
 
         let handle = archive::spawn_extract(archive::ExtractJob {
-            source: path,
-            destination,
+            source: ruta_local(&path).to_path_buf(),
+            destination: ruta_local(&destination).to_path_buf(),
             kind,
         });
         self.decompression = Some(DecompressionRun::new(
@@ -2488,6 +2955,11 @@ impl App {
                     }
                 }
                 self.clamp_queue_cursor();
+                // Desde acá el artefacto es de la cola: si se vuelve a encolar
+                // (a otro panel o a un remoto) viaja con `already_compressed`.
+                if !self.artefactos.contains(&run.output) {
+                    self.artefactos.push(run.output.clone());
+                }
 
                 let mut text = format!(
                     "Comprimido: {} archivos ({} → {}) en {} · {}",
@@ -2732,16 +3204,26 @@ impl App {
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    let (size, files) = fs::measure(&path);
-                    match fs::remove_path(&path) {
+                        .unwrap_or_else(|| path.to_string());
+                    // El peso exacto de un árbol remoto pediría un recorrido
+                    // (H04): para el historial alcanza lo que dice el panel.
+                    let (size, files) = if path.is_local() {
+                        fs::measure(ruta_local(&path))
+                    } else {
+                        (0, usize::from(!is_dir))
+                    };
+                    let removed = self
+                        .backend_for(&path)
+                        .remove(&path, true)
+                        .map_err(|err| err.to_string());
+                    match removed {
                         Ok(()) => {
                             // Un borrado desde un panel también es un
                             // procesamiento: queda en el historial como
                             // `eliminado`, igual que el masivo de la cola.
                             self.queue.push(QueueItem {
                                 source: path.clone(),
-                                target: PathBuf::new(),
+                                target: path.clone(),
                                 is_dir,
                                 size,
                                 files,
@@ -2749,6 +3231,7 @@ impl App {
                                 state: JobState::Done,
                                 operation: Operation::Delete,
                                 error: None,
+                                already_compressed: false,
                                 finished_at: Some(SystemTime::now()),
                             });
                             self.clamp_queue_cursor();
@@ -2759,7 +3242,11 @@ impl App {
                         Err(err) => {
                             self.dialog = Some(Dialog::Error {
                                 title: "No se pudo borrar".to_string(),
-                                lines: vec![err, String::new(), "Enter para cerrar".to_string()],
+                                lines: vec![
+                                    err.to_string(),
+                                    String::new(),
+                                    "Enter para cerrar".to_string(),
+                                ],
                             });
                         }
                     }
@@ -2790,8 +3277,8 @@ impl App {
             }
             KeyCode::Char('s') => self.resolve_one(&indexes, pos, current, ConflictChoice::Skip),
             KeyCode::Char('r') => {
-                let renamed = fs::unique_path(&path);
-                self.queue[current].target = renamed;
+                let renamed = fs::unique_path(ruta_local(&path));
+                self.queue[current].target = Location::local(renamed);
                 self.queue[current].action = Action::Overwrite;
                 self.advance_conflict(indexes, pos);
             }
@@ -2939,7 +3426,14 @@ impl App {
                             .unwrap_or_default();
                     }
                 }
+                TransferEvent::Resume { desde, total, .. } => {
+                    self.resume = (total > 0).then_some((desde, total));
+                }
                 TransferEvent::Progress { delta, current, .. } => {
+                    if delta > 0 {
+                        // Ya se está escribiendo: la reanudación quedó atrás.
+                        self.resume = None;
+                    }
                     if let Some(run) = &mut self.transfer {
                         run.item_bytes += delta;
                         run.done_bytes =
@@ -2975,6 +3469,13 @@ impl App {
                             run.done_bytes = run.completed_bytes.min(run.total_bytes);
                         }
                     }
+                }
+                TransferEvent::Gc { removed, bytes } => {
+                    // El barrido de temporales va a la barra, no a la cola.
+                    self.summary = Some(format!(
+                        "recolectados {removed} temporales viejos ({})",
+                        format_bytes(bytes)
+                    ));
                 }
                 TransferEvent::Finished { cancelled } => {
                     finished = Some(cancelled);
@@ -3029,7 +3530,7 @@ impl App {
                         run.current = self
                             .queue
                             .get(index)
-                            .map(|item| item.source.display().to_string())
+                            .map(|item| item.source.to_string())
                             .unwrap_or_default();
                     }
                 }
@@ -3045,26 +3546,13 @@ impl App {
                             Err(error) => run.errors.push((
                                 self.queue
                                     .get(index)
-                                    .map(|item| item.source.display().to_string())
+                                    .map(|item| item.source.to_string())
                                     .unwrap_or_default(),
                                 error.clone(),
                             )),
                         }
                     }
-                    if let Some(item) = self.queue.get_mut(index) {
-                        item.finished_at = Some(finished_at);
-                        match result {
-                            Ok(()) => {
-                                item.state = JobState::Done;
-                                item.operation = Operation::Delete;
-                                item.error = None;
-                            }
-                            Err(error) => {
-                                item.state = JobState::Failed;
-                                item.error = Some(error);
-                            }
-                        }
-                    }
+                    self.mark_deleted(index, result, finished_at);
                 }
                 delete::Event::Finished { cancelled } => {
                     delete_finished = Some(cancelled);
@@ -3216,7 +3704,7 @@ impl App {
             .filter_map(|item| {
                 item.error
                     .as_ref()
-                    .map(|error| (item.source.display().to_string(), error.clone()))
+                    .map(|error| (item.source.to_string(), error.clone()))
             })
             .collect();
 
@@ -3389,13 +3877,15 @@ fn is_close_key(key: KeyEvent) -> bool {
     )
 }
 
-fn search_cancel_entry(cwd: &Path) -> Entry {
+fn search_cancel_entry(cwd: &Location) -> Entry {
     Entry {
         name: "./".to_string(),
-        path: cwd.to_path_buf(),
+        path: cwd.clone(),
         kind: EntryKind::SearchCancel,
         size: None,
+        mtime: None,
         modified: None,
+        mode: None,
         modified_full: None,
         permissions: None,
         owner: None,
@@ -3405,15 +3895,23 @@ fn search_cancel_entry(cwd: &Path) -> Entry {
     }
 }
 
-fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+/// Listado de un panel: el backend lista y acá se agrega la fila `..`, que es
+/// navegación de la UI (no existe en disco).
+fn load_entries(
+    backend: &dyn FsBackend,
+    cwd: &Location,
+    show_hidden: bool,
+) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     if let Some(parent) = cwd.parent() {
         entries.push(Entry {
             name: "..".to_string(),
-            path: parent.to_path_buf(),
+            path: parent,
             kind: EntryKind::Parent,
             size: None,
+            mtime: None,
             modified: None,
+            mode: None,
             modified_full: None,
             permissions: None,
             owner: None,
@@ -3422,24 +3920,44 @@ fn build_entries(cwd: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             hint: None,
         });
     }
-    entries.extend(fs::list_dir(cwd, show_hidden)?);
+    entries.extend(backend.list(cwd, show_hidden).map_err(io_de)?);
     Ok(entries)
 }
 
-fn absolute_dir(path: &Path) -> io::Result<PathBuf> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("no es una carpeta: {}", path.display()),
-        ));
-    }
-    std::fs::canonicalize(path)
+/// Ruta local de una `Location`. Hoy el panel es local (H03-01); cuando H03
+/// cablee el backend remoto, este es el punto que deja de valer para el panel
+/// remoto y pasa a resolverlo el backend.
+fn ruta_local(location: &Location) -> &Path {
+    location.local_path().unwrap_or_else(|| Path::new(""))
 }
 
+/// Falla del backend como `io::Error`: los caminos de recarga de `app` siguen
+/// siendo `io::Result` (la UI sólo muestra el texto).
+fn io_de(error: FsError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+/// Carpeta absoluta y canónica de una zona local.
+fn absolute_dir(path: &Path) -> io::Result<Location> {
+    fs::canonical_dir(path).map(Location::local)
+}
+
+/// `ZoneSpec` local con la carpeta ya canonicalizada.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruta local de una `Location` del panel (los tests son locales).
+    fn local(location: &Location) -> &Path {
+        location.local_path().expect("location local")
+    }
+
+    /// Cambia de carpeta un panel como lo hace la UI (backend local).
+    fn cambiar(app: &mut App, indice: usize, ruta: &Path) {
+        app.panes[indice]
+            .change_dir(&LocalBackend::new(), Location::local(ruta), false)
+            .expect("change_dir");
+    }
 
     fn config(left: &Path, right: &Path) -> Config {
         Config {
@@ -3449,6 +3967,8 @@ mod tests {
             show_hidden: false,
             cwd_file: None,
             deep_limit: crate::cli::DEFAULT_DEEP_LIMIT,
+            no_sparse: false,
+            part_ttl: crate::cli::DEFAULT_PART_TTL,
         }
     }
 
@@ -3489,17 +4009,26 @@ mod tests {
     fn arranca_en_las_dos_carpetas_pedidas() {
         let (dir, app) = setup();
         assert_eq!(
-            app.panes[0].cwd,
+            local(&app.panes[0].cwd),
             std::fs::canonicalize(dir.path().join("izquierda")).unwrap()
         );
         assert_eq!(
-            app.panes[1].cwd,
+            local(&app.panes[1].cwd),
             std::fs::canonicalize(dir.path().join("derecha")).unwrap()
         );
         assert_eq!(app.focus, Focus::Left);
         // .. + carpeta + uno.txt
         assert_eq!(app.panes[0].entries.len(), 3);
         assert_eq!(app.panes[0].entries[0].kind, EntryKind::Parent);
+    }
+
+    #[test]
+    fn la_zona_local_canonicaliza_el_punto() {
+        // `file_tunnel . ...` no debe mostrar un `.` suelto en la cabecera.
+        let app = App::new(config(Path::new("."), Path::new("."))).unwrap();
+        let esperado = std::fs::canonicalize(".").unwrap();
+        assert_eq!(local(&app.panes[0].cwd), esperado);
+        assert!(local(&app.panes[0].cwd).is_absolute());
     }
 
     #[test]
@@ -3605,11 +4134,11 @@ mod tests {
         let (dir, mut app) = setup();
         let sub = dir.path().join("izquierda/sub");
         std::fs::create_dir(&sub).unwrap();
-        app.panes[0].change_dir(sub.clone(), false).unwrap();
+        cambiar(&mut app, 0, &sub.clone());
 
         press(&mut app, KeyCode::Char('h'));
         assert!(matches!(app.dialog, Some(Dialog::Help)));
-        assert_eq!(app.panes[0].cwd, sub, "h no debe navegar al padre");
+        assert_eq!(local(&app.panes[0].cwd), sub, "h no debe navegar al padre");
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('H'));
@@ -3631,7 +4160,7 @@ mod tests {
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.queue.len(), 1);
         assert_eq!(app.queue[0].size, 3);
-        let target = app.panes[1].cwd.join("uno.txt");
+        let target = app.panes[1].cwd.join("uno.txt").unwrap();
         assert_eq!(app.queue[0].target, target);
         assert_eq!(app.panes[0].cursor, 2);
 
@@ -3670,7 +4199,7 @@ mod tests {
     fn no_se_encola_una_carpeta_dentro_de_si_misma() {
         let (dir, mut app) = setup();
         let carpeta = std::fs::canonicalize(dir.path().join("izquierda/carpeta")).unwrap();
-        app.panes[1].cwd = carpeta.clone();
+        app.panes[1].cwd = Location::local(&carpeta);
         app.panes[0].cursor = 1; // carpeta
         press(&mut app, KeyCode::Char('a'));
         assert!(app.queue.is_empty());
@@ -3777,9 +4306,9 @@ mod tests {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 1; // carpeta
         press(&mut app, KeyCode::Right);
-        assert!(app.panes[0].cwd.ends_with("carpeta"));
+        assert!(local(&app.panes[0].cwd).ends_with("carpeta"));
         press(&mut app, KeyCode::Left);
-        assert!(app.panes[0].cwd.ends_with("izquierda"));
+        assert!(local(&app.panes[0].cwd).ends_with("izquierda"));
         assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "carpeta");
     }
 
@@ -3852,12 +4381,12 @@ mod tests {
         let (dir, mut app) = setup();
         let sub = dir.path().join("izquierda/sub");
         std::fs::create_dir(&sub).unwrap();
-        app.panes[0].change_dir(sub.clone(), false).unwrap();
+        cambiar(&mut app, 0, &sub.clone());
         std::fs::remove_dir(&sub).unwrap();
 
         app.reload_pane(0);
-        assert!(app.panes[0].cwd.is_dir());
-        assert!(app.panes[0].cwd.ends_with("izquierda"));
+        assert!(local(&app.panes[0].cwd).is_dir());
+        assert!(local(&app.panes[0].cwd).ends_with("izquierda"));
     }
 
     #[test]
@@ -3882,7 +4411,7 @@ mod tests {
         app.panes[0].cursor = 2; // uno.txt
         press(&mut app, KeyCode::Char('a'));
         let source = app.queue[0].source.clone();
-        std::fs::remove_file(&source).unwrap();
+        std::fs::remove_file(local(&source)).unwrap();
 
         press(&mut app, KeyCode::F(5));
         wait_finish(&mut app);
@@ -3916,7 +4445,7 @@ mod tests {
 
         // Sin dejar correr el ciclo: el segundo elemento entra a la cola
         // mientras la primera tanda está en el worker.
-        std::fs::write(app.panes[0].cwd.join("otros.txt"), b"otros").unwrap();
+        std::fs::write(local(&app.panes[0].cwd).join("otros.txt"), b"otros").unwrap();
         app.reload_pane(0);
         app.panes[0].cursor = pos(&app, "otros.txt");
         press(&mut app, KeyCode::Char('a'));
@@ -4000,6 +4529,44 @@ mod tests {
         press(&mut app, KeyCode::F(8));
         assert!(app.dialog.is_none());
         assert!(app.message_text().unwrap().contains("pendientes"));
+    }
+
+    #[test]
+    fn un_artefacto_de_la_cola_se_marca_y_un_zip_ajeno_no() {
+        let (dir, mut app) = setup();
+        let izquierda = dir.path().join("izquierda");
+
+        // 1) La cola comprime `uno.txt` en `pack.tar.zst`: eso es un artefacto.
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('a'));
+        ctrl_z(&mut app);
+        for ch in "pack".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        // 2) Un `.zip` que ya existía, creado fuera de la cola: la extensión no
+        //    decide nada.
+        std::fs::write(izquierda.join("ajeno.zip"), b"PK\x03\x04 datos").unwrap();
+        // Ctrl-H dos veces: el panel se recarga y aparece el archivo nuevo.
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        }
+
+        let marco = |app: &mut App, nombre: &str| {
+            app.panes[0].cursor = app.panes[0]
+                .entries
+                .iter()
+                .position(|entry| entry.name == nombre)
+                .unwrap_or_else(|| panic!("falta {nombre}"));
+            press(app, KeyCode::Char('a'));
+            app.queue.last().expect("encolado").already_compressed
+        };
+        assert!(marco(&mut app, "pack.tar.zst"), "artefacto de la cola");
+        assert!(!marco(&mut app, "ajeno.zip"), "un zip ajeno no se marca");
     }
 
     #[test]
@@ -4357,8 +4924,11 @@ mod tests {
         press(&mut app, KeyCode::Insert);
 
         assert_eq!(app.queue.len(), 1);
-        assert_eq!(app.queue[0].source.file_name().unwrap(), "otro.txt");
-        assert_eq!(app.queue[0].target, app.panes[1].cwd.join("otro.txt"));
+        assert_eq!(local(&app.queue[0].source).file_name().unwrap(), "otro.txt");
+        assert_eq!(
+            app.queue[0].target,
+            app.panes[1].cwd.join("otro.txt").unwrap()
+        );
     }
 
     #[test]
@@ -4514,7 +5084,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
 
         assert!(!app.is_searching());
-        assert!(app.panes[0].cwd.ends_with("sub/deep"));
+        assert!(local(&app.panes[0].cwd).ends_with("sub/deep"));
         assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "findme.txt");
     }
 
@@ -4563,7 +5133,7 @@ mod tests {
         assert_eq!(real_indices(&mut app, 0).len(), 1);
         press(&mut app, KeyCode::Esc);
 
-        assert!(app.panes[0].cwd.ends_with("sub"));
+        assert!(local(&app.panes[0].cwd).ends_with("sub"));
         assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "dir");
     }
 
@@ -4580,7 +5150,7 @@ mod tests {
         }
         press(&mut app, KeyCode::Right);
         assert!(!app.is_searching());
-        assert!(app.panes[0].cwd.ends_with("sub/dir"));
+        assert!(local(&app.panes[0].cwd).ends_with("sub/dir"));
     }
 
     #[test]
@@ -5055,7 +5625,7 @@ mod tests {
     #[test]
     fn uno_y_dos_abren_el_editor_con_la_ruta_actual() {
         let (_dir, mut app) = setup();
-        let actual = format!("{}/", app.panes[0].cwd.display());
+        let actual = format!("{}/", app.panes[0].cwd);
 
         press(&mut app, KeyCode::Char('1'));
         match &app.dialog {
@@ -5096,7 +5666,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
 
         assert!(app.dialog.is_none());
-        assert_eq!(app.panes[0].cwd, std::fs::canonicalize(&destino).unwrap());
+        assert_eq!(
+            local(&app.panes[0].cwd),
+            std::fs::canonicalize(&destino).unwrap()
+        );
         assert_eq!(app.focus, Focus::Left);
         assert!(app.message_text().unwrap().contains("Zona 1"));
     }
@@ -5113,7 +5686,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
 
         assert!(app.dialog.is_none());
-        assert!(app.panes[1].cwd.ends_with("carpeta"));
+        assert!(local(&app.panes[1].cwd).ends_with("carpeta"));
         assert_eq!(app.focus, Focus::Right);
     }
 
@@ -5186,7 +5759,7 @@ mod tests {
         }
 
         press(&mut app, KeyCode::Enter);
-        assert!(app.panes[0].cwd.ends_with("unica"));
+        assert!(local(&app.panes[0].cwd).ends_with("unica"));
     }
 
     #[test]
@@ -5233,7 +5806,7 @@ mod tests {
         // Segundo Enter: aplica la ruta.
         press(&mut app, KeyCode::Enter);
         assert!(app.dialog.is_none());
-        assert!(app.panes[0].cwd.ends_with("beta"));
+        assert!(local(&app.panes[0].cwd).ends_with("beta"));
     }
 
     #[test]
@@ -5276,14 +5849,75 @@ mod tests {
     }
 
     #[test]
+    fn la_reanudacion_se_muestra_hasta_el_primer_byte_nuevo() {
+        // El worker avisa `Resume` y la barra muestra `resume: N%`; en cuanto
+        // llega un bloque nuevo el cartel sobra (ya no es una reanudación
+        // pendiente, es la copia en marcha).
+        let (_dir, mut app) = setup();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = crate::transfer::Handle {
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        app.transfer = Some(TransferRun::new(handle, Mode::Copy, 1000, 1, vec![1000]));
+        tx.send(crate::transfer::TransferEvent::Resume {
+            index: 0,
+            desde: 400,
+            total: 1000,
+        })
+        .expect("evento");
+        app.tick();
+        assert_eq!(app.resume, Some((400, 1000)), "40% reanudado");
+
+        tx.send(crate::transfer::TransferEvent::Progress {
+            index: 0,
+            delta: 64,
+            current: Location::local(app.panes[0].cwd.local_path().unwrap()),
+        })
+        .expect("evento");
+        app.tick();
+        assert!(
+            app.resume.is_none(),
+            "el primer byte nuevo limpia el cartel"
+        );
+    }
+
+    #[test]
+    fn un_manifiesto_completo_no_anuncia_reanudacion() {
+        // `total == 0` o `last_durable == 0` no son una reanudación.
+        let (_dir, mut app) = setup();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = crate::transfer::Handle {
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        app.transfer = Some(TransferRun::new(handle, Mode::Copy, 10, 1, vec![10]));
+        tx.send(crate::transfer::TransferEvent::Resume {
+            index: 0,
+            desde: 0,
+            total: 0,
+        })
+        .expect("evento");
+        app.tick();
+        assert!(app.resume.is_none());
+    }
+
+    #[test]
     fn ctrl_s_pide_la_shell_en_la_carpeta_del_panel() {
         let (_dir, mut app) = setup();
         press_ctrl(&mut app, 's');
 
-        assert_eq!(app.take_shell_request(), Some(app.panes[0].cwd.clone()));
-        assert_eq!(
-            app.take_shell_request(),
-            None,
+        match app.take_shell_request() {
+            Some(ShellTarget::Local(path)) => {
+                assert_eq!(path, app.panes[0].cwd.local_path().unwrap())
+            }
+            otro => panic!(
+                "esperaba la shell local, vino {}",
+                otro.map(|t| t.modo()).unwrap_or("nada")
+            ),
+        }
+        assert!(
+            app.take_shell_request().is_none(),
             "la petición se consume una sola vez"
         );
     }
@@ -5295,7 +5929,15 @@ mod tests {
         press(&mut app, KeyCode::Char('o')); // cola desde la Zona 2
         press_ctrl(&mut app, 's');
 
-        assert_eq!(app.take_shell_request(), Some(app.panes[1].cwd.clone()));
+        match app.take_shell_request() {
+            Some(ShellTarget::Local(path)) => {
+                assert_eq!(path, app.panes[1].cwd.local_path().unwrap())
+            }
+            otro => panic!(
+                "esperaba la shell local de la Zona 2, vino {}",
+                otro.map(|t| t.modo()).unwrap_or("nada")
+            ),
+        }
     }
 
     #[test]

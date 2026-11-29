@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "tunnel_wire"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Contrato Wire y compresión por trama (zstd), sin criptografía"
+
+[dependencies]
+# Encoder zstd (C, vendorizado) y decoder puro Rust: el decoder es el que
+# procesa bytes del peer, así que se queda en Rust; el encoder sólo ve datos
+# propios. Mismas versiones y features que `tunnel_suite` (crate/Cargo.toml).
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+ruzstd = { version = "0.7", default-features = false, features = ["std"] }

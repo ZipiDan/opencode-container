@@ -11,8 +11,6 @@
 //! ancho real del recuadro: si no, un nombre largo hace wrap, empuja el
 //! contenido y deja las opciones de confirmar/cancelar fuera de la pantalla.
 
-use std::path::Path;
-
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -22,6 +20,7 @@ use ratatui::Frame;
 use super::{zone_block, zone_title};
 use crate::app::{App, CompressFocus, Dialog, NewKind, PathCompletion};
 use crate::format::{format_bytes, sanitize, truncate_middle};
+use crate::remote::location::Location;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(dialog) = &app.dialog else {
@@ -194,7 +193,7 @@ fn create_lines(
 }
 
 fn rename_lines(
-    path: &Path,
+    path: &Location,
     input: &str,
     error: &Option<String>,
     width: usize,
@@ -219,7 +218,7 @@ fn path_lines(
     completion: Option<&PathCompletion>,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let current = sanitize(&app.panes[zone].cwd.display().to_string());
+    let current = sanitize(&app.panes[zone].cwd.to_string());
     let mut lines = vec![
         Line::styled(
             format!(
@@ -400,7 +399,7 @@ fn compress_lines(
     ));
     let path_width = width.saturating_sub(12).min(48);
     for (index, pane) in app.panes.iter().enumerate() {
-        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), path_width);
+        let path = truncate_middle(&sanitize(&pane.cwd.to_string()), path_width);
         lines.push(Line::from(vec![
             Span::styled(format!(" [{}] ", index + 1), zone_style),
             Span::styled(format!("{:<7}", pane.zone.title()), zone_style),
@@ -454,13 +453,13 @@ fn bulk_delete_lines(items: usize, files: usize, bytes: u64) -> Vec<Line<'static
 
 fn decompress_lines(
     app: &App,
-    path: &std::path::Path,
+    path: &Location,
     kind: crate::archive::Kind,
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(fit(
-            &format!("Archivo: {}", sanitize(&path.display().to_string())),
+            &format!("Archivo: {}", sanitize(&path.to_string())),
             width,
         )),
         Line::styled(
@@ -477,7 +476,7 @@ fn decompress_lines(
 
     let path_width = width.saturating_sub(12).min(48);
     for (index, pane) in app.panes.iter().enumerate() {
-        let path = truncate_middle(&sanitize(&pane.cwd.display().to_string()), path_width);
+        let path = truncate_middle(&sanitize(&pane.cwd.to_string()), path_width);
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" [{}] ", index + 1),
@@ -500,9 +499,9 @@ fn decompress_lines(
     lines
 }
 
-fn confirm_delete_lines(path: &std::path::Path, is_dir: bool, width: usize) -> Vec<Line<'static>> {
+fn confirm_delete_lines(path: &Location, is_dir: bool, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(fit(&sanitize(&path.display().to_string()), width)),
+        Line::from(fit(&sanitize(&path.to_string()), width)),
         Line::from(""),
     ];
     if is_dir {
@@ -528,12 +527,12 @@ fn conflict_lines(app: &App, indexes: &[usize], pos: usize, width: usize) -> Vec
 
     if let Some(item) = app.queue.get(index) {
         lines.push(Line::styled(
-            fit(&sanitize(&item.target.display().to_string()), width),
+            fit(&sanitize(&item.target.to_string()), width),
             Style::default().fg(Color::Yellow),
         ));
         lines.push(Line::from(""));
         lines.push(Line::from(fit(
-            &format!("Origen:  {}", sanitize(&item.source.display().to_string())),
+            &format!("Origen:  {}", sanitize(&item.source.to_string())),
             width,
         )));
         lines.push(Line::from(format!(

@@ -5,13 +5,46 @@
 //!
 //! Sin `clap`: son pocas opciones y así el binario no arrastra una dependencia
 //! más. Cualquier flag desconocido falla con mensaje en vez de ignorarse.
+//!
+//! Dos cosas viven acá y en ningún otro lado:
+//! - **Zonas**: una zona es una ruta local o un endpoint (`[user@]host:puerto`
+//!   con ruta opcional) o una URI (`ssh://`, `file-tunnel://`). Cuando hay duda
+//!   se devuelve error: nunca se adivina si algo es local o remoto.
+//! - **Precedencia de la tasa**: las tres banderas son el mismo parámetro
+//!   (ADR-0006); acá se elige una y se devuelven los avisos. El parser no
+//!   imprime nada: `main` escribe los avisos en `stderr`.
+//!
+//! La TUI come un [`Config`] (flags de comportamiento) y las dos [`ZoneSpec`]
+//! de [`RunConfig`]: `main` resuelve el backend de cada zona (`App::con_zones`)
+//! y una remota que no enlace no aborta el arranque.
 
 use std::env;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::remote::endpoint::{self, EndpointId, EndpointSpec, Hop};
+use crate::remote::location::{Location, RemotePath};
+use crate::remote::rate::{self, Rate};
+use crate::remote::server::LogLevel;
 
 pub const DEFAULT_DUMP_SIZE: (u16, u16) = (100, 30);
 pub const DEFAULT_DEEP_LIMIT: usize = 200_000;
+/// Timeout del intento directo antes de caer a otro transporte (H02).
+pub const DEFAULT_DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Corte por inactividad del servidor; `0` = sin límite.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Vida de los `.part` en el servidor (SUPUESTO S3 del diseño).
+pub const DEFAULT_PART_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Nivel zstd máximo aceptado; `0` = no comprimir.
+pub const MAX_COMPRESS_LEVEL: i32 = 9;
 
+/// Subcomandos. Si el primer argumento es uno de estos, no se abre la TUI.
+pub const SUBCOMMANDS: [&str; 3] = ["serve", "probe", "exec"];
+
+/// Flags de comportamiento de la TUI (las rutas viven en [`ZoneSpec`]).
+#[derive(Debug)]
 pub struct Config {
     pub left: PathBuf,
     pub right: PathBuf,
@@ -21,81 +54,673 @@ pub struct Config {
     pub cwd_file: Option<PathBuf>,
     /// Tope de entradas de la búsqueda profunda (`S`).
     pub deep_limit: usize,
+    /// `--no-sparse`: materializa los huecos en vez de preservarlos.
+    pub no_sparse: bool,
+    /// `--part-ttl`: vida de los `.part` y locks huérfanos (`0` = sin GC).
+    pub part_ttl: Duration,
 }
 
+/// Cómo se llega a la zona.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportHint {
+    Local,
+    /// `ssh://` o `user@host:ruta`: el enlace o `exec` sobre SSH (H02).
+    Ssh,
+    /// `file-tunnel://`: enlace directo al listener del par.
+    Direct,
+}
+
+/// Una zona tal como se va a usar: dónde apunta y por dónde se llega.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneSpec {
+    pub location: Location,
+    pub transport: TransportHint,
+    /// `true` si no se escribió ruta: el cwd es el `$HOME` remoto y lo informa
+    /// el `HELLO`. `location` lleva `/` como marcador.
+    pub home: bool,
+}
+
+impl ZoneSpec {
+    pub fn local(path: impl Into<PathBuf>) -> ZoneSpec {
+        ZoneSpec {
+            location: Location::local(path),
+            transport: TransportHint::Local,
+            home: false,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.transport == TransportHint::Local
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        self.location.local_path()
+    }
+
+    pub fn endpoint(&self) -> Option<&EndpointId> {
+        self.location.endpoint()
+    }
+
+    /// URI con la que `Q` entrega la zona: una ruta plana si es local y una URI
+    /// con esquema, puerto explícito y ruta percent-encoded si es remota.
+    ///
+    /// El parser la vuelve a leer a la **misma** `Location` (ida y vuelta con
+    /// `%20` y UTF-8 incluidos). Los saltos van al final como `//via=a,b`.
+    pub fn to_uri(&self) -> String {
+        match &self.location {
+            Location::Local(path) => path.display().to_string(),
+            Location::Remote { endpoint, path } => {
+                let esquema = match self.transport {
+                    TransportHint::Direct => "file-tunnel",
+                    _ => "ssh",
+                };
+                let mut out = format!("{esquema}://{}", endpoint.authority());
+                if !self.home {
+                    out.push_str(&percent_encode(path.as_path()));
+                }
+                if !endpoint.jump.is_empty() {
+                    let saltos: Vec<String> = endpoint
+                        .jump
+                        .iter()
+                        .map(|salto| salto.to_string())
+                        .collect();
+                    out.push_str("//via=");
+                    out.push_str(&saltos.join(","));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Parámetros de la capa remota (globales, no por zona).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    /// Límite de ancho de banda ya resuelto entre los tres alias.
+    pub bandwidth: Option<Rate>,
+    pub no_deploy: bool,
+    pub direct_timeout: Duration,
+    pub idle_timeout: Duration,
+    /// `None` = sin límite de vida.
+    pub session_lifetime: Option<Duration>,
+    pub part_ttl: Duration,
+    /// `None` = el default del servidor; `0` = no comprimir.
+    pub compress_max_level: Option<i32>,
+    /// Dirección donde escucha el servidor; `None` = loopback.
+    pub bind: Option<SocketAddr>,
+    pub log_file: Option<PathBuf>,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> RemoteConfig {
+        RemoteConfig {
+            bandwidth: None,
+            no_deploy: false,
+            direct_timeout: DEFAULT_DIRECT_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            session_lifetime: None,
+            part_ttl: DEFAULT_PART_TTL,
+            compress_max_level: None,
+            bind: None,
+            log_file: None,
+        }
+    }
+}
+
+/// Todo lo que necesita un arranque de TUI.
+#[derive(Debug)]
+pub struct RunConfig {
+    /// Flags de la TUI. Las rutas iniciales de cada panel salen de `zones`.
+    pub app: Config,
+    pub zones: [ZoneSpec; 2],
+    pub remote: RemoteConfig,
+    /// Avisos a imprimir en `stderr` antes de inicializar la TUI.
+    pub warnings: Vec<String>,
+}
+
+/// Servidor: exactamente un frente (`--stdio` o `--listen`) o `--both`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeConfig {
+    pub stdio: bool,
+    /// Dirección del listener (`--listen`/`--bind`); `None` con `--stdio` solo.
+    pub listen: Option<SocketAddr>,
+    pub log_file: Option<PathBuf>,
+    /// `--log-level`: `error|warn|info|debug` (default `warn`).
+    pub log_level: LogLevel,
+    /// `--compress-max-level 0..=9`: techo de compresión de lo que el servidor
+    /// manda (`0` = no comprimir).
+    pub compress_max_level: i32,
+    /// `--part-ttl`: vida de los `.part`/locks que el servidor barre por su
+    /// cuenta (`0` = sin GC).
+    pub part_ttl: Duration,
+    /// `--idle-timeout`: el listener cierra sin actividad (`0` = sin idle).
+    pub idle: Duration,
+    /// `--session-lifetime`: tope absoluto del listener (`None` = sin tope).
+    pub vida: Option<Duration>,
+    /// `--max-streams`: streams simultáneos por conexión (ADR-0018).
+    pub max_streams: usize,
+    /// `--deep-limit`: tope de entradas de un `DeepScan`.
+    pub deep_limit: usize,
+}
+
+// `Action` se construye una vez al arrancar y se consume enseguida: el tamaño
+// del enum no importa y boxear `RunConfig` sólo agregaría ruido.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
 pub enum Action {
     Help,
     Version,
     Dump { width: u16, height: u16 },
-    Run(Config),
+    Run(RunConfig),
+    Serve(ServeConfig),
+    Probe { json: bool },
+    Exec { args: Vec<String> },
 }
 
+/// Un `serve`/`probe`/`exec` como **primer** argumento es subcomando; un
+/// directorio con ese nombre se pasa como `./serve`.
 pub fn parse(args: &[String]) -> Result<Action, String> {
-    let mut left: Option<PathBuf> = None;
-    let mut right: Option<PathBuf> = None;
-    let mut verify = false;
-    let mut show_hidden = false;
-    let mut cwd_file: Option<PathBuf> = None;
-    let mut deep_limit: Option<usize> = None;
-    let mut dump: Option<(u16, u16)> = None;
+    match args.first().map(String::as_str) {
+        Some("serve") => parse_serve(&args[1..]),
+        Some("probe") => parse_probe(&args[1..]),
+        Some("exec") => parse_exec(&args[1..]),
+        _ => parse_tui(args),
+    }
+}
 
+// --- TUI -----------------------------------------------------------------
+
+#[derive(Default)]
+struct Pendientes {
+    zonas: Vec<String>,
+    verify: bool,
+    hidden: bool,
+    no_sparse: bool,
+    cwd_file: Option<PathBuf>,
+    deep_limit: Option<usize>,
+    dump: Option<(u16, u16)>,
+    jump: Vec<Hop>,
+    tasas: Vec<(&'static str, Rate)>,
+    no_deploy: bool,
+    direct_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    /// `Some(ZERO)` = se pidió explícitamente «sin límite».
+    session_lifetime: Option<Duration>,
+    part_ttl: Option<Duration>,
+    compress_max_level: Option<i32>,
+    bind: Option<SocketAddr>,
+    log_file: Option<PathBuf>,
+}
+
+fn parse_tui(args: &[String]) -> Result<Action, String> {
+    let mut est = Pendientes::default();
     let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
+    while let Some(argumento) = iter.next() {
+        let actual = argumento.as_str();
+        match actual {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
-            "--verify" => verify = true,
-            "--hidden" => show_hidden = true,
-            "--cwd-file" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--cwd-file necesita una ruta".to_string())?;
-                cwd_file = Some(PathBuf::from(value));
-            }
+            "--verify" => est.verify = true,
+            "--no-sparse" => est.no_sparse = true,
+            "--hidden" => est.hidden = true,
+            "--no-deploy" => est.no_deploy = true,
+            "--cwd-file" => est.cwd_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
+            "--log-file" => est.log_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
             "--deep-limit" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--deep-limit necesita un número".to_string())?;
-                let limit = value
-                    .parse::<usize>()
-                    .map_err(|_| format!("--deep-limit inválido: {value}"))?;
-                deep_limit = Some(limit);
+                let texto = valor(&mut iter, actual)?;
+                est.deep_limit = Some(
+                    texto
+                        .parse::<usize>()
+                        .map_err(|_| format!("--deep-limit inválido: {texto}"))?,
+                );
+            }
+            "--jump" => {
+                let texto = valor(&mut iter, actual)?;
+                est.jump = endpoint::parse_jumps(texto).map_err(|e| format!("--jump: {e}"))?;
+            }
+            "--remote-bandwidth" | "--limit-rate" | "--bwlimit" => {
+                let texto = valor(&mut iter, actual)?;
+                let bandera = bandera_de_tasa(actual).expect("es una de las tres");
+                let tasa = Rate::parse(texto).map_err(|e| format!("{bandera}: {e}"))?;
+                est.tasas.push((bandera, tasa));
+            }
+            "--direct-timeout" => {
+                est.direct_timeout = Some(duracion(&mut iter, actual)?);
+            }
+            "--idle-timeout" => {
+                est.idle_timeout = Some(duracion(&mut iter, actual)?);
+            }
+            "--session-lifetime" => {
+                est.session_lifetime = Some(duracion(&mut iter, actual)?);
+            }
+            "--part-ttl" => {
+                est.part_ttl = Some(duracion(&mut iter, actual)?);
+            }
+            "--compress-max-level" => {
+                let texto = valor(&mut iter, actual)?;
+                est.compress_max_level = Some(nivel(texto)?);
+            }
+            "--bind" => {
+                let texto = valor(&mut iter, actual)?;
+                est.bind = Some(direccion(texto, "--bind")?);
             }
             "--dump-ui" => {
-                let size = match iter.next() {
+                est.dump = Some(match iter.next() {
                     Some(value) => parse_size(value)?,
                     None => DEFAULT_DUMP_SIZE,
-                };
-                dump = Some(size);
+                });
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("opción desconocida: {other}"));
             }
-            path => {
-                if left.is_none() {
-                    left = Some(PathBuf::from(path));
-                } else if right.is_none() {
-                    right = Some(PathBuf::from(path));
-                } else {
-                    return Err("sobran argumentos: se esperan como máximo dos rutas".to_string());
-                }
-            }
+            zona => est.zonas.push(zona.to_string()),
         }
     }
 
-    if let Some((width, height)) = dump {
+    if let Some((width, height)) = est.dump {
         return Ok(Action::Dump { width, height });
     }
+    if est.zonas.len() > 2 {
+        return Err("sobran argumentos: se esperan como máximo dos zonas".to_string());
+    }
 
-    let defaults = default_config();
-    Ok(Action::Run(Config {
-        left: left.unwrap_or(defaults.left),
-        right: right.unwrap_or(defaults.right),
-        verify,
-        show_hidden,
-        cwd_file,
-        deep_limit: deep_limit.unwrap_or(DEFAULT_DEEP_LIMIT),
+    let cwd = current_dir();
+    let izquierda = match est.zonas.first() {
+        Some(texto) => parse_zone(texto, &est.jump)?,
+        None => ZoneSpec::local(cwd.clone()),
+    };
+    let derecha = match est.zonas.get(1) {
+        Some(texto) => parse_zone(texto, &est.jump)?,
+        None => ZoneSpec::local(cwd.clone()),
+    };
+
+    let (bandwidth, warnings) = rate::resolve(&est.tasas);
+    let remote = RemoteConfig {
+        bandwidth,
+        no_deploy: est.no_deploy,
+        direct_timeout: est.direct_timeout.unwrap_or(DEFAULT_DIRECT_TIMEOUT),
+        idle_timeout: est.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT),
+        session_lifetime: est.session_lifetime.filter(|vida| !vida.is_zero()),
+        part_ttl: est.part_ttl.unwrap_or(DEFAULT_PART_TTL),
+        compress_max_level: est.compress_max_level,
+        bind: est.bind,
+        log_file: est.log_file,
+    };
+
+    let app = Config {
+        left: ruta_local(&izquierda).unwrap_or_else(|| cwd.clone()),
+        right: ruta_local(&derecha).unwrap_or(cwd),
+        verify: est.verify,
+        no_sparse: est.no_sparse,
+        part_ttl: est.part_ttl.unwrap_or(DEFAULT_PART_TTL),
+        show_hidden: est.hidden,
+        cwd_file: est.cwd_file,
+        deep_limit: est.deep_limit.unwrap_or(DEFAULT_DEEP_LIMIT),
+    };
+    Ok(Action::Run(RunConfig {
+        app,
+        zones: [izquierda, derecha],
+        remote,
+        warnings,
     }))
+}
+
+fn ruta_local(zona: &ZoneSpec) -> Option<PathBuf> {
+    zona.local_path().map(Path::to_path_buf)
+}
+
+/// Las tres banderas de tasa son la misma; el parser guarda cuál se escribió.
+fn bandera_de_tasa(arg: &str) -> Option<&'static str> {
+    rate::FLAGS.iter().copied().find(|flag| *flag == arg)
+}
+
+// --- Zonas ---------------------------------------------------------------
+
+/// Parsea una zona usando el disco para resolver la ambigüedad local/remoto.
+pub fn parse_zone(texto: &str, jump: &[Hop]) -> Result<ZoneSpec, String> {
+    parse_zone_con(texto, &|ruta| ruta.exists(), jump)
+}
+
+/// Igual que [`parse_zone`] pero con la prueba de existencia inyectada (así se
+/// testea la ambigüedad sin depender del cwd del proceso).
+pub fn parse_zone_con(
+    texto: &str,
+    existe: &dyn Fn(&Path) -> bool,
+    jump: &[Hop],
+) -> Result<ZoneSpec, String> {
+    let texto = texto.trim();
+    if texto.is_empty() {
+        return Err("zona vacía".to_string());
+    }
+    if texto.as_bytes().contains(&0) {
+        return Err(format!("la zona «{texto}» tiene un byte nulo"));
+    }
+
+    // Los saltos por zona van al final: `…//via=bastion,segundo`.
+    let (cuerpo, via) = match texto.rfind("//via=") {
+        Some(corte) => (&texto[..corte], Some(&texto[corte + "//via=".len()..])),
+        None => (texto, None),
+    };
+
+    if let Some((esquema, resto)) = cuerpo.split_once("://") {
+        if esquema != "ssh" && esquema != "file-tunnel" {
+            return Err(format!(
+                "esquema desconocido en «{texto}»: usá ssh:// o file-tunnel://"
+            ));
+        }
+        return parse_uri(esquema, resto, via, jump);
+    }
+
+    if !cuerpo.contains('@') && !cuerpo.contains(':') {
+        return Ok(ZoneSpec::local(cuerpo));
+    }
+
+    let es_ruta_local = existe(Path::new(cuerpo));
+    match parse_zona_remota(cuerpo, via, jump) {
+        // Ambigüedad: existe como ruta y además parsea como endpoint.
+        Ok(_) if es_ruta_local => Err(format!(
+            "«{cuerpo}» existe como ruta local y además parece remota: aclaralo con ./ o ssh://"
+        )),
+        Ok(zona) => Ok(zona),
+        // No parsea como remoto: es una ruta local con dos puntos o arroba.
+        Err(_) if es_ruta_local => Ok(ZoneSpec::local(cuerpo)),
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_zona_remota(texto: &str, via: Option<&str>, jump: &[Hop]) -> Result<ZoneSpec, String> {
+    // La ruta arranca en `:/`; sin eso, todo el texto es `[user@]host[:puerto]`.
+    let (destino, ruta) = match texto.find(":/") {
+        Some(corte) => (&texto[..corte], Some(&texto[corte + 1..])),
+        None => (texto, None),
+    };
+    if destino.ends_with(':') {
+        return Err(format!(
+            "«{texto}»: falta el puerto o la ruta (ej. host:22:/ruta)"
+        ));
+    }
+    let mut spec = EndpointSpec::parse(destino).map_err(|error| format!("«{texto}»: {error}"))?;
+    if let Some(lista) = via {
+        spec.push_jump(lista)
+            .map_err(|error| format!("«{texto}»: {error}"))?;
+    }
+    let ruta = match ruta {
+        Some(ruta) => Some(RemotePath::new(ruta).map_err(|error| format!("«{texto}»: {error}"))?),
+        None => None,
+    };
+    armar_zona(spec, TransportHint::Ssh, ruta, jump)
+}
+
+fn parse_uri(
+    esquema: &str,
+    resto: &str,
+    via: Option<&str>,
+    jump: &[Hop],
+) -> Result<ZoneSpec, String> {
+    let transport = if esquema == "ssh" {
+        TransportHint::Ssh
+    } else {
+        TransportHint::Direct
+    };
+    let (autoridad, ruta) = match resto.split_once('/') {
+        // El `/` que separa la autoridad se conserva en la ruta.
+        Some((autoridad, ruta)) => (autoridad, Some(format!("/{ruta}"))),
+        None => (resto, None),
+    };
+    if autoridad.is_empty() {
+        return Err(format!("{esquema}:// sin host"));
+    }
+    let mut spec = EndpointSpec::parse(autoridad)
+        .map_err(|error| format!("{esquema}://{autoridad}: {error}"))?;
+    let Some(puerto) = spec.target.port else {
+        return Err(format!(
+            "la URI necesita puerto explícito (ej. {esquema}://host:2222/ruta)"
+        ));
+    };
+    // El 22 es el puerto de SSH: un listener directo ahí no tiene sentido y
+    // suele ser un `ssh://` mal escrito.
+    if transport == TransportHint::Direct && puerto == endpoint::PORT_DEFAULT {
+        return Err(
+            "file-tunnel:// apunta al listener del par (no al 22, que es SSH): usá ssh:// o el puerto real"
+                .to_string(),
+        );
+    }
+    if !spec.jump.is_empty() {
+        return Err("los saltos de una URI van con «//via=» o --jump".to_string());
+    }
+    if let Some(lista) = via {
+        spec.push_jump(lista)
+            .map_err(|error| format!("«{esquema}://{autoridad}»: {error}"))?;
+    }
+    let ruta = match ruta {
+        Some(ruta) => {
+            let bytes = percent_decode(&ruta)?;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            Some(RemotePath::new(path).map_err(|error| format!("«{ruta}»: {error}"))?)
+        }
+        None => None,
+    };
+    armar_zona(spec, transport, ruta, jump)
+}
+
+fn armar_zona(
+    mut spec: EndpointSpec,
+    transport: TransportHint,
+    ruta: Option<RemotePath>,
+    jump: &[Hop],
+) -> Result<ZoneSpec, String> {
+    // Los saltos propios de la zona ganan; si no hay, se usan los globales.
+    if spec.jump.is_empty() && !jump.is_empty() {
+        spec.jump = jump.to_vec();
+    }
+    let home = ruta.is_none();
+    Ok(ZoneSpec {
+        location: Location::remote(
+            EndpointId::resolve(&spec),
+            ruta.unwrap_or_else(RemotePath::root),
+        ),
+        transport,
+        home,
+    })
+}
+
+/// Percent-encoding de una ruta: se conservan los caracteres no reservados y
+/// el `/` (separador); el resto va como `%XX` sobre los bytes crudos, así los
+/// nombres no UTF-8 también vuelven intactos.
+fn percent_encode(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        let conservar =
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if conservar {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(texto: &str) -> Result<Vec<u8>, String> {
+    let bytes = texto.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .ok_or_else(|| format!("percent-encoding truncado en «{texto}»"))?;
+        let texto_hex = std::str::from_utf8(hex)
+            .map_err(|_| format!("percent-encoding inválido en «{texto}»"))?;
+        let byte = u8::from_str_radix(texto_hex, 16)
+            .map_err(|_| format!("percent-encoding inválido en «{texto}»"))?;
+        out.push(byte);
+        i += 3;
+    }
+    Ok(out)
+}
+
+// --- Subcomandos ---------------------------------------------------------
+
+fn parse_serve(args: &[String]) -> Result<Action, String> {
+    let mut stdio = false;
+    let mut listen: Option<SocketAddr> = None;
+    let mut both = false;
+    let mut log_file: Option<PathBuf> = None;
+    let mut log_level = LogLevel::default();
+    let mut compress_max_level = crate::remote::server::DEFAULT_COMPRESS;
+    let mut part_ttl = DEFAULT_PART_TTL;
+    let mut idle = DEFAULT_IDLE_TIMEOUT;
+    let mut vida: Option<Duration> = None;
+    let mut max_streams = crate::remote::server::DEFAULT_MAX_STREAMS;
+    let mut deep_limit = crate::remote::server::DEFAULT_DEEP_LIMIT;
+
+    let mut iter = args.iter();
+    while let Some(argumento) = iter.next() {
+        let actual = argumento.as_str();
+        match actual {
+            "--stdio" => stdio = true,
+            "--both" => both = true,
+            // `--bind` es alias de `--listen` (ADR-0016): manda el último.
+            "--listen" => listen = Some(direccion(valor(&mut iter, actual)?, "--listen")?),
+            "--bind" => listen = Some(direccion(valor(&mut iter, actual)?, "--bind")?),
+            "--log-file" => log_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
+            "--log-level" => {
+                let texto = valor(&mut iter, actual)?;
+                log_level = LogLevel::parse(texto).ok_or_else(|| {
+                    format!("--log-level inválido: «{texto}» (error, warn, info, debug)")
+                })?;
+            }
+            "--compress-max-level" => compress_max_level = nivel(valor(&mut iter, actual)?)?,
+            "--part-ttl" => part_ttl = duracion(&mut iter, actual)?,
+            "--idle-timeout" => idle = duracion(&mut iter, actual)?,
+            "--session-lifetime" => {
+                vida = Some(duracion(&mut iter, actual)?).filter(|d| !d.is_zero())
+            }
+            "--max-streams" => {
+                let texto = valor(&mut iter, actual)?;
+                max_streams = texto
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("--max-streams inválido: {texto}"))?;
+            }
+            "--deep-limit" => {
+                let texto = valor(&mut iter, actual)?;
+                deep_limit = texto
+                    .parse::<usize>()
+                    .ok()
+                    .ok_or_else(|| format!("--deep-limit inválido: {texto}"))?;
+            }
+            otro => return Err(format!("opción desconocida en serve: {otro}")),
+        }
+    }
+
+    let (stdio, listen) = match (stdio, listen, both) {
+        (_, None, true) => return Err("«--both» necesita --listen <ip:puerto>".to_string()),
+        (_, Some(direccion), true) => (true, Some(direccion)),
+        (true, None, false) => (true, None),
+        (false, Some(direccion), false) => (false, Some(direccion)),
+        (false, None, false) => {
+            return Err("serve necesita --stdio, --listen <ip:puerto> o --both".to_string())
+        }
+        (true, Some(_), false) => {
+            return Err("«--stdio» y «--listen» juntos necesitan «--both»".to_string())
+        }
+    };
+    Ok(Action::Serve(ServeConfig {
+        stdio,
+        listen,
+        log_file,
+        log_level,
+        compress_max_level,
+        part_ttl,
+        idle,
+        vida,
+        max_streams,
+        deep_limit,
+    }))
+}
+
+fn parse_probe(args: &[String]) -> Result<Action, String> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            otro => return Err(format!("opción desconocida en probe: {otro}")),
+        }
+    }
+    Ok(Action::Probe { json })
+}
+
+fn parse_exec(args: &[String]) -> Result<Action, String> {
+    match args.split_first() {
+        Some((separador, resto)) if separador == "--" => Ok(Action::Exec {
+            args: resto.to_vec(),
+        }),
+        _ => Err("exec necesita «--» antes del comando".to_string()),
+    }
+}
+
+// --- Valores -------------------------------------------------------------
+
+fn valor<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} necesita un valor"))
+}
+
+fn duracion(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<Duration, String> {
+    let texto = valor(iter, flag)?;
+    parse_duration(texto, flag)
+}
+
+/// `Ns|Nm|Nh|Nd`, o `0` = sin límite. Sin unidad es error: `30` no dice nada.
+fn parse_duration(texto: &str, flag: &str) -> Result<Duration, String> {
+    let texto = texto.trim();
+    if texto == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let Some((corte, unidad)) = texto.char_indices().last() else {
+        return Err(format!("{flag} necesita una duración (ej. 30m, 2h, 7d)"));
+    };
+    let segundos_por_unidad = match unidad.to_ascii_lowercase() {
+        's' => 1,
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 24 * 60 * 60,
+        _ => return Err(format!("{flag} necesita unidad s/m/h/d (o 0): {texto}")),
+    };
+    let numero = &texto[..corte];
+    let cantidad: u64 = numero
+        .parse()
+        .map_err(|_| format!("{flag} inválido: {texto} (ej. 30m, 2h, 7d)"))?;
+    Ok(Duration::from_secs(
+        cantidad.saturating_mul(segundos_por_unidad),
+    ))
+}
+
+fn nivel(texto: &str) -> Result<i32, String> {
+    let nivel: i32 = texto
+        .parse()
+        .map_err(|_| format!("--compress-max-level inválido: {texto}"))?;
+    if !(0..=MAX_COMPRESS_LEVEL).contains(&nivel) {
+        return Err(format!(
+            "--compress-max-level va de 0 a {MAX_COMPRESS_LEVEL} (0 = no comprimir)"
+        ));
+    }
+    Ok(nivel)
+}
+
+fn direccion(texto: &str, flag: &str) -> Result<SocketAddr, String> {
+    texto
+        .parse()
+        .map_err(|_| format!("{flag} espera ip:puerto (ej. 127.0.0.1:4096): {texto}"))
 }
 
 fn parse_size(value: &str) -> Result<(u16, u16), String> {
@@ -124,6 +749,8 @@ pub fn default_config() -> Config {
         show_hidden: false,
         cwd_file: None,
         deep_limit: DEFAULT_DEEP_LIMIT,
+        no_sparse: false,
+        part_ttl: DEFAULT_PART_TTL,
     }
 }
 
@@ -132,57 +759,107 @@ fn current_dir() -> PathBuf {
 }
 
 pub fn print_help() {
-    println!(
-        "file_tunnel {} — transferencia de archivos en dos paneles",
+    print!("{}", help_text());
+}
+
+/// La ayuda como texto, para poder testearla sin capturar `stdout`.
+pub fn help_text() -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "file_tunnel {} — transferencia de archivos en dos paneles\n\n",
         env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("USO:\n");
+    out.push_str("  file_tunnel [ZONA1] [ZONA2]\n");
+    out.push_str("  file_tunnel serve --stdio | --listen <ip:puerto> | --both ...\n");
+    out.push_str("  file_tunnel probe [--json]\n");
+    out.push_str("  file_tunnel exec -- <comando>\n\n");
+    out.push_str("  Sin zonas: Zona 1 y Zona 2 = directorio actual.\n\n");
+    out.push_str("ZONAS:\n");
+    out.push_str("  /ruta/local                      ruta del disco local\n");
+    out.push_str("  [usuario@]host[:puerto][:/ruta]  endpoint por SSH (puerto 22 si se omite)\n");
+    out.push_str("  ssh://usuario@host:puerto/ruta   URI por SSH (la ruta va %-encoded)\n");
+    out.push_str(
+        "  file-tunnel://usuario@host:p/ruta enlace directo por Noise (token por stdin)\n",
     );
-    println!();
-    println!("USO:");
-    println!("  file_tunnel [ZONA1] [ZONA2]");
-    println!();
-    println!("  Sin rutas: Zona 1 y Zona 2 = directorio actual.");
-    println!();
-    println!("OPCIONES:");
-    println!("  --verify          Verifica SHA-256 después de copiar o mover");
-    println!("  --hidden          Muestra archivos ocultos al arrancar");
-    println!("  --cwd-file <ruta> Con Q, escribe la carpeta elegida para hacer cd");
-    println!("  --deep-limit <n>  Tope de la búsqueda profunda (0 = sin límite; default 200000)");
-    println!("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)");
-    println!("  -h, --help        Esta ayuda");
-    println!("  -V, --version     Versión");
-    println!();
-    println!("TECLAS:");
-    println!("  ↑ ↓ PgUp PgDn Home End   mover el cursor");
-    println!("  → / ←                    entrar a carpeta / subir");
-    println!("  h / F1                   ayuda");
-    println!("  Tab / Shift-Tab          Zona 1 ↔ Zona 2");
-    println!(
-        "  1 / 2                    edita la ruta de la zona 1 / 2 (Tab completa, Enter acepta)"
+    out.push_str("  «…//via=bastion,segundo» agrega saltos al final de la zona\n\n");
+    out.push_str("SUBCOMANDOS:\n");
+    out.push_str("  serve    servidor sin TTY: --stdio, --listen/--bind, --both, --log-file\n");
+    out.push_str("           --idle-timeout, --session-lifetime, --max-streams, --deep-limit\n");
+    out.push_str("  probe    versión/arquitectura/features para el bootstrap (--json)\n");
+    out.push_str("  exec     modo exec interno, invocado por ssh: exec -- <comando>\n\n");
+    out.push_str("OPCIONES:\n");
+    out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
+    out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");
+    out.push_str("  --cwd-file <ruta> Con Q, escribe la carpeta elegida para hacer cd\n");
+    out.push_str(
+        "  --deep-limit <n>  Tope de la búsqueda profunda (0 = sin límite; default 200000)\n",
     );
-    println!("  o                        ir a la cola; de nuevo maximiza / restaura");
-    println!("  s                        busca/filtra la zona con foco · ./ + Esc cancela");
-    println!("  S                        búsqueda profunda · cuenta de a 5000 · Esc cancela (solo paneles)");
-    println!("  z                        maximiza / restaura la zona activa");
-    println!("  Ctrl-z                   comprime la cola pendiente en .tar.zst");
-    println!("  Ctrl-g                   comprime la cola pendiente en .tar.gz");
-    println!("  Ctrl-i / Ctrl-p          comprime la cola pendiente en .zip");
-    println!("  Ctrl-d                   descomprime el archivo bajo el cursor");
-    println!("  Ctrl-s                   abre el shell del usuario en la carpeta del panel");
-    println!("  a                        agrega el elemento a la cola");
-    println!("  Enter                    entra a la carpeta (en archivos no hace nada)");
-    println!("  Insert                   agrega o quita de la cola");
-    println!("  Del                      quita de la cola (con foco en la cola)");
-    println!("  p                        cola: alterna pendientes / procesados");
-    println!("  F5 / c                   copia la cola (o el elemento actual)");
-    println!("  F6 / m                   mueve la cola (o el elemento actual)");
-    println!("  n                        crea un archivo vacío en la carpeta del panel");
-    println!("  N / F7                   crea una carpeta");
-    println!("  r                        renombra la entrada bajo el cursor");
-    println!("  F8                       elimina archivos (el del panel o TODA la cola pendiente)");
-    println!("  Ctrl-h                   muestra u oculta archivos ocultos");
-    println!("  Esc                      sale de la búsqueda, corta el conteo, cancela la transferencia o sale de la cola");
-    println!("  F10 / q                  sale");
-    println!("  Q                        sale dejando la carpeta de la zona para cd");
+    out.push_str("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)\n");
+    out.push_str("  --jump <a,b>      Saltos SSH para las zonas que no traen «//via=»\n");
+    out.push_str(
+        "  --remote-bandwidth <tasa>  Límite de ancho de banda (alias: --limit-rate, --bwlimit)\n",
+    );
+    out.push_str(
+        "                    Formas: 4MB/s (bytes), 4Mb/s (bits), 4 MB/s, 0 = sin límite\n",
+    );
+    out.push_str("  --no-deploy       No copiar el servidor al host remoto\n");
+    out.push_str(
+        "  --direct-timeout <dur>    Espera del intento directo (default 3s, 0 = sin límite)\n",
+    );
+    out.push_str(
+        "  --idle-timeout <dur>      Corte por inactividad (default 1h, 0 = sin límite)\n",
+    );
+    out.push_str("  --session-lifetime <dur>  Vida máxima de la sesión (default sin límite)\n");
+    out.push_str("  --part-ttl <dur>          Vida de los .part en el servidor (default 7d)\n");
+    out.push_str("  --compress-max-level <0-9> Techo de compresión (0 = no comprimir)\n");
+    out.push_str("  --no-sparse                Materializa los huecos (no preserva sparse)\n");
+    out.push_str(
+        "  --bind <ip:puerto>        Listener que se le pide al servidor (enlace directo)\n",
+    );
+    out.push_str("  --log-file <ruta>         Archivo de log (nunca stdout)\n");
+    out.push_str("  --log-level <nivel>       error|warn|info|debug (default warn)\n");
+    out.push_str("  -h, --help        Esta ayuda\n");
+    out.push_str("  -V, --version     Versión\n");
+    out.push_str("\n  Duraciones: 30s, 15m, 2h, 7d (sin unidad es error).\n");
+    out.push_str("\nTECLAS:\n");
+    out.push_str("  ↑ ↓ PgUp PgDn Home End   mover el cursor\n");
+    out.push_str("  → / ←                    entrar a carpeta / subir\n");
+    out.push_str("  h / F1                   ayuda\n");
+    out.push_str("  Tab / Shift-Tab          Zona 1 ↔ Zona 2\n");
+    out.push_str(
+        "  1 / 2                    edita la ruta de la zona 1 / 2 (Tab completa, Enter acepta)\n",
+    );
+    out.push_str("  o                        ir a la cola; de nuevo maximiza / restaura\n");
+    out.push_str("  s                        busca/filtra la zona con foco · ./ + Esc cancela\n");
+    out.push_str("  S                        búsqueda profunda · cuenta de a 5000 · Esc cancela (solo paneles)\n");
+    out.push_str("  z                        maximiza / restaura la zona activa\n");
+    out.push_str("  Ctrl-z                   comprime la cola pendiente en .tar.zst\n");
+    out.push_str("  Ctrl-g                   comprime la cola pendiente en .tar.gz\n");
+    out.push_str("  Ctrl-i / Ctrl-p          comprime la cola pendiente en .zip\n");
+    out.push_str("  Ctrl-d                   descomprime el archivo bajo el cursor\n");
+    out.push_str("  Ctrl-s                   abre el shell del usuario en la carpeta del panel\n");
+    out.push_str("  a                        agrega el elemento a la cola\n");
+    out.push_str("  Enter                    entra a la carpeta (en archivos no hace nada)\n");
+    out.push_str("  Insert                   agrega o quita de la cola\n");
+    out.push_str("  Del                      quita de la cola (con foco en la cola)\n");
+    out.push_str("  p                        cola: alterna pendientes / procesados\n");
+    out.push_str("  F5 / c                   copia la cola (o el elemento actual)\n");
+    out.push_str("  F6 / m                   mueve la cola (o el elemento actual)\n");
+    out.push_str("  n                        crea un archivo vacío en la carpeta del panel\n");
+    out.push_str("  N / F7                   crea una carpeta\n");
+    out.push_str("  r                        renombra la entrada bajo el cursor\n");
+    out.push_str(
+        "  F8                       elimina archivos (el del panel o TODA la cola pendiente)\n",
+    );
+    out.push_str("  Ctrl-h                   muestra u oculta archivos ocultos\n");
+    out.push_str(
+        "  Esc                      sale de la búsqueda, corta el conteo, cancela la transferencia\n",
+    );
+    out.push_str("                           o sale de la cola\n");
+    out.push_str("  F10 / q                  sale\n");
+    out.push_str("  Q                        sale dejando la carpeta de la zona para cd\n");
+    out
 }
 
 #[cfg(test)]
@@ -193,28 +870,45 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn arranque(argv: &[&str]) -> RunConfig {
+        match parse(&args(argv)) {
+            Ok(Action::Run(run)) => run,
+            Ok(_) => panic!("esperaba Run"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn zona(texto: &str) -> Result<ZoneSpec, String> {
+        parse_zone_con(texto, &|_| false, &[])
+    }
+
+    fn endpoint_de(texto: &str) -> EndpointId {
+        zona(texto).unwrap().endpoint().cloned().unwrap()
+    }
+
+    // --- regresión de la TUI (mismos casos que antes) ---------------------
+
     #[test]
     fn sin_rutas_ambas_zonas_son_la_carpeta_actual() {
-        match parse(&[]).unwrap() {
-            Action::Run(config) => {
-                assert_eq!(config.left, current_dir());
-                assert_eq!(config.right, current_dir());
-                assert_eq!(config.left, config.right);
-            }
-            _ => panic!("esperaba Run"),
-        }
+        let run = arranque(&[]);
+        assert_eq!(run.app.left, current_dir());
+        assert_eq!(run.app.right, current_dir());
+        assert!(run.zones.iter().all(ZoneSpec::is_local));
+        assert!(run.warnings.is_empty());
+        assert_eq!(run.remote, RemoteConfig::default());
     }
 
     #[test]
     fn deep_limit_se_parsea_y_valida() {
-        match parse(&args(&["--deep-limit", "1234", "/tmp/a"])).unwrap() {
-            Action::Run(config) => assert_eq!(config.deep_limit, 1234),
-            _ => panic!("esperaba Run"),
-        }
-        match parse(&args(&["--deep-limit", "0"])).unwrap() {
-            Action::Run(config) => assert_eq!(config.deep_limit, 0, "0 = sin límite"),
-            _ => panic!("esperaba Run"),
-        }
+        assert_eq!(
+            arranque(&["--deep-limit", "1234", "/tmp/a"]).app.deep_limit,
+            1234
+        );
+        assert_eq!(
+            arranque(&["--deep-limit", "0"]).app.deep_limit,
+            0,
+            "0 = sin límite"
+        );
         assert_eq!(default_config().deep_limit, 200_000);
         assert!(parse(&args(&["--deep-limit"])).is_err());
         assert!(parse(&args(&["--deep-limit", "x"])).is_err());
@@ -222,47 +916,33 @@ mod tests {
 
     #[test]
     fn cwd_file_se_parsea_y_exige_ruta() {
-        match parse(&args(&["--cwd-file", "/tmp/elegido", "/tmp/a"])).unwrap() {
-            Action::Run(config) => {
-                assert_eq!(config.cwd_file, Some(PathBuf::from("/tmp/elegido")));
-                assert_eq!(config.left, PathBuf::from("/tmp/a"));
-            }
-            _ => panic!("esperaba Run"),
-        }
+        let run = arranque(&["--cwd-file", "/tmp/elegido", "/tmp/a"]);
+        assert_eq!(run.app.cwd_file, Some(PathBuf::from("/tmp/elegido")));
+        assert_eq!(run.app.left, PathBuf::from("/tmp/a"));
         assert!(parse(&args(&["--cwd-file"])).is_err());
     }
 
     #[test]
     fn dos_rutas_posicionales() {
-        match parse(&args(&["/tmp/a", "/tmp/b"])).unwrap() {
-            Action::Run(config) => {
-                assert_eq!(config.left, PathBuf::from("/tmp/a"));
-                assert_eq!(config.right, PathBuf::from("/tmp/b"));
-                assert!(!config.verify);
-                assert!(!config.show_hidden);
-            }
-            _ => panic!("esperaba Run"),
-        }
+        let run = arranque(&["/tmp/a", "/tmp/b"]);
+        assert_eq!(run.app.left, PathBuf::from("/tmp/a"));
+        assert_eq!(run.app.right, PathBuf::from("/tmp/b"));
+        assert!(!run.app.verify);
+        assert!(!run.app.show_hidden);
     }
 
     #[test]
     fn flags_conocidos() {
-        match parse(&args(&["--verify", "--hidden", "/tmp/a"])).unwrap() {
-            Action::Run(config) => {
-                assert!(config.verify);
-                assert!(config.show_hidden);
-                assert_eq!(config.left, PathBuf::from("/tmp/a"));
-            }
-            _ => panic!("esperaba Run"),
-        }
+        let run = arranque(&["--verify", "--hidden", "/tmp/a"]);
+        assert!(run.app.verify);
+        assert!(run.app.show_hidden);
+        assert_eq!(run.app.left, PathBuf::from("/tmp/a"));
     }
 
     #[test]
     fn dump_ui_con_y_sin_tamano() {
         match parse(&args(&["--dump-ui"])).unwrap() {
-            Action::Dump { width, height } => {
-                assert_eq!((width, height), DEFAULT_DUMP_SIZE);
-            }
+            Action::Dump { width, height } => assert_eq!((width, height), DEFAULT_DUMP_SIZE),
             _ => panic!("esperaba Dump"),
         }
         match parse(&args(&["--dump-ui", "80x24"])).unwrap() {
@@ -286,5 +966,409 @@ mod tests {
     fn ayuda_y_version() {
         assert!(matches!(parse(&args(&["--help"])).unwrap(), Action::Help));
         assert!(matches!(parse(&args(&["-V"])).unwrap(), Action::Version));
+    }
+
+    #[test]
+    fn la_ayuda_menciona_los_subcomandos() {
+        let texto = help_text();
+        for subcomando in SUBCOMMANDS {
+            assert!(texto.contains(subcomando), "falta {subcomando} en la ayuda");
+        }
+        assert!(texto.contains("--remote-bandwidth"));
+        assert!(texto.contains("--limit-rate"));
+        assert!(texto.contains("--bwlimit"));
+        assert!(texto.contains("4Mb/s"));
+        assert!(texto.contains("ssh://"));
+        assert!(texto.contains("file-tunnel://"));
+    }
+
+    // --- zonas ------------------------------------------------------------
+
+    #[test]
+    fn una_ruta_que_existe_es_local() {
+        let zona = parse_zone_con("/tmp/a", &|_| true, &[]).unwrap();
+        assert!(zona.is_local());
+        assert_eq!(zona.local_path(), Some(Path::new("/tmp/a")));
+        assert!(!zona.home);
+    }
+
+    #[test]
+    fn una_ruta_inexistente_sin_marcas_sigue_siendo_local() {
+        // Hoy el panel avisa si no se puede leer; el parser no cambia eso.
+        assert!(zona("/no/existe/nada").unwrap().is_local());
+    }
+
+    #[test]
+    fn endpoint_con_usuario_puerto_y_ruta() {
+        let zona = zona("calisto@h:2222:/srv/datos").unwrap();
+        assert_eq!(zona.transport, TransportHint::Ssh);
+        let endpoint = zona.endpoint().unwrap();
+        assert_eq!(endpoint.user.as_deref(), Some("calisto"));
+        assert_eq!(endpoint.port, 2222);
+        assert_eq!(
+            zona.location.remote_path().unwrap().as_path(),
+            Path::new("/srv/datos")
+        );
+        assert!(!zona.home);
+    }
+
+    #[test]
+    fn endpoint_sin_ruta_es_home_y_el_punto_final_no_cambia_la_identidad() {
+        let con_punto = endpoint_de("calisto@h.");
+        let sin_punto = endpoint_de("calisto@h");
+        assert_eq!(con_punto, sin_punto);
+        assert_eq!(sin_punto.host, "h");
+        assert_eq!(sin_punto.port, endpoint::PORT_DEFAULT);
+        let zona = zona("calisto@h").unwrap();
+        assert!(zona.home, "sin ruta el cwd es el $HOME remoto");
+        assert_eq!(zona.location.remote_path().unwrap(), &RemotePath::root());
+    }
+
+    #[test]
+    fn host_sin_puerto_ni_ruta_es_error() {
+        let error = zona("h:").unwrap_err();
+        assert!(error.contains("falta el puerto o la ruta"), "{error}");
+    }
+
+    #[test]
+    fn la_ambiguedad_local_remoto_es_error() {
+        // Existe como ruta y además parsea como endpoint: no se adivina.
+        let error = parse_zone_con("h:2222", &|_| true, &[]).unwrap_err();
+        assert!(error.contains("existe como ruta local"), "{error}");
+        // Existe y NO parsea como endpoint (puerto alfabético): es local.
+        let local = parse_zone_con("a:b", &|_| true, &[]).unwrap();
+        assert!(local.is_local());
+        // No existe y no parsea: el error del parseo remoto.
+        assert!(parse_zone_con("a:b", &|_| false, &[]).is_err());
+    }
+
+    #[test]
+    fn uris_con_percent_encoding_y_utf8() {
+        let ssh = zona("ssh://calisto@h:2222/srv/datos%20con%20espacios").unwrap();
+        assert_eq!(ssh.transport, TransportHint::Ssh);
+        assert_eq!(
+            ssh.location.remote_path().unwrap().as_path(),
+            Path::new("/srv/datos con espacios")
+        );
+
+        let utf8 = zona("ssh://h:22/a%C3%B1o").unwrap();
+        assert_eq!(
+            utf8.location.remote_path().unwrap().as_path(),
+            Path::new("/año"),
+            "%C3%B1 es la ñ en UTF-8"
+        );
+
+        let directo = zona("file-tunnel://yo@h:4096/srv/x").unwrap();
+        assert_eq!(directo.transport, TransportHint::Direct);
+        assert_eq!(directo.endpoint().unwrap().port, 4096);
+        assert!(!directo.home);
+    }
+
+    #[test]
+    fn uri_sin_puerto_es_error() {
+        let error = zona("ssh://h/srv").unwrap_err();
+        assert!(error.contains("puerto explícito"), "{error}");
+    }
+
+    #[test]
+    fn esquema_incompatible_es_error() {
+        // El 22 es SSH: un listener directo ahí no existe.
+        let error = zona("file-tunnel://h:22/srv").unwrap_err();
+        assert!(error.contains("listener"), "{error}");
+        assert!(zona("ssh://h:22/srv").is_ok());
+    }
+
+    #[test]
+    fn esquema_desconocido_es_error() {
+        let error = zona("http://h:80/x").unwrap_err();
+        assert!(error.contains("esquema desconocido"), "{error}");
+    }
+
+    #[test]
+    fn percent_encoding_invalido_es_error() {
+        assert!(zona("ssh://h:22/a%zz").is_err());
+        assert!(zona("ssh://h:22/a%2").is_err());
+    }
+
+    #[test]
+    fn saltos_globales_y_por_zona() {
+        let globales = endpoint::parse_jumps("bastion,segundo:2200").unwrap();
+        let con_global = parse_zone_con("yo@h:/x", &|_| false, &globales).unwrap();
+        assert_eq!(con_global.endpoint().unwrap().jump.len(), 2);
+        assert_eq!(con_global.endpoint().unwrap().jump[0].host, "bastion");
+
+        // El `//via=` de la zona gana sobre el global.
+        let propia = parse_zone_con("yo@h:/x//via=solo", &|_| false, &globales).unwrap();
+        assert_eq!(propia.endpoint().unwrap().jump.len(), 1);
+        assert_eq!(propia.endpoint().unwrap().jump[0].host, "solo");
+
+        // Y también funciona en una URI.
+        let uri = zona("ssh://yo@h:2222/x//via=a,b").unwrap();
+        assert_eq!(uri.endpoint().unwrap().jump.len(), 2);
+        assert_eq!(
+            uri.location.remote_path().unwrap().as_path(),
+            Path::new("/x")
+        );
+
+        assert!(parse(&args(&["--jump", "h:"])).is_err(), "salto inválido");
+    }
+
+    #[test]
+    fn ida_y_vuelta_de_la_uri_que_emite_q() {
+        for texto in [
+            "ssh://calisto@h:2222/srv/datos%20con%20espacios",
+            "ssh://h:22/a%C3%B1o",
+            "file-tunnel://yo@h:4096/srv/x",
+            "file-tunnel://yo@h:4096/",
+        ] {
+            let original = zona(texto).unwrap();
+            let emitida = original.to_uri();
+            let vuelta = zona(&emitida).unwrap_or_else(|e| panic!("{emitida}: {e}"));
+            assert_eq!(vuelta, original, "ida y vuelta de {texto} → {emitida}");
+        }
+
+        // Sin ruta escrita la URI no lleva ruta y sigue siendo `home`.
+        let home = zona("yo@h:2222").unwrap();
+        assert_eq!(home.to_uri(), "ssh://yo@h:2222");
+        assert!(zona(&home.to_uri()).unwrap().home);
+
+        // Los saltos viajan al final.
+        let con_salto = zona("ssh://yo@h:2222/x//via=a,segundo:2200").unwrap();
+        let emitida = con_salto.to_uri();
+        assert!(emitida.contains("//via=a,segundo:2200"), "{emitida}");
+        assert_eq!(zona(&emitida).unwrap(), con_salto);
+
+        // Un local se emite como ruta plana y vuelve igual.
+        let local = ZoneSpec::local("/tmp/con espacios");
+        assert_eq!(local.to_uri(), "/tmp/con espacios");
+        assert_eq!(zona(&local.to_uri()).unwrap(), local);
+    }
+
+    #[test]
+    fn la_zona_remota_no_pisa_las_rutas_de_la_tui() {
+        // El parser no inventa rutas locales para una zona remota: el `Config`
+        // queda con el cwd como marcador y la TUI abre con lo que dice `zones`.
+        let run = arranque(&["yo@h:/srv", "/tmp/b"]);
+        assert!(!run.zones[0].is_local());
+        assert!(run.zones[1].is_local());
+        // La zona remota no tiene ruta local: queda el cwd como marcador.
+        assert_eq!(run.app.left, current_dir());
+        assert_eq!(run.app.right, PathBuf::from("/tmp/b"));
+    }
+
+    // --- tasa -------------------------------------------------------------
+
+    #[test]
+    fn una_sola_bandera_de_tasa_no_avisa() {
+        let run = arranque(&["--remote-bandwidth", "4MB/s", "/tmp/a"]);
+        assert_eq!(run.remote.bandwidth, Some(Rate::parse("4MB/s").unwrap()));
+        assert!(run.warnings.is_empty());
+    }
+
+    #[test]
+    fn varias_banderas_avisan_y_gana_remote_bandwidth() {
+        let run = arranque(&[
+            "--limit-rate",
+            "1MB/s",
+            "--remote-bandwidth",
+            "3MB/s",
+            "--bwlimit",
+            "2MB/s",
+        ]);
+        assert_eq!(run.remote.bandwidth, Some(Rate::parse("3MB/s").unwrap()));
+        assert_eq!(run.warnings.len(), 1);
+        assert!(run.warnings[0].contains("--remote-bandwidth"));
+    }
+
+    #[test]
+    fn solo_alias_gana_el_primero_de_la_linea() {
+        let run = arranque(&["--bwlimit", "2MB/s", "--limit-rate", "1MB/s"]);
+        assert_eq!(run.remote.bandwidth, Some(Rate::parse("2MB/s").unwrap()));
+        assert_eq!(run.warnings.len(), 1);
+        assert!(run.warnings[0].contains("--bwlimit"));
+    }
+
+    #[test]
+    fn una_tasa_invalida_falla_con_el_mensaje_de_la_forma() {
+        let error = parse(&args(&["--remote-bandwidth", "4M"])).unwrap_err();
+        assert!(error.contains("4MB/s"), "{error}");
+        assert!(error.contains("4Mb/s"), "{error}");
+        assert!(parse(&args(&["--bwlimit", "4M"])).is_err());
+    }
+
+    // --- flags nuevos -----------------------------------------------------
+
+    #[test]
+    fn duraciones() {
+        let run = arranque(&[
+            "--direct-timeout",
+            "5s",
+            "--idle-timeout",
+            "30m",
+            "--session-lifetime",
+            "2h",
+            "--part-ttl",
+            "7d",
+        ]);
+        assert_eq!(run.remote.direct_timeout, Duration::from_secs(5));
+        assert_eq!(run.remote.idle_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(
+            run.remote.session_lifetime,
+            Some(Duration::from_secs(2 * 3600))
+        );
+        assert_eq!(run.remote.part_ttl, Duration::from_secs(7 * 24 * 3600));
+
+        // 0 = sin límite donde aplique.
+        let run = arranque(&["--idle-timeout", "0", "--session-lifetime", "0"]);
+        assert_eq!(run.remote.idle_timeout, Duration::ZERO);
+        assert_eq!(run.remote.session_lifetime, None);
+
+        assert!(
+            parse(&args(&["--idle-timeout", "30"])).is_err(),
+            "sin unidad"
+        );
+        assert!(parse(&args(&["--idle-timeout", "30x"])).is_err());
+        assert!(parse(&args(&["--part-ttl"])).is_err());
+    }
+
+    #[test]
+    fn no_sparse_es_un_flag_global() {
+        let run = arranque(&["--no-sparse", "/tmp/a"]);
+        assert!(run.app.no_sparse);
+        assert!(!arranque(&["/tmp/a"]).app.no_sparse, "por defecto sparse");
+        assert!(parse(&args(&["--no-sparse"])).is_ok());
+        assert!(parse(&args(&["--sparse"])).is_err(), "no existe el opuesto");
+    }
+
+    #[test]
+    fn compress_max_level_y_bind() {
+        assert_eq!(
+            arranque(&["--compress-max-level", "0"])
+                .remote
+                .compress_max_level,
+            Some(0)
+        );
+        assert_eq!(
+            arranque(&["--compress-max-level", "9"])
+                .remote
+                .compress_max_level,
+            Some(9)
+        );
+        assert!(parse(&args(&["--compress-max-level", "10"])).is_err());
+        assert!(parse(&args(&["--compress-max-level", "-1"])).is_err());
+
+        let run = arranque(&["--bind", "127.0.0.1:4096"]);
+        assert_eq!(
+            run.remote.bind,
+            Some("127.0.0.1:4096".parse::<SocketAddr>().unwrap())
+        );
+        assert!(parse(&args(&["--bind", "localhost"])).is_err());
+        let run = arranque(&["--no-deploy", "--log-file", "/tmp/ft.log"]);
+        assert!(run.remote.no_deploy);
+        assert_eq!(run.remote.log_file, Some(PathBuf::from("/tmp/ft.log")));
+    }
+
+    // --- subcomandos ------------------------------------------------------
+
+    #[test]
+    fn serve_exige_exactamente_un_frente() {
+        match parse(&args(&["serve", "--stdio"])).unwrap() {
+            Action::Serve(config) => {
+                assert!(config.stdio);
+                assert_eq!(config.listen, None);
+            }
+            _ => panic!("esperaba Serve"),
+        }
+        match parse(&args(&["serve", "--listen", "127.0.0.1:0"])).unwrap() {
+            Action::Serve(config) => {
+                assert!(!config.stdio);
+                assert_eq!(
+                    config.listen,
+                    Some("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                );
+            }
+            _ => panic!("esperaba Serve"),
+        }
+        match parse(&args(&[
+            "serve",
+            "--both",
+            "--listen",
+            "0.0.0.0:4096",
+            "--bind",
+            "127.0.0.1:5000",
+        ]))
+        .unwrap()
+        {
+            Action::Serve(config) => {
+                assert!(config.stdio);
+                // `--bind` es alias: manda el último (ADR-0016).
+                assert_eq!(config.listen, Some("127.0.0.1:5000".parse().unwrap()));
+            }
+            _ => panic!("esperaba Serve"),
+        }
+    }
+
+    #[test]
+    fn serve_acepta_el_techo_de_compresion() {
+        // El cliente lo pasa al lanzar `serve --stdio` (H04-03) para que lo que
+        // el servidor manda respete `--compress-max-level`.
+        match parse(&args(&["serve", "--stdio", "--compress-max-level", "0"])).unwrap() {
+            Action::Serve(config) => assert_eq!(config.compress_max_level, 0),
+            _ => panic!("esperaba Serve"),
+        }
+        match parse(&args(&["serve", "--stdio", "--compress-max-level", "9"])).unwrap() {
+            Action::Serve(config) => assert_eq!(config.compress_max_level, 9),
+            _ => panic!("esperaba Serve"),
+        }
+        // Sin el flag manda el default del perfil.
+        match parse(&args(&["serve", "--stdio"])).unwrap() {
+            Action::Serve(config) => {
+                assert_eq!(
+                    config.compress_max_level,
+                    crate::remote::server::DEFAULT_COMPRESS
+                )
+            }
+            _ => panic!("esperaba Serve"),
+        }
+        // Fuera de rango es error, como en la TUI.
+        assert!(parse(&args(&["serve", "--stdio", "--compress-max-level", "10"])).is_err());
+    }
+
+    #[test]
+    fn serve_con_combinaciones_invalidas() {
+        assert!(parse(&args(&["serve"])).is_err(), "sin frente");
+        assert!(
+            parse(&args(&["serve", "--both"])).is_err(),
+            "both sin listen"
+        );
+        assert!(
+            parse(&args(&["serve", "--stdio", "--listen", "127.0.0.1:0"])).is_err(),
+            "los dos frentes sin --both"
+        );
+        assert!(parse(&args(&["serve", "--listen", "localhost"])).is_err());
+        assert!(
+            parse(&args(&["serve", "--verify"])).is_err(),
+            "flag de la TUI"
+        );
+        assert!(parse(&args(&["serve", "--listen"])).is_err());
+    }
+
+    #[test]
+    fn probe_y_exec() {
+        match parse(&args(&["probe", "--json"])).unwrap() {
+            Action::Probe { json } => assert!(json),
+            _ => panic!("esperaba Probe"),
+        }
+        assert!(matches!(
+            parse(&args(&["probe"])).unwrap(),
+            Action::Probe { json: false }
+        ));
+        assert!(parse(&args(&["probe", "--turbo"])).is_err());
+
+        match parse(&args(&["exec", "--", "read", "1", "4096"])).unwrap() {
+            Action::Exec { args: op } => assert_eq!(op, vec!["read", "1", "4096"]),
+            _ => panic!("esperaba Exec"),
+        }
+        assert!(parse(&args(&["exec", "read"])).is_err());
     }
 }

@@ -24,13 +24,50 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{create_temp, Format, CANCELLED};
 use crate::fs as vfs;
+use crate::fs::EntryKind;
+use crate::remote::backend::FsBackend;
+use crate::remote::location::Location;
+use crate::remote::protocol::instante_de;
 
 const BUFFER: usize = 1024 * 1024;
 const EMIT_BYTES: u64 = 1024 * 1024;
 const EMIT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Dónde deja el archivo la compresión.
+///
+/// `Remote` se arma escribiendo el paquete en un temporal **local** y subiéndolo
+/// con el `WriteSink` del backend: así el mismo código sirve para tar (escritura
+/// secuencial) y zip (necesita `Seek`), que un stream remoto no ofrece.
+pub enum Destination {
+    /// Ruta local final (`.ftpart` + `rename`, como siempre).
+    Local(PathBuf),
+    /// Endpoint remoto: el paquete se sube y el temporal local se borra.
+    Remote(RemoteUpload),
+}
+
+pub struct RemoteUpload {
+    pub backend: Arc<dyn FsBackend>,
+    pub target: Location,
+}
+
+/// Un origen de la compresión.
+pub enum Source {
+    /// Archivo o carpeta local: se lee directo.
+    Local(PathBuf),
+    /// Archivo o carpeta de un endpoint: se **descarga** a un temporal local
+    /// antes de empaquetar, para que el escritor de tar/zip siga siendo el
+    /// mismo (y zip conserve su `Seek`).
+    Remote(RemoteSource),
+}
+
+pub struct RemoteSource {
+    pub backend: Arc<dyn FsBackend>,
+    pub location: Location,
+}
+
 pub struct Job {
-    pub sources: Vec<PathBuf>,
-    pub output: PathBuf,
+    pub sources: Vec<Source>,
+    pub destination: Destination,
     pub format: Format,
     pub level: i32,
 }
@@ -97,8 +134,21 @@ pub fn spawn(job: Job) -> Handle {
 }
 
 fn run(job: Job, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
-    let (total_bytes, files) = job
-        .sources
+    // Los orígenes remotos se descargan primero a un temporal local: el
+    // empaquetado no distingue de dónde vienen y zip sigue teniendo `Seek`.
+    let (staging, locales) = match stage_sources(&job.sources, &cancel) {
+        Ok(par) => par,
+        Err(error) => {
+            let cancelled = cancel.load(Ordering::SeqCst);
+            let _ = tx.send(Event::Finished {
+                result: Err(error),
+                cancelled,
+            });
+            return;
+        }
+    };
+
+    let (total_bytes, files) = locales
         .iter()
         .fold((0u64, 0usize), |(bytes, count), source| {
             let (source_bytes, source_files) = vfs::measure(source);
@@ -106,14 +156,27 @@ fn run(job: Job, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
         });
     let _ = tx.send(Event::Started { total_bytes, files });
 
-    match build(
-        &job.sources,
-        &job.output,
-        job.format,
-        job.level,
-        &tx,
-        &cancel,
-    ) {
+    // Para un destino remoto se escribe en un temporal local y recién después
+    // se sube; el temporal nunca sobrevive a la operación.
+    let (output, remoto) = match &job.destination {
+        Destination::Local(path) => (path.clone(), None),
+        Destination::Remote(upload) => (upload_temp(), Some(upload)),
+    };
+    let resultado =
+        build(&locales, &output, job.format, job.level, &tx, &cancel).and_then(|summary| {
+            match remoto {
+                None => Ok(summary),
+                Some(upload) => upload_archive(upload, &output, &cancel).map(|()| summary),
+            }
+        });
+    if remoto.is_some() {
+        let _ = fs::remove_file(&output);
+    }
+    if let Some(dir) = staging {
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    match resultado {
         Ok(summary) => {
             let _ = tx.send(Event::Finished {
                 result: Ok(summary),
@@ -128,6 +191,287 @@ fn run(job: Job, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
             });
         }
     }
+}
+
+/// Descarga los orígenes remotos a un temporal local y devuelve las rutas
+/// locales a empaquetar (los locales pasan tal cual).
+///
+/// Cada remoto va a `<stage>/<índice>/<nombre>`: así dos orígenes con el mismo
+/// nombre no se pisan al bajar, y `unique_top_name` los sigue viendo con su
+/// nombre real.
+fn stage_sources(
+    sources: &[Source],
+    cancel: &AtomicBool,
+) -> Result<(Option<PathBuf>, Vec<PathBuf>), String> {
+    let hay_remotos = sources
+        .iter()
+        .any(|source| matches!(source, Source::Remote(_)));
+    let staging = if hay_remotos {
+        let dir = staging_temp();
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("no se pudo crear el temporal de descarga: {error}"))?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut locales = Vec::with_capacity(sources.len());
+    let preparado = (|| {
+        for (index, source) in sources.iter().enumerate() {
+            match source {
+                Source::Local(path) => locales.push(path.clone()),
+                Source::Remote(remote) => {
+                    let Some(dir) = &staging else {
+                        continue;
+                    };
+                    let nombre = remote
+                        .location
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| format!("origen-{index}"));
+                    let destino = dir.join(index.to_string()).join(nombre);
+                    stage_remote(remote.backend.as_ref(), &remote.location, &destino, cancel)?;
+                    locales.push(destino);
+                }
+            }
+        }
+        Ok(())
+    })();
+    match preparado {
+        Ok(()) => Ok((staging, locales)),
+        Err(error) => {
+            // Una descarga fallida no deja basura en el temporal.
+            if let Some(dir) = &staging {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn stage_remote(
+    backend: &dyn FsBackend,
+    location: &Location,
+    target: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let meta = backend
+        .stat(location)
+        .map_err(|error| format!("no se pudo consultar {location}: {error}"))?;
+    let mtime = instante_de(meta.mtime);
+    match meta.kind {
+        EntryKind::Dir => stage_dir(backend, location, target, meta.mode, mtime, cancel),
+        EntryKind::Symlink => stage_symlink(backend, location, target, mtime),
+        EntryKind::File => stage_file(backend, location, target, meta.mode, mtime, cancel),
+        // Filas sintéticas o archivos especiales: se omiten, como en local.
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_dir(
+    backend: &dyn FsBackend,
+    location: &Location,
+    target: &Path,
+    mode: Option<u32>,
+    mtime: Option<SystemTime>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    fs::create_dir_all(target)
+        .map_err(|error| format!("no se pudo crear {}: {error}", target.display()))?;
+    let entradas = backend
+        .list(location, true)
+        .map_err(|error| format!("no se pudo listar {location}: {error}"))?;
+    for entrada in entradas {
+        let destino = target.join(&entrada.name);
+        match entrada.kind {
+            EntryKind::Dir => {
+                stage_dir(
+                    backend,
+                    &entrada.path,
+                    &destino,
+                    entrada.mode,
+                    entrada.mtime,
+                    cancel,
+                )?;
+            }
+            EntryKind::Symlink => stage_symlink(backend, &entrada.path, &destino, entrada.mtime)?,
+            EntryKind::File => stage_file(
+                backend,
+                &entrada.path,
+                &destino,
+                entrada.mode,
+                entrada.mtime,
+                cancel,
+            )?,
+            _ => {}
+        }
+    }
+    // Permisos y fecha al final: crear los hijos mueve el mtime de la carpeta.
+    apply_mode(target, mode)?;
+    apply_mtime(target, mtime, true)?;
+    Ok(())
+}
+
+fn stage_symlink(
+    backend: &dyn FsBackend,
+    location: &Location,
+    target: &Path,
+    mtime: Option<SystemTime>,
+) -> Result<(), String> {
+    let destino = backend
+        .read_link(location)
+        .map_err(|error| format!("no se pudo leer el enlace {location}: {error}"))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("no se pudo crear {}: {error}", parent.display()))?;
+    }
+    std::os::unix::fs::symlink(&destino, target)
+        .map_err(|error| format!("no se pudo recrear el enlace {}: {error}", target.display()))?;
+    apply_mtime(target, mtime, false)?;
+    Ok(())
+}
+
+fn stage_file(
+    backend: &dyn FsBackend,
+    location: &Location,
+    target: &Path,
+    mode: Option<u32>,
+    mtime: Option<SystemTime>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("no se pudo crear {}: {error}", parent.display()))?;
+    }
+    let mut lector = backend
+        .open_read(location)
+        .map_err(|error| format!("no se pudo abrir {location}: {error}"))?;
+    let mut salida = fs::File::create(target)
+        .map_err(|error| format!("no se pudo crear {}: {error}", target.display()))?;
+    let mut buffer = vec![0u8; BUFFER];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
+        match lector.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(leido) => salida
+                .write_all(&buffer[..leido])
+                .map_err(|error| format!("no se pudo escribir {}: {error}", target.display()))?,
+            Err(error) => return Err(format!("no se pudo leer {location}: {error}")),
+        }
+    }
+    salida
+        .flush()
+        .map_err(|error| format!("no se pudo escribir {}: {error}", target.display()))?;
+    drop(salida);
+    apply_mode(target, mode)?;
+    apply_mtime(target, mtime, true)?;
+    Ok(())
+}
+
+fn apply_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|error| {
+        format!(
+            "no se pudieron fijar los permisos de {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn apply_mtime(path: &Path, mtime: Option<SystemTime>, follow: bool) -> Result<(), String> {
+    let Some(mtime) = mtime else {
+        return Ok(());
+    };
+    vfs::time::set_mtime(path, mtime, follow)
+        .map_err(|error| format!("no se pudo fijar la fecha de {}: {error}", path.display()))
+}
+
+/// Ruta única en el temporal del sistema con un prefijo propio.
+fn temp_unique(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|lapso| lapso.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        ".file_tunnel-{prefix}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+fn staging_temp() -> PathBuf {
+    temp_unique("stage")
+}
+
+/// Ruta única en el temporal del sistema para el paquete que se va a subir.
+fn upload_temp() -> PathBuf {
+    temp_unique("upload")
+}
+
+/// Sube el paquete local a `upload.target`: escribe un temporal remoto, lo
+/// cierra con `finish` y lo renombra. Un fallo borra el temporal remoto y no
+/// toca el destino.
+fn upload_archive(upload: &RemoteUpload, local: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let part = remote_part(&upload.target)?;
+    let mut entrada =
+        File::open(local).map_err(|err| format!("no se pudo abrir {}: {err}", local.display()))?;
+    let mut sink = upload
+        .backend
+        .open_write(&part, 0)
+        .map_err(|error| format!("no se pudo abrir el destino remoto: {error}"))?;
+    // El paquete ya viene comprimido: el enlace no tiene que recomprimirlo.
+    sink.set_already_compressed(true);
+
+    let mut buffer = vec![0u8; BUFFER];
+    let copia = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(CANCELLED.to_string());
+        }
+        match entrada.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(leido) => {
+                if let Err(error) = sink.write_all(&buffer[..leido]) {
+                    break Err(format!("no se pudo escribir el archivo remoto: {error}"));
+                }
+            }
+            Err(error) => break Err(format!("no se pudo leer el temporal: {error}")),
+        }
+    };
+    if let Err(error) = copia {
+        drop(sink);
+        let _ = upload.backend.remove(&part, false);
+        return Err(error);
+    }
+    if let Err(error) = sink.finish() {
+        let _ = upload.backend.remove(&part, false);
+        return Err(format!("no se pudo cerrar el destino remoto: {error}"));
+    }
+    if let Err(error) = upload.backend.rename(&part, &upload.target) {
+        let _ = upload.backend.remove(&part, false);
+        return Err(format!("no se pudo renombrar el destino remoto: {error}"));
+    }
+    Ok(())
+}
+
+/// Temporal remoto junto al destino (`.nombre.ftpart.<pid>`).
+fn remote_part(target: &Location) -> Result<Location, String> {
+    let nombre = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("destino sin nombre: {target}"))?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("destino sin carpeta: {target}"))?;
+    let part = format!(".{nombre}.ftpart.{}", std::process::id());
+    parent
+        .join(part)
+        .ok_or_else(|| format!("nombre de temporal inválido: {nombre}"))
 }
 
 fn build(
@@ -606,9 +950,205 @@ impl<R: Read> Read for ProgressReader<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::Entry;
+    use crate::remote::backend::FsError;
+    use crate::remote::endpoint::EndpointId;
+    use crate::remote::location::{Location, RemotePath};
+    use crate::remote::protocol::EntryMeta;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
     fn collect(handle: Handle) -> Vec<Event> {
         handle.rx.iter().collect()
+    }
+
+    /// Backend remoto mínimo en memoria: árbol de carpetas, archivos y enlaces.
+    /// Alcanza para probar la descarga de orígenes y la subida del paquete.
+    #[derive(Clone, Debug)]
+    enum Nodo {
+        Dir { mode: u32 },
+        File { bytes: Arc<Vec<u8>>, mode: u32 },
+        Link { target: PathBuf },
+    }
+
+    type Arbol = Arc<Mutex<HashMap<PathBuf, Nodo>>>;
+
+    struct RemotoEnMemoria {
+        endpoint: EndpointId,
+        arbol: Arbol,
+    }
+
+    impl RemotoEnMemoria {
+        fn meta(&self, ruta: &Path, nodo: &Nodo) -> EntryMeta {
+            let name = ruta
+                .file_name()
+                .map(|nombre| nombre.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match nodo {
+                Nodo::Dir { mode } => EntryMeta {
+                    name,
+                    kind: EntryKind::Dir,
+                    size: None,
+                    mtime: None,
+                    mode: Some(*mode),
+                    owner: None,
+                    group: None,
+                    link_target: None,
+                    hint: None,
+                },
+                Nodo::File { bytes, mode } => EntryMeta {
+                    name,
+                    kind: EntryKind::File,
+                    size: Some(bytes.len() as u64),
+                    mtime: None,
+                    mode: Some(*mode),
+                    owner: None,
+                    group: None,
+                    link_target: None,
+                    hint: None,
+                },
+                Nodo::Link { target } => EntryMeta {
+                    name,
+                    kind: EntryKind::Symlink,
+                    size: None,
+                    mtime: None,
+                    mode: Some(0o777),
+                    owner: None,
+                    group: None,
+                    link_target: Some(target.clone()),
+                    hint: None,
+                },
+            }
+        }
+    }
+
+    struct SinkEnMemoria {
+        destino: PathBuf,
+        arbol: Arbol,
+        buffer: Vec<u8>,
+    }
+
+    impl Write for SinkEnMemoria {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buffer.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::remote::backend::WriteSink for SinkEnMemoria {
+        fn finish(self: Box<Self>) -> Result<(), FsError> {
+            self.arbol.lock().unwrap().insert(
+                self.destino,
+                Nodo::File {
+                    bytes: Arc::new(self.buffer),
+                    mode: 0o644,
+                },
+            );
+            Ok(())
+        }
+    }
+
+    impl FsBackend for RemotoEnMemoria {
+        fn stat(&self, path: &Location) -> Result<EntryMeta, FsError> {
+            let ruta = path.remote_path().unwrap().as_path().to_path_buf();
+            let arbol = self.arbol.lock().unwrap();
+            let nodo = arbol.get(&ruta).ok_or(FsError::NotFound)?;
+            Ok(self.meta(&ruta, nodo))
+        }
+
+        fn list(&self, dir: &Location, _hidden: bool) -> Result<Vec<Entry>, FsError> {
+            let base = dir.remote_path().unwrap().as_path().to_path_buf();
+            let arbol = self.arbol.lock().unwrap();
+            if !matches!(arbol.get(&base), Some(Nodo::Dir { .. })) {
+                return Err(FsError::NotFound);
+            }
+            let mut entradas = Vec::new();
+            for (ruta, nodo) in arbol.iter() {
+                if ruta.parent() != Some(base.as_path()) {
+                    continue;
+                }
+                let meta = self.meta(ruta, nodo);
+                entradas.push(Entry {
+                    name: meta.name.clone(),
+                    path: Location::remote(
+                        self.endpoint.clone(),
+                        RemotePath::new(ruta.clone()).unwrap(),
+                    ),
+                    kind: meta.kind,
+                    size: meta.size,
+                    mtime: instante_de(meta.mtime),
+                    modified: None,
+                    modified_full: None,
+                    mode: meta.mode,
+                    permissions: None,
+                    owner: None,
+                    group: None,
+                    link_target: meta.link_target.map(|t| t.display().to_string()),
+                    hint: None,
+                });
+            }
+            Ok(entradas)
+        }
+
+        fn read_link(&self, path: &Location) -> Result<PathBuf, FsError> {
+            let ruta = path.remote_path().unwrap().as_path().to_path_buf();
+            let arbol = self.arbol.lock().unwrap();
+            match arbol.get(&ruta) {
+                Some(Nodo::Link { target }) => Ok(target.clone()),
+                Some(_) => Err(FsError::Unsupported("no es un enlace")),
+                None => Err(FsError::NotFound),
+            }
+        }
+
+        fn open_read(&self, path: &Location) -> Result<Box<dyn Read + Send>, FsError> {
+            let ruta = path.remote_path().unwrap().as_path().to_path_buf();
+            let arbol = self.arbol.lock().unwrap();
+            match arbol.get(&ruta) {
+                Some(Nodo::File { bytes, .. }) => {
+                    Ok(Box::new(io::Cursor::new(bytes.as_ref().clone())))
+                }
+                Some(_) => Err(FsError::Unsupported("no es un archivo")),
+                None => Err(FsError::NotFound),
+            }
+        }
+
+        fn open_write(
+            &self,
+            path: &Location,
+            _offset: u64,
+        ) -> Result<Box<dyn crate::remote::backend::WriteSink>, FsError> {
+            Ok(Box::new(SinkEnMemoria {
+                destino: path.remote_path().unwrap().as_path().to_path_buf(),
+                arbol: Arc::clone(&self.arbol),
+                buffer: Vec::new(),
+            }))
+        }
+
+        fn rename(&self, from: &Location, to: &Location) -> Result<(), FsError> {
+            let origen = from.remote_path().unwrap().as_path().to_path_buf();
+            let destino = to.remote_path().unwrap().as_path().to_path_buf();
+            let mut arbol = self.arbol.lock().unwrap();
+            match arbol.remove(&origen) {
+                Some(nodo) => {
+                    arbol.insert(destino, nodo);
+                    Ok(())
+                }
+                None => Err(FsError::NotFound),
+            }
+        }
+
+        fn remove(&self, path: &Location, recursive: bool) -> Result<(), FsError> {
+            let clave = path.remote_path().unwrap().as_path().to_path_buf();
+            let mut arbol = self.arbol.lock().unwrap();
+            arbol.remove(&clave);
+            if recursive {
+                arbol.retain(|ruta, _| !ruta.starts_with(&clave));
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -635,8 +1175,12 @@ mod tests {
 
         let output = dir.path().join("paquete.tar.zst");
         let events = collect(spawn(Job {
-            sources: vec![file, sub, dir.path().join("enlace")],
-            output: output.clone(),
+            sources: vec![
+                Source::Local(file),
+                Source::Local(sub),
+                Source::Local(dir.path().join("enlace")),
+            ],
+            destination: Destination::Local(output.clone()),
             format: Format::Zstd,
             level: Format::Zstd.default_level(),
         }));
@@ -682,8 +1226,8 @@ mod tests {
 
         let output = dir.path().join("paquete.tar.gz");
         let events = collect(spawn(Job {
-            sources: vec![source],
-            output: output.clone(),
+            sources: vec![Source::Local(source)],
+            destination: Destination::Local(output.clone()),
             format: Format::Gzip,
             level: Format::Gzip.default_level(),
         }));
@@ -724,8 +1268,12 @@ mod tests {
 
         let output = dir.path().join("paquete.zip");
         let events = collect(spawn(Job {
-            sources: vec![file, sub, dir.path().join("enlace")],
-            output: output.clone(),
+            sources: vec![
+                Source::Local(file),
+                Source::Local(sub),
+                Source::Local(dir.path().join("enlace")),
+            ],
+            destination: Destination::Local(output.clone()),
             format: Format::Zip,
             level: 6,
         }));
@@ -777,8 +1325,11 @@ mod tests {
 
         let output = dir.path().join("paquete.tar.zst");
         let events = collect(spawn(Job {
-            sources: vec![uno.join("nota.txt"), dos.join("nota.txt")],
-            output,
+            sources: vec![
+                Source::Local(uno.join("nota.txt")),
+                Source::Local(dos.join("nota.txt")),
+            ],
+            destination: Destination::Local(output),
             format: Format::Zstd,
             level: Format::Zstd.default_level(),
         }));
@@ -813,5 +1364,179 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("ftpart"))
             .collect();
         assert!(temporales.is_empty());
+    }
+
+    #[test]
+    fn comprime_a_un_destino_remoto() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("uno.txt");
+        std::fs::write(&file, b"contenido remoto").unwrap();
+
+        let arbol: Arbol = Arc::new(Mutex::new(HashMap::new()));
+        let endpoint = EndpointId::parse("host").unwrap();
+        let backend: Arc<dyn FsBackend> = Arc::new(RemotoEnMemoria {
+            endpoint: endpoint.clone(),
+            arbol: Arc::clone(&arbol),
+        });
+        let target = Location::remote(
+            endpoint,
+            RemotePath::new("/destino/paquete.tar.zst").unwrap(),
+        );
+        let eventos = collect(spawn(Job {
+            sources: vec![Source::Local(file)],
+            destination: Destination::Remote(RemoteUpload {
+                backend,
+                target: target.clone(),
+            }),
+            format: Format::Zstd,
+            level: Format::Zstd.default_level(),
+        }));
+
+        let summary = eventos
+            .iter()
+            .find_map(|event| match event {
+                Event::Finished {
+                    result: Ok(summary),
+                    cancelled: false,
+                } => Some(summary),
+                _ => None,
+            })
+            .expect("la compresión remota falló");
+        assert_eq!(summary.files, 1);
+        assert!(summary.bytes_out > 0);
+
+        // Sólo queda el destino final: el `.ftpart` se renombró.
+        let guardados = arbol.lock().unwrap();
+        assert_eq!(guardados.len(), 1);
+        let bytes = archivo_de(&guardados, "/destino/paquete.tar.zst");
+
+        let reader = zstd::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut archive = tar::Archive::new(reader);
+        let mut nombres = Vec::new();
+        for entry in archive.entries().unwrap() {
+            nombres.push(entry.unwrap().path().unwrap().display().to_string());
+        }
+        assert!(nombres.contains(&"uno.txt".to_string()));
+    }
+
+    /// Arma un árbol remoto de prueba: una carpeta con archivo, subcarpeta y
+    /// un enlace.
+    fn arbol_de_prueba() -> (Arbol, EndpointId) {
+        let arbol: Arbol = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut nodos = arbol.lock().unwrap();
+            nodos.insert(PathBuf::from("/origen"), Nodo::Dir { mode: 0o755 });
+            nodos.insert(
+                PathBuf::from("/origen/uno.txt"),
+                Nodo::File {
+                    bytes: Arc::new(b"contenido remoto".to_vec()),
+                    mode: 0o644,
+                },
+            );
+            nodos.insert(PathBuf::from("/origen/sub"), Nodo::Dir { mode: 0o755 });
+            nodos.insert(
+                PathBuf::from("/origen/sub/dos.txt"),
+                Nodo::File {
+                    bytes: Arc::new(b"dos".to_vec()),
+                    mode: 0o644,
+                },
+            );
+            nodos.insert(
+                PathBuf::from("/origen/enlace"),
+                Nodo::Link {
+                    target: PathBuf::from("uno.txt"),
+                },
+            );
+        }
+        (arbol, EndpointId::parse("host").unwrap())
+    }
+
+    fn archivo_de(arbol: &HashMap<PathBuf, Nodo>, ruta: &str) -> Vec<u8> {
+        match arbol.get(Path::new(ruta)) {
+            Some(Nodo::File { bytes, .. }) => bytes.as_ref().clone(),
+            otro => panic!("{ruta} no es un archivo: {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn comprime_origen_remoto_a_destino_remoto() {
+        let (arbol, endpoint) = arbol_de_prueba();
+        let backend: Arc<dyn FsBackend> = Arc::new(RemotoEnMemoria {
+            endpoint: endpoint.clone(),
+            arbol: Arc::clone(&arbol),
+        });
+        let origen = Location::remote(endpoint.clone(), RemotePath::new("/origen").unwrap());
+        let destino = Location::remote(
+            endpoint,
+            RemotePath::new("/backup/paquete.tar.zst").unwrap(),
+        );
+
+        let eventos = collect(spawn(Job {
+            sources: vec![Source::Remote(RemoteSource {
+                backend: Arc::clone(&backend),
+                location: origen,
+            })],
+            destination: Destination::Remote(RemoteUpload {
+                backend,
+                target: destino,
+            }),
+            format: Format::Zstd,
+            level: Format::Zstd.default_level(),
+        }));
+
+        let summary = eventos
+            .iter()
+            .find_map(|event| match event {
+                Event::Finished {
+                    result: Ok(summary),
+                    cancelled: false,
+                } => Some(summary),
+                _ => None,
+            })
+            .expect("la compresión remoto→remoto falló");
+        // Dos archivos + el enlace.
+        assert_eq!(summary.files, 3);
+
+        let guardados = arbol.lock().unwrap();
+        assert!(
+            !guardados
+                .keys()
+                .any(|ruta| ruta.to_string_lossy().contains("ftpart")),
+            "quedó un temporal remoto"
+        );
+        let bytes = archivo_de(&guardados, "/backup/paquete.tar.zst");
+
+        let reader = zstd::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut archive = tar::Archive::new(reader);
+        let mut contenido = HashMap::new();
+        let mut enlace = None;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let nombre = entry.path().unwrap().display().to_string();
+            if entry.header().entry_type().is_symlink() {
+                enlace = entry
+                    .link_name()
+                    .unwrap()
+                    .map(|target| (nombre, target.display().to_string()));
+                continue;
+            }
+            if entry.header().entry_type().is_file() {
+                let mut texto = String::new();
+                entry.read_to_string(&mut texto).unwrap();
+                contenido.insert(nombre, texto);
+            }
+        }
+        assert_eq!(
+            contenido.get("origen/uno.txt").map(String::as_str),
+            Some("contenido remoto")
+        );
+        assert_eq!(
+            contenido.get("origen/sub/dos.txt").map(String::as_str),
+            Some("dos")
+        );
+        assert_eq!(
+            enlace,
+            Some(("origen/enlace".to_string(), "uno.txt".to_string()))
+        );
     }
 }

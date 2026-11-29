@@ -461,6 +461,7 @@ Arquitectura → Planificación → Tareas.
 - Container runs as root. `xdg-open` is stubbed with a no-op script.
 - Network diagnostic tools are available inside the container (nmap, tcpdump, tshark, iperf, etc.).
 - `zstd` está en la imagen (apt) para comprimir/descomprimir a mano y para `tar --zstd`.
+- El cliente `sqlite3` está en la imagen (apt, 3.46) para consultar bases SQLite sin escribir un script de Python: `sqlite3 -readonly -header -column archivo.db "select ..."`, `.tables`, `.schema` y `.mode json`. Para una base **viva** (sobre todo `<proyecto>/.opencode/data/opencode.db`, en uso por la sesión) usar siempre `-readonly` o `file:archivo.db?mode=ro`; nada de `UPDATE`/`INSERT`/`VACUUM` sobre ella.
 - `ffmpeg`/`ffprobe` 7.1.5 están en la imagen (apt) para armar y convertir video/audio. El `recordVideo`
   de Playwright **no** los usa: requiere su build interno, que la imagen también instala
   (`playwright install ffmpeg`, 2,2 MB en `~/.cache/ms-playwright/ffmpeg-*`). Lo que **nunca** se

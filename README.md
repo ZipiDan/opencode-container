@@ -80,7 +80,10 @@ tal como estaba.
 
 Además: `git`, `ssh` y `gpg`; `curl`, `wget` y `jq` para APIs; `iptables` y Ansible
 para automatización y configuración remota; y una caja de redes con `ping`,
-`traceroute`, `mtr`, `dig`, `ss`, `nmap`, `tcpdump` y `tshark`.
+`traceroute`, `mtr`, `dig`, `ss`, `nmap`, `tcpdump` y `tshark`. Y `sqlite3` (3.46)
+para consultar bases SQLite directo desde la terminal, sin escribir un script de
+Python: `sqlite3 -readonly -header -column datos.db "select * from tabla"`, con
+`.mode json` cuando se necesita JSON.
 
 ## Agentes que te acompañan
 

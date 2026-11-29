@@ -23,9 +23,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if let Some(run) = &app.transfer {
+        // `resume: N%` mientras el elemento se reanuda (se limpia al primer
+        // byte nuevo, ver `App::resume`).
+        let etiqueta = match app.resume {
+            Some((desde, total)) if total > 0 => format!(
+                "{}  · resume: {}%",
+                status_text(run),
+                (desde.saturating_mul(100) / total).min(100)
+            ),
+            _ => status_text(run),
+        };
         let gauge = Gauge::default()
             .ratio(run.ratio())
-            .label(Span::raw(status_text(run)))
+            .label(Span::raw(etiqueta))
             .gauge_style(Style::default().fg(Color::Green))
             .use_unicode(true);
         frame.render_widget(gauge, inner);
@@ -147,20 +157,21 @@ fn idle_text(app: &App) -> String {
 mod tests {
     use super::*;
     use crate::transfer::{self, Action, Mode};
-    use std::path::PathBuf;
 
     #[test]
     fn el_texto_incluye_porcentaje_velocidad_y_eta() {
-        let jobs = vec![transfer::Job {
-            index: 0,
-            source: PathBuf::from("/a"),
-            target: PathBuf::from("/b"),
-            mode: Mode::Copy,
-            action: Action::Overwrite,
-            size: 0,
-            files: 0,
-        }];
-        let handle = transfer::spawn(jobs, false);
+        // `Job::local` arma el trabajo con `Location` y backends locales: es el
+        // único cambio que trajo H04-01 a este fixture (el dibujo no cambia).
+        let jobs = vec![transfer::Job::local(
+            0,
+            "/a",
+            "/b",
+            Mode::Copy,
+            Action::Overwrite,
+            0,
+            0,
+        )];
+        let handle = transfer::spawn(jobs, transfer::Ajustes::default());
         let mut run = TransferRun::new(handle, Mode::Copy, 1_200_000_000, 12, vec![1_200_000_000]);
         run.done_bytes = 512_400_000;
         run.speed.bps = 118_000_000.0;

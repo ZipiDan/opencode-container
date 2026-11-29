@@ -3,7 +3,7 @@
 
 [package]
 name = "file_tunnel"
-version = "0.5.0"
+version = "1.0.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Transferencia de archivos en dos paneles: modo local y cliente-servidor"
@@ -23,14 +23,39 @@ libc = "0.2"
 ratatui = "0.30"
 sha2 = "0.10"
 tar = "0.4"
+# Framing (`wire`) y compresión por trama (`compress`) compartidos con los
+# túneles. Sin cripto: sobre SSH el cifrado lo pone el sustrato.
+tunnel_wire = { path = "../../tunnel_src/wire" }
+# Núcleo de túneles (Noise, token, tickets) para el enlace directo. Opcional:
+# sin la feature `direct` el binario es SSH-only y no arrastra `snow`.
+tunnel_suite = { path = "../../tunnel_src/crate", optional = true }
 # ZIP: contenedor con deflate; reutiliza nuestra flate2 (miniz_oxide).
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 unicode-width = "0.2"
 # Encoder zstd (C vendorizado en zstd-sys), igual que en los túneles.
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }
 
+[features]
+default = ["direct"]
+# Enlace directo por Noise sobre TCP (H08).
+direct = ["dep:tunnel_suite"]
+
 [dev-dependencies]
 tempfile = "3"
+
+# Los tests del enlace directo necesitan la feature; sin ella no se compilan
+# ni se intentan (`cargo test --no-default-features` sigue verde).
+[[test]]
+name = "directo"
+required-features = ["direct"]
+
+[[test]]
+name = "listener"
+required-features = ["direct"]
+
+[[test]]
+name = "dos_frentes"
+required-features = ["direct"]
 
 [profile.release]
 lto = true

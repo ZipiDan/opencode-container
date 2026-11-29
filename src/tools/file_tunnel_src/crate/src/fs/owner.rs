@@ -84,6 +84,17 @@ pub fn group_name(gid: u32) -> Option<String> {
     })
 }
 
+/// Nombre del usuario, o el uid como texto cuando NSS no lo conoce. Es lo que
+/// muestran los paneles: un número siempre dice algo, un hueco no.
+pub fn user_label(uid: u32) -> String {
+    user_name(uid).unwrap_or_else(|| uid.to_string())
+}
+
+/// Igual que [`user_label`] para grupos.
+pub fn group_label(gid: u32) -> String {
+    group_name(gid).unwrap_or_else(|| gid.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

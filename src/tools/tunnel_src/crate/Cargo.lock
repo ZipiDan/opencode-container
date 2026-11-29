@@ -345,9 +345,16 @@ version = "0.5.0"
 dependencies = [
  "hkdf",
  "libc",
- "ruzstd",
  "sha2",
  "snow",
+ "tunnel_wire",
+]
+
+[[package]]
+name = "tunnel_wire"
+version = "0.1.0"
+dependencies = [
+ "ruzstd",
  "zstd",
 ]
 

@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+// SPDX-License-Identifier: MPL-2.0
+
+//! E2E **opcional** de compresión remoto→remoto contra un `sshd` real.
+//!
+//! Cierra el hueco que deja el test unitario (backend en memoria) y el de
+//! `UnixStream`: acá el origen y el destino son de verdad un endpoint SSH, con
+//! el binario estático desplegado y el enlace `FT/1` sobre `ssh`.
+//!
+//! ```bash
+//! bash src/tools/file_tunnel_src/crate/build_static.sh
+//! cd src/tools/file_tunnel_src/crate
+//! FT_E2E_HOST=127.0.0.1 FT_E2E_PORT=2222 FT_E2E_USER=root \
+//! FT_E2E_KEY=$HOME/.ssh/id_ed25519 \
+//!   cargo test --test e2e_compresion -- --ignored --nocapture
+//! ```
+//!
+//! Sin ninguna `FT_E2E_*` se saltea; con variables incompletas **falla** (un
+//! salteo silencioso sería un falso verde).
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use file_tunnel_core::archive::{
+    self, Destination, Event, Format, Job, RemoteSource, RemoteUpload, Source,
+};
+use file_tunnel_core::remote::conexion::{self, Opciones};
+use file_tunnel_core::remote::endpoint::EndpointId;
+use file_tunnel_core::remote::location::{Location, RemotePath};
+use file_tunnel_core::remote::Limitadores;
+use tempfile::TempDir;
+
+const VARS: [&str; 4] = ["FT_E2E_HOST", "FT_E2E_PORT", "FT_E2E_USER", "FT_E2E_KEY"];
+
+struct Entorno {
+    endpoint: EndpointId,
+}
+
+fn entorno() -> Option<Entorno> {
+    let presentes: Vec<&str> = VARS
+        .iter()
+        .copied()
+        .filter(|var| std::env::var(var).is_ok())
+        .collect();
+    if presentes.is_empty() {
+        eprintln!("e2e_compresion: se saltea (no hay ninguna de {VARS:?})");
+        return None;
+    }
+    let faltan: Vec<&str> = VARS
+        .iter()
+        .copied()
+        .filter(|var| std::env::var(var).is_err())
+        .collect();
+    assert!(
+        faltan.is_empty(),
+        "e2e_compresion: hay {presentes:?} pero faltan {faltan:?}; el salteo sólo vale sin ninguna"
+    );
+
+    let host = std::env::var("FT_E2E_HOST").expect("presente");
+    let puerto = std::env::var("FT_E2E_PORT").expect("presente");
+    let usuario = std::env::var("FT_E2E_USER").expect("presente");
+    let clave = PathBuf::from(std::env::var("FT_E2E_KEY").expect("presente"));
+    assert!(clave.is_file(), "FT_E2E_KEY no existe: {}", clave.display());
+
+    // `por_ssh` usa el `ssh` del PATH. Se le pone al frente un envoltorio con
+    // un `-F` propio para no depender del config de `~/.ssh` (ni tocarlo).
+    let base = TempDir::new().expect("temporal del E2E");
+    let config = base.path().join("ssh_config");
+    std::fs::write(
+        &config,
+        format!(
+            "Host *\n  IdentityFile {}\n  StrictHostKeyChecking no\n  \
+             UserKnownHostsFile /dev/null\n  LogLevel ERROR\n",
+            clave.display()
+        ),
+    )
+    .expect("ssh_config");
+    let bin = base.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir bin");
+    let envoltorio = bin.join("ssh");
+    std::fs::write(
+        &envoltorio,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/ssh -F {} \"$@\"\n",
+            config.display()
+        ),
+    )
+    .expect("ssh envoltorio");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&envoltorio, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+    let previo = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{previo}", bin.display()));
+    // El manifiesto de reanudación vive en `$XDG_STATE_HOME`.
+    std::env::set_var("XDG_STATE_HOME", base.path().join("state"));
+    std::mem::forget(base);
+
+    let endpoint = EndpointId::parse(&format!("{usuario}@{host}:{puerto}")).expect("endpoint");
+    Some(Entorno { endpoint })
+}
+
+fn binario_estatico() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../file_tunnel")
+}
+
+fn opciones() -> Opciones {
+    Opciones {
+        no_deploy: false,
+        part_ttl: Duration::from_secs(3600),
+        compress_max_level: None,
+        limitadores: Limitadores::ninguno(),
+        // `None`: sólo el enlace SSH stdio (sin listener directo).
+        bind: None,
+        direct_timeout: Duration::from_secs(3),
+        idle_timeout: Duration::from_secs(3600),
+        session_lifetime: Some(Duration::from_secs(600)),
+        binario: Some(binario_estatico()),
+    }
+}
+
+fn loc(endpoint: &EndpointId, path: &Path) -> Location {
+    Location::remote(
+        endpoint.clone(),
+        RemotePath::new(path).expect("ruta remota"),
+    )
+}
+
+#[test]
+#[ignore = "necesita un sshd real: se corre con --ignored y FT_E2E_*"]
+fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
+    let Some(env) = entorno() else {
+        return;
+    };
+    assert!(
+        binario_estatico().is_file(),
+        "falta {}: corré build_static.sh",
+        binario_estatico().display()
+    );
+
+    let conexion = conexion::por_ssh(&env.endpoint, &opciones());
+    assert_eq!(conexion.error, None, "{:?}", conexion.modo);
+    eprintln!("e2e_compresion: modo {}", conexion.modo);
+
+    // El "remoto" es el mismo host: el servidor ve el path absoluto.
+    let remoto = TempDir::new().expect("carpeta remota");
+    let origen = remoto.path().join("origen");
+    std::fs::create_dir_all(origen.join("sub")).expect("mkdir");
+    std::fs::write(origen.join("uno.txt"), b"contenido remoto").expect("escribir");
+    std::fs::write(origen.join("sub/dos.txt"), b"dos").expect("escribir");
+    std::os::unix::fs::symlink("uno.txt", origen.join("enlace")).expect("symlink");
+
+    let paquete = remoto.path().join("paquete.tar.zst");
+    let backend = conexion.backend;
+    let handle = archive::spawn(Job {
+        sources: vec![Source::Remote(RemoteSource {
+            backend: backend.clone(),
+            location: loc(&env.endpoint, &origen),
+        })],
+        destination: Destination::Remote(RemoteUpload {
+            backend,
+            target: loc(&env.endpoint, &paquete),
+        }),
+        format: Format::Zstd,
+        level: Format::Zstd.default_level(),
+    });
+
+    let recolectados: Vec<Event> = handle.rx.iter().collect();
+    let resumen = recolectados
+        .iter()
+        .find_map(|event| match event {
+            Event::Finished {
+                result: Ok(resumen),
+                cancelled: false,
+            } => Some(resumen),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("la compresión remoto→remoto por SSH falló");
+        });
+    assert_eq!(resumen.files, 3, "dos archivos y un enlace");
+    assert!(paquete.exists(), "no llegó el paquete al destino");
+
+    let sobrantes: Vec<_> = std::fs::read_dir(remoto.path())
+        .unwrap()
+        .flatten()
+        .filter(|entrada| entrada.file_name().to_string_lossy().contains("ftpart"))
+        .collect();
+    assert!(sobrantes.is_empty(), "quedó un .ftpart remoto");
+
+    let reader = zstd::Decoder::new(std::fs::File::open(&paquete).unwrap()).unwrap();
+    let mut tar_archive = tar::Archive::new(reader);
+    let mut contenido = HashMap::new();
+    let mut enlace = None;
+    for entry in tar_archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let nombre = entry.path().unwrap().display().to_string();
+        if entry.header().entry_type().is_symlink() {
+            enlace = entry
+                .link_name()
+                .unwrap()
+                .map(|target| (nombre, target.display().to_string()));
+            continue;
+        }
+        if entry.header().entry_type().is_file() {
+            let mut texto = String::new();
+            entry.read_to_string(&mut texto).unwrap();
+            contenido.insert(nombre, texto);
+        }
+    }
+    assert_eq!(
+        contenido.get("origen/uno.txt").map(String::as_str),
+        Some("contenido remoto")
+    );
+    assert_eq!(
+        contenido.get("origen/sub/dos.txt").map(String::as_str),
+        Some("dos")
+    );
+    assert_eq!(
+        enlace,
+        Some(("origen/enlace".to_string(), "uno.txt".to_string()))
+    );
+}

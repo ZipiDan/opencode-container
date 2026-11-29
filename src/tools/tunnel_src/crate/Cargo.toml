@@ -23,11 +23,9 @@ path = "src/bin/port_tunnel/main.rs"
 
 [dependencies]
 libc = "0.2"
-# Encoder zstd (C, vendorizado) y decoder puro Rust: el decoder es el que
-# procesa bytes del peer, así que se queda en Rust; el encoder sólo ve datos
-# propios.
-zstd = { version = "0.13", default-features = false, features = ["arrays"] }
-ruzstd = { version = "0.7", default-features = false, features = ["std"] }
+# Framing (`wire`) y compresión por trama (`compress`), sin cripto: se
+# reexportan como `tunnel_core::wire` / `tunnel_core::compress`.
+tunnel_wire = { path = "../wire" }
 # Sólo los primitivos que usamos (ChaChaPoly + SHA256 + curve25519): sin
 # AES-GCM ni BLAKE2, que snow trae por default y acá no hacen falta. Menos
 # código en el binario y menos superficie de licencias.

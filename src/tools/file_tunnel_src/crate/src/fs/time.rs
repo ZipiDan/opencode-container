@@ -106,20 +106,31 @@ pub fn from_local_parts(
 
 /// Fija atime y mtime. `follow = false` aplica al symlink mismo.
 pub fn set_mtime(path: &Path, time: SystemTime, follow: bool) -> io::Result<()> {
-    let (secs, nanos) = match time.duration_since(UNIX_EPOCH) {
-        Ok(delta) => (delta.as_secs() as i64, delta.subsec_nanos() as i64),
-        Err(_) => return Ok(()), // anterior a 1970: no hay nada sensato que fijar
-    };
-    let times = [
-        libc::timespec {
-            tv_sec: secs,
-            tv_nsec: nanos,
-        },
-        libc::timespec {
-            tv_sec: secs,
-            tv_nsec: nanos,
-        },
-    ];
+    set_times(path, Some(time), Some(time), follow)
+}
+
+/// Fija atime y mtime por separado; `None` deja ese campo como estaba
+/// (`UTIME_OMIT`, útil para `SetTimes` del protocolo).
+pub fn set_times(
+    path: &Path,
+    atime: Option<SystemTime>,
+    mtime: Option<SystemTime>,
+    follow: bool,
+) -> io::Result<()> {
+    fn timespec(time: Option<SystemTime>) -> libc::timespec {
+        match time.and_then(|time| time.duration_since(UNIX_EPOCH).ok()) {
+            Some(delta) => libc::timespec {
+                tv_sec: delta.as_secs() as i64,
+                tv_nsec: i64::from(delta.subsec_nanos()),
+            },
+            // Anterior a 1970 o campo ausente: no se toca.
+            None => libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+        }
+    }
+    let times = [timespec(atime), timespec(mtime)];
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ruta con byte nulo"))?;
     let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };

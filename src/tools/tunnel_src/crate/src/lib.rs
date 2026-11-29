@@ -17,10 +17,13 @@ pub mod agent;
 pub mod auth;
 pub mod bindaddr;
 pub mod codec;
-pub mod compress;
 pub mod domain;
 pub mod log;
 pub mod net;
 pub mod proc;
 pub mod ticket;
-pub mod wire;
+
+// `wire` y `compress` viven en `tunnel_wire` (sin criptografía, para que otro
+// transporte los reuse sin `snow`). Se reexportan para que `tunnel_core::wire`
+// y `tunnel_core::compress` sigan resolviendo sin tocar a los bins.
+pub use tunnel_wire::{compress, wire};

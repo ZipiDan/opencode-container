@@ -279,16 +279,61 @@ gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 ### `file_tunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
-y mover archivos con una TUI de dos paneles. **v0.5.0: sólo modo local**; la
-etapa cliente-servidor reutilizará `tunnel_core` (token de un solo uso, Noise,
-tickets, compresión) con un binario nuevo y un **dominio propio** (`FTN1`,
+y mover archivos con una TUI de dos paneles. **v1.0.0: modo local + modo
+remoto estable** (H01–H09; gates G1 aprobado, G2 aprobado con notas y G3
+aprobado con los fixes de G3-01…G3-12; el E2E real está registrado en
+`documents/reports/e2e-2026-11-29.md`). El servidor es el **mismo binario**
+(`file_tunnel serve`) y el enlace
+propio `FT/1` (VERSION **7**) corre sobre SSH (`stdin`/`stdout` del `ssh`) o
+sobre **Noise/TCP** reusando `tunnel_core` con un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
-estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
+estático (x86_64-musl, 2.49 MB) se construye con `crate/build_static.sh` —que
+**firma solo**, reescribiendo `src/tools/file_tunnel_src/SHA256SUMS` en el mismo
+paso— y viaja en `src/tools/`.
 
 - **Pantalla**: cabecera con las dos rutas, paneles con `../`, cola que crece
   desde una línea (vacía) hasta el 20% del alto según sus elementos, y barra de
   estado de una línea (porcentaje, MB/s y Mb/s, ETA). Todos los recuadros
   redondeados; el panel activo se marca con borde cian y `▸`.
+- **Zonas remotas**: `[user@]host[:puerto][:/ruta]`, `ssh://…` (puerto SSH) y
+  `file-tunnel://host:puerto/ruta` (puerto del **listener**; 22 es error). El
+  transporte se elige solo y es invisible para la UI: **enlace SSH** (`ssh host
+  -- file_tunnel serve --stdio`, `FT/1` + zstd por trama) → **directo** (Noise
+  sobre TCP contra `serve --listen`/`--both`) → **`exec`** (un `ssh` por
+  operación) como red de seguridad, con un aviso de una línea en la barra. Un
+  fallo de conexión no aborta el arranque: la zona queda vacía con el motivo.
+  La barra muestra `modo: …` (p. ej. `directo (Noise) host:4096`) y el cwd
+  remoto.
+- **Deploy**: `probe` + copia verificada del binario local a
+  `~/.cache/file_tunnel/bin/<prefijo>/file_tunnel` (SHA-256, chequeo de
+  arquitectura, `.tmp` + `rename`); `--no-deploy` lo salta y usa `exec`. Los
+  saltos son **`ssh -J`** (`--jump a,b` o `//via=a,b`); no hay relay propio y
+  el `ttl` de las tramas de control está reservado e se ignora (ADR-0010).
+- **Enlace directo (Noise)**: token de 32 bytes **de un solo uso y atómico**
+  (`Vacio/Disponible/EnUso/Consumido` con reclamo antes del handshake: N
+  conexiones concurrentes con la misma credencial dan **una** sesión) que vive
+  en RAM. Lo genera el **cliente** y lo manda con `SetToken` por el canal SSH ya
+  autenticado (o lo imprime el servidor y el cliente lo pide por `stdin` en
+  modo manual); nunca en `argv`, logs ni disco, y su `Debug` sale redactado.
+  `serve --listen <ip:puerto>`
+  (alias `--bind`), `--both` (stdio + listener) y `--bind <ip:puerto>` en el
+  cliente para pedirle un listener al remoto. Sin flag el listener es
+  **loopback**; fuera de loopback avisa porque expone archivos **y shell**
+  (PTY); el aviso también se repite en la barra de la zona. Ciclo de vida:
+  `--idle-timeout` (deslizante, 1 h; **no** corta un PTY con trabajo en curso:
+  cuenta `PtyData` en las dos direcciones y el primer plano del `tcgetpgrp`) y
+  `--session-lifetime` (tope duro siempre); `--both` sobrevive al cierre del SSH
+  (`SIGHUP` ignorado). Reconexión v1 = reiniciar. Topes server-side:
+  `--max-streams`, `--deep-limit` (un `limit: 0` del cliente hereda el tope),
+  bytes por `Read` (ADR-0018).
+- **Transferencia remota**: sparse por extents (`SEEK_HOLE`), reanudación con
+  `.part` estable + manifiesto en el **cliente** (`$XDG_STATE_HOME`, `0600`),
+  lock `O_EXCL` (segundo escritor `Busy`), GC de temporales con `--part-ttl`
+  (7 d; `0` desactiva) y copia server-side cuando origen y destino comparten
+  endpoint. La barra muestra `resume: N%` mientras reanuda. El límite
+  `--remote-bandwidth` usa una cubeta por endpoint.
+- **Shell remoto `Ctrl-S`**: local → `$SHELL -i`; zona SSH/`exec` → `ssh -t`;
+  zona de enlace → PTY del servidor (`$SHELL -l`, `TIOCSWINSZ`, job control).
 - **Teclas**: flechas/`jk`, `Tab` sólo Zona1 ↔ Zona2, `o` lleva a la cola y con
   foco en ella alterna maximizada/restaurada (atajo `o` en rojo en el título),
   `z` maximiza/restaura la zona activa (panel o cola; maximizado el panel suma
@@ -362,8 +407,12 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   (omite lo existente e informa), rechazo de rutas con `..`/absolutas y progreso
   en segundo plano.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
-  `transfer` (worker + eventos), `ui` (dibujo puro). El panel remoto futuro
-  entra como otro backend, sin tocar la UI. El panel dibuja sólo la ventana
+  `transfer` (worker + eventos), `ui` (dibujo puro) y `remote/` (`protocol`,
+  `framed`, `canal`, `enlace`, `server`, `listener`, `direct`, `relay`,
+  `manifest`, `exec`, `deploy`). Cada panel tiene un `FsBackend` (local, `exec`
+  o `EnlaceBackend`) y la UI no distingue: `Canal<Frame>` abstrae el transporte
+  (ADR-0014) sin re-encodear tramas. El servidor nunca inicializa la TUI ni
+  escribe a `stdout` fuera del framing. El panel dibuja sólo la ventana
   visible (`Pane::scroll`), la pantalla **se repinta sólo cuando algo cambió**
   (`needs_redraw`/`poll_timeout`: con nada en curso el bucle se bloquea en
   `event::poll`) y el bucle procesa las teclas pendientes antes de dibujar. El
@@ -371,11 +420,24 @@ estático se construye con `crate/build_static.sh` y viaja en `src/tools/`.
   cambiar la consulta o el listado (mover el cursor no re-filtra); los
   contadores salen de `pane_stats`. Con 200 000 resultados: 0 % de CPU en
   reposo y 300 flechas en 11 cuadros.
-- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (unitarios +
-  humo de UI con `TestBackend`), `cargo clippy --all-targets`, y
-  `file_tunnel --dump-ui 100x30` para revisar la geometría sin terminal.
-- **Límites v1**: secuencial, sin reanudación, sin límite de ancho de banda,
-  conflicto detectado sólo en el destino de primer nivel.
+- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (574: unitarios,
+  integración con `ssh` falso/`sshd` y buffers, humo de UI con `TestBackend`),
+  `cargo clippy --all-targets -- -D warnings`, `cargo build
+  --no-default-features` (SSH-only, sin `snow`) y `file_tunnel --dump-ui 100x30`
+  para la geometría sin terminal. E2E **opt-in** con `#[ignore]`:
+  `tests/e2e_directo.rs` (sshd efímero + enlace directo + corte/reanudación +
+  `ssh -J`, con `FT_E2E_SSHD`/`FT_E2E_IP`) y `tests/e2e_sshd.rs` (deploy/exec
+  con `FT_E2E_*`); sin variables se saltean, con variables incompletas fallan.
+  `tests/e2e_dos_contenedores.sh` levanta dos contenedores Podman en red
+  interna (sin `pull`, limpieza garantizada) y verifica el enlace directo entre
+  ellos; sin Podman sale 0 con aviso.
+- **Matriz v1**: sólo `x86_64-unknown-linux-musl` tiene binario; aarch64/armv7,
+  BSD y macOS caen a `exec` (post-v1: build musl/nativo). No hay toolchain
+  cruzada en v1.
+- **Límites v1**: cola secuencial, conflicto detectado sólo en el destino de
+  primer nivel, sin relay propio (`ssh -J`), reconexión = reiniciar, y un
+  `.part` con huecos se reinicia en vez de reanudarse. Un listener fuera de
+  loopback es **shell remoto**: la única puerta es el token de un solo uso.
 
 ### Add-on `calisto-landlock`
 

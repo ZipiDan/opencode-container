@@ -7,7 +7,6 @@
 //! el elemento en curso y el resultado de cada uno; la cancelación se atiende
 //! entre elementos (un `remove_dir_all` en curso no se interrumpe).
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -15,11 +14,13 @@ use std::thread;
 use std::time::SystemTime;
 
 use crate::fs;
+use crate::remote::location::Location;
 
 pub struct Item {
     /// Índice en la cola de la aplicación.
     pub index: usize,
-    pub path: PathBuf,
+    /// Ruta a borrar. Hoy siempre local; el remoto lo resolverá su backend.
+    pub path: Location,
 }
 
 pub enum Event {
@@ -65,7 +66,12 @@ fn run(items: Vec<Item>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
             return;
         }
         let _ = tx.send(Event::ItemStarted { index: item.index });
-        let result = fs::remove_path(&item.path);
+        // El worker sólo borra lo local: el backend remoto no se mueve a otro
+        // hilo, así que la UI lo borra de forma sincrónica (`App`).
+        let result = match item.path.local_path() {
+            Some(ruta) => fs::remove_path(ruta),
+            None => Err("borrado remoto no implementado todavía".to_string()),
+        };
         let _ = tx.send(Event::ItemDone {
             index: item.index,
             result,
@@ -90,11 +96,11 @@ mod tests {
         let handle = spawn(vec![
             Item {
                 index: 0,
-                path: uno.clone(),
+                path: Location::local(&uno),
             },
             Item {
                 index: 1,
-                path: dos.clone(),
+                path: Location::local(&dos),
             },
         ]);
         let events: Vec<Event> = handle.rx.iter().collect();
@@ -122,11 +128,11 @@ mod tests {
         let handle = spawn(vec![
             Item {
                 index: 0,
-                path: dir.path().join("no-existe.txt"),
+                path: Location::local(dir.path().join("no-existe.txt")),
             },
             Item {
                 index: 1,
-                path: bueno.clone(),
+                path: Location::local(&bueno),
             },
         ]);
         let events: Vec<Event> = handle.rx.iter().collect();

@@ -63,8 +63,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let item = &app.queue[index];
             Row::new(vec![
                 Cell::from((position + 1).to_string()),
-                Cell::from(crate::format::sanitize(&item.source.display().to_string())),
-                Cell::from(crate::format::sanitize(&item.target.display().to_string())),
+                Cell::from(crate::format::sanitize(&item.source.to_string())),
+                Cell::from(crate::format::sanitize(&item.target.to_string())),
                 Cell::from(format_bytes(item.size)),
                 state_cell(item),
                 Cell::from(item.finished_at.map(format_mtime).unwrap_or_default()),

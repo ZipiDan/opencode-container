@@ -22,6 +22,8 @@ fn config(left: &Path, right: &Path) -> Config {
         show_hidden: false,
         cwd_file: None,
         deep_limit: file_tunnel_core::cli::DEFAULT_DEEP_LIMIT,
+        no_sparse: false,
+        part_ttl: file_tunnel_core::cli::DEFAULT_PART_TTL,
     }
 }
 
@@ -369,7 +371,7 @@ fn la_busqueda_profunda_muestra_la_subcarpeta() {
     let screen = render(&mut app, 120, 30);
     assert!(screen.contains("Ubicaciones"));
     assert!(screen.contains("nota.txt"));
-    assert!(app.panes[0].cwd.ends_with("sub/deep"));
+    assert!(app.panes[0].cwd.local_path().unwrap().ends_with("sub/deep"));
 }
 
 #[test]
@@ -468,7 +470,7 @@ fn el_editor_de_ruta_muestra_la_actual_y_el_pie() {
     press(&mut app, KeyCode::Char('1'));
     let screen = render(&mut app, 110, 30);
 
-    let actual = format!("{}/", app.panes[0].cwd.display());
+    let actual = format!("{}/", app.panes[0].cwd);
     assert!(screen.contains("Ir a carpeta · Zona 1"), "{screen}");
     assert!(screen.contains("Ruta actual:"), "{screen}");
     assert!(

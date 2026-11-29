@@ -23,4 +23,15 @@ dest="$DEST_DIR/file_tunnel"
 cp "$SRC_DIR/file_tunnel" "$dest.tmp"
 chmod 755 "$dest.tmp"
 mv -f "$dest.tmp" "$dest"
+
+# Firma en el **mismo paso** (G3-06): el `SHA256SUMS` que viaja al lado del
+# binario se regenera acá, no a mano después (así no queda desfasado si alguien
+# reconstruye). Ruta relativa `../file_tunnel`, como la verifica el README.
+SUMAS="$(cd "$(dirname "$0")/.." && pwd)/SHA256SUMS"
+# La ruta que se firma es la relativa al directorio del `SHA256SUMS`
+# (`src/tools/file_tunnel_src/`), que es desde donde se verifica:
+#   sha256sum -c SHA256SUMS   ->   ../file_tunnel: OK
+printf '%s  ../file_tunnel\n' "$(sha256sum "$dest" | cut -d' ' -f1)" > "$SUMAS.tmp"
+mv -f "$SUMAS.tmp" "$SUMAS"
 echo "OK -> $dest ($(stat -c%s "$dest") bytes, $(file -b "$dest" | cut -d, -f1,3))"
+echo "OK -> $SUMAS ($(cut -d' ' -f1 "$SUMAS"))"

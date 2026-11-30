@@ -17,9 +17,11 @@ use file_tunnel_core::remote::conexion;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::cursor::{MoveTo, Show};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::style::{Attribute, ResetColor, SetAttribute};
+use ratatui::crossterm::terminal::{Clear, ClearType};
 use ratatui::Terminal;
 
 fn main() {
@@ -326,6 +328,24 @@ fn show_cursor() -> io::Result<()> {
     execute!(io::stdout(), Show)
 }
 
+/// Deja la pantalla **normal** en blanco antes de entregarla a una shell.
+///
+/// `try_restore` sale del alternate screen y devuelve la pantalla normal, que
+/// conserva lo que escribió la shell anterior. Sin limpiarla, la salida de la
+/// Zona 1 y la de la Zona 2 quedaban mezcladas en la misma pantalla aunque
+/// fueran procesos y PTY distintos. También se resetean atributos/colores y se
+/// purga el scrollback para que cada sesión arranque de cero.
+fn limpiar_pantalla() -> io::Result<()> {
+    execute!(
+        io::stdout(),
+        SetAttribute(Attribute::Reset),
+        ResetColor,
+        Clear(ClearType::Purge),
+        Clear(ClearType::All),
+        MoveTo(0, 0),
+    )
+}
+
 /// Restaura la terminal, corre la shell y vuelve a la TUI.
 ///
 /// El ciclo es el de siempre (`try_restore` → shell → `try_init`): lo único que
@@ -337,6 +357,10 @@ fn open_shell(
     target: &ShellTarget,
 ) -> io::Result<()> {
     ratatui::try_restore()?;
+    // Cada Ctrl-S arranca en una pantalla limpia: la salida de la shell anterior
+    // vive en la pantalla normal (fuera del alternate screen) y sin esto se
+    // acumulaba entre Zona 1 y Zona 2, como si compartieran el mismo stdout.
+    limpiar_pantalla()?;
     show_cursor()?;
     let outcome = shell::run(target);
     *terminal = ratatui::try_init()?;

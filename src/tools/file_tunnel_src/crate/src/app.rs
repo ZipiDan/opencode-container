@@ -2468,20 +2468,28 @@ impl App {
             }
         }
 
+        // `a` agrega; si el path ya está pendiente, no se duplica. Un elemento
+        // ya procesado (historial) sí se puede volver a encolar para repetir la
+        // operación.
+        if !toggle
+            && self
+                .queue
+                .iter()
+                .any(|item| item.source == entry.path && !item.state.is_terminal())
+        {
+            self.set_message(format!("ya está en la cola: {}", entry.name));
+            return;
+        }
+
         let target_dir = self.panes[1 - index].cwd.clone();
         let Some(target) = target_dir.join(&entry.name) else {
             self.set_message("nombre inválido para el destino");
             return;
         };
-        if target == entry.path {
-            self.set_message("origen y destino son la misma ruta");
-            return;
-        }
         let is_dir = entry.kind == EntryKind::Dir;
-        if is_dir && target.starts_with(&entry.path) {
-            self.set_message("no se puede copiar una carpeta dentro de sí misma");
-            return;
-        }
+        // Copiar/mover sobre la misma ruta o dentro del propio árbol se valida
+        // al arrancar la transferencia: la cola también se usa para comprimir o
+        // borrar, donde el destino no importa.
 
         // Un árbol remoto costaría un recorrido por cada elemento encolado:
         // se encola el tamaño que muestra el panel (H04 lo calcula al copiar).
@@ -2610,7 +2618,46 @@ impl App {
             return;
         }
 
-        let conflicts: Vec<usize> = pending
+        // Copiar/mover una ruta sobre sí misma (o una carpeta dentro de su
+        // propio árbol) no tiene destino válido. Se detecta **acá**, no al
+        // encolar: la cola también se usa para comprimir o borrar, donde el
+        // destino no importa.
+        let mut validos = Vec::with_capacity(pending.len());
+        for index in pending {
+            let item = &self.queue[index];
+            let error = if item.target == item.source {
+                Some("origen y destino son la misma ruta".to_string())
+            } else if item.is_dir && item.target.starts_with(&item.source) {
+                Some(format!(
+                    "no se puede {} una carpeta dentro de sí misma",
+                    match mode {
+                        Mode::Copy => "copiar",
+                        Mode::Move => "mover",
+                    }
+                ))
+            } else {
+                None
+            };
+            match error {
+                None => validos.push(index),
+                Some(error) => {
+                    let item = &mut self.queue[index];
+                    item.state = JobState::Failed;
+                    item.operation = match mode {
+                        Mode::Copy => Operation::Copy,
+                        Mode::Move => Operation::Move,
+                    };
+                    item.error = Some(error);
+                    item.finished_at = Some(SystemTime::now());
+                }
+            }
+        }
+        if validos.is_empty() {
+            self.finalize_session(mode);
+            return;
+        }
+
+        let conflicts: Vec<usize> = validos
             .iter()
             .copied()
             .filter(|&index| {
@@ -4183,27 +4230,59 @@ mod tests {
     }
 
     #[test]
-    fn no_se_encola_sobre_la_misma_ruta() {
+    fn copiar_sobre_la_misma_ruta_falla_al_arrancar() {
         let dir = tempfile::tempdir().unwrap();
         let app_dir = dir.path().join("misma");
         std::fs::create_dir(&app_dir).unwrap();
         std::fs::write(app_dir.join("x.txt"), b"x").unwrap();
         let mut app = App::new(config(&app_dir, &app_dir)).unwrap();
         app.panes[0].cursor = 1;
+        // `a` no bloquea: la cola también sirve para comprimir o borrar.
         press(&mut app, KeyCode::Char('a'));
-        assert!(app.queue.is_empty());
-        assert!(app.message_text().unwrap().contains("misma ruta"));
+        assert_eq!(app.queue.len(), 1);
+        // El error aparece recién al querer copiar/mover.
+        press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_none());
+        assert_eq!(app.queue[0].state, JobState::Failed);
+        assert!(matches!(app.dialog, Some(Dialog::Error { .. })));
     }
 
     #[test]
-    fn no_se_encola_una_carpeta_dentro_de_si_misma() {
+    fn copiar_una_carpeta_dentro_de_si_misma_falla_al_arrancar() {
         let (dir, mut app) = setup();
         let carpeta = std::fs::canonicalize(dir.path().join("izquierda/carpeta")).unwrap();
         app.panes[1].cwd = Location::local(&carpeta);
         app.panes[0].cursor = 1; // carpeta
         press(&mut app, KeyCode::Char('a'));
-        assert!(app.queue.is_empty());
-        assert!(app.message_text().unwrap().contains("dentro de sí misma"));
+        assert_eq!(app.queue.len(), 1);
+        press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_none());
+        assert_eq!(app.queue[0].state, JobState::Failed);
+        assert!(matches!(app.dialog, Some(Dialog::Error { .. })));
+    }
+
+    #[test]
+    fn a_no_duplica_un_path_ya_pendiente() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.queue.len(), 1);
+        // El cursor ya avanzó; se vuelve a apuntar al mismo archivo.
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.queue.len(), 1, "no se duplica un pendiente");
+        assert!(app.message_text().unwrap().contains("ya está en la cola"));
+    }
+
+    #[test]
+    fn a_permite_reencolar_algo_ya_procesado() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('a'));
+        app.queue[0].state = JobState::Done;
+        app.panes[0].cursor = 2;
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.queue.len(), 2, "el historial no bloquea un reencolado");
     }
 
     #[test]

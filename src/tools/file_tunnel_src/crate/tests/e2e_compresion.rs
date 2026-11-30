@@ -23,9 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use file_tunnel_core::archive::{
-    self, Destination, Event, Format, Job, RemoteSource, RemoteUpload, Source,
-};
+use file_tunnel_core::archive::{self, Event, Format};
 use file_tunnel_core::remote::conexion::{self, Opciones};
 use file_tunnel_core::remote::endpoint::EndpointId;
 use file_tunnel_core::remote::location::{Location, RemotePath};
@@ -155,18 +153,13 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
 
     let paquete = remoto.path().join("paquete.tar.zst");
     let backend = conexion.backend;
-    let handle = archive::spawn(Job {
-        sources: vec![Source::Remote(RemoteSource {
-            backend: backend.clone(),
-            location: loc(&env.endpoint, &origen),
-        })],
-        destination: Destination::Remote(RemoteUpload {
-            backend,
-            target: loc(&env.endpoint, &paquete),
-        }),
-        format: Format::Zstd,
-        level: Format::Zstd.default_level(),
-    });
+    let handle = archive::spawn_remote(
+        backend,
+        vec![loc(&env.endpoint, &origen)],
+        loc(&env.endpoint, &paquete),
+        Format::Zstd,
+        Format::Zstd.default_level(),
+    );
 
     let recolectados: Vec<Event> = handle.rx.iter().collect();
     let resumen = recolectados

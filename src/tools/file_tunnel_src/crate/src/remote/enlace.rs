@@ -38,14 +38,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use super::backend::{
-    Capability, CapabilitySet, FsBackend, FsError, LocalBackend, PtyEvento, PtySession, WriteSink,
+    Capability, CapabilitySet, CompressEvent, CompressSummary, FsBackend, FsError, LocalBackend,
+    PtyEvento, PtySession, WriteSink,
 };
 use super::canal::Canal;
 use super::endpoint::EndpointId;
 use super::framed::ProtocolError;
 use super::location::{Location, RemotePath};
 use super::protocol::{
-    closes_session, fs_error, instante, timestamp, EntryMeta, Extent, Frame, Timestamp,
+    closes_session, fs_error, instante, timestamp, EntryMeta, ErrorCode, Extent, Frame, Timestamp,
     MAX_STREAM_CHUNK, PROTO, TTL_DEFAULT, VERSION,
 };
 use super::rate::Rate;
@@ -793,6 +794,110 @@ impl FsBackend for EnlaceBackend {
     ) -> Result<Box<dyn PtySession + '_>, FsError> {
         self.abrir_pty(cwd, term, cols, rows)
     }
+
+    /// Comprime en el servidor: los bytes del archivo no cruzan el cable, sólo
+    /// `CompressProgress`. El `Abort` se manda cuando el usuario cancela; el
+    /// servidor corta el hilo de empaquetado y contesta `CompressErr`.
+    fn compress_remote(
+        &self,
+        sources: &[Location],
+        output: &Location,
+        format: crate::archive::Format,
+        level: i32,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(CompressEvent),
+    ) -> Result<CompressSummary, FsError> {
+        let sources: Vec<PathBuf> = sources
+            .iter()
+            .map(|source| {
+                self.ruta_remota(source)
+                    .map(|ruta| ruta.as_path().to_path_buf())
+            })
+            .collect::<Result<_, _>>()?;
+        let output = self.ruta_remota(output)?.as_path().to_path_buf();
+        let formato = match format {
+            crate::archive::Format::Zstd => 0,
+            crate::archive::Format::Gzip => 1,
+            crate::archive::Format::Zip => 2,
+        };
+        let mut estado = self.lock()?;
+        let req_id = estado.enviar(
+            Frame::Compress {
+                req_id: 0,
+                sources,
+                output,
+                format: formato,
+                level,
+            },
+            self.timeout,
+        )?;
+        let mut abortado = false;
+        loop {
+            if !abortado && cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                abortado = true;
+                let _ = estado.canal.enviar(Frame::Abort {
+                    transfer_id: req_id,
+                    code: ErrorCode::Aborted,
+                    msg: "cancelado por el usuario".to_string(),
+                });
+            }
+            match estado.canal.recibir() {
+                Ok(Frame::CompressStarted {
+                    req_id: id,
+                    total_bytes,
+                    files,
+                }) if id == req_id => {
+                    progress(CompressEvent::Started { total_bytes, files });
+                }
+                Ok(Frame::CompressProgress {
+                    req_id: id,
+                    done,
+                    files,
+                    current,
+                }) if id == req_id => {
+                    progress(CompressEvent::Progress {
+                        done,
+                        files,
+                        current,
+                    });
+                }
+                Ok(Frame::CompressOk {
+                    req_id: id,
+                    bytes_in,
+                    bytes_out,
+                    files,
+                }) if id == req_id => {
+                    return Ok(CompressSummary {
+                        bytes_in,
+                        bytes_out,
+                        files,
+                    });
+                }
+                Ok(Frame::CompressErr {
+                    req_id: id,
+                    code,
+                    msg,
+                }) if id == req_id => return Err(fs_error(code, &msg)),
+                Ok(Frame::ReqErr {
+                    req_id: id,
+                    code,
+                    msg,
+                }) if id == req_id => return Err(fs_error(code, &msg)),
+                Ok(Frame::Ping { nonce, ttl }) => {
+                    let _ = estado.canal.enviar(Frame::Pong { nonce, ttl });
+                }
+                Ok(Frame::Pong { .. }) => {}
+                Ok(otro) => return Err(estado.inesperado("Compress", &otro)),
+                Err(ProtocolError::Closed) => {
+                    estado.cerrado = true;
+                    return Err(FsError::Protocol(
+                        "el enlace se cerró durante la compresión".to_string(),
+                    ));
+                }
+                Err(error) => return Err(estado.fallo(&error)),
+            }
+        }
+    }
 }
 
 // --- PTY del enlace (H07-03) ---------------------------------------------
@@ -1171,6 +1276,7 @@ fn asignar_req_id(frame: &mut Frame, req_id: u32) {
         | Frame::OpenRead { req_id: campo, .. }
         | Frame::OpenWrite { req_id: campo, .. }
         | Frame::PtyOpen { req_id: campo, .. }
+        | Frame::Compress { req_id: campo, .. }
         | Frame::SetToken { req_id: campo, .. } => *campo = req_id,
         _ => {}
     }

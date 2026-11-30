@@ -26,7 +26,7 @@ use crate::deep_scan;
 use crate::delete;
 use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
-use crate::remote::backend::{FsBackend, FsError, LocalBackend};
+use crate::remote::backend::{Capability, FsBackend, FsError, LocalBackend};
 use crate::remote::conexion::{self, Opciones};
 use crate::remote::location::{Location, RemotePath};
 use crate::remote::ssh::SshOptions;
@@ -2842,12 +2842,33 @@ impl App {
         };
 
         let level = format.clamp_level(level);
-        let handle = archive::spawn(archive::Job {
-            sources,
-            destination,
-            format,
-            level,
-        });
+        // Mismo endpoint en origen y destino: el servidor empaqueta en su
+        // propio FS y los bytes del archivo **no** cruzan el cable. Si el
+        // backend no lo soporta (exec), se cae al camino con temporal local.
+        let mismo_endpoint = target.endpoint().is_some()
+            && items
+                .iter()
+                .all(|&index| self.queue[index].source.endpoint() == target.endpoint());
+        let handle = if mismo_endpoint && self.backend_for(&target).can(Capability::Compress) {
+            let locations: Vec<Location> = items
+                .iter()
+                .map(|&index| self.queue[index].source.clone())
+                .collect();
+            archive::spawn_remote(
+                self.backend_arc(&target),
+                locations,
+                target.clone(),
+                format,
+                level,
+            )
+        } else {
+            archive::spawn(archive::Job {
+                sources,
+                destination,
+                format,
+                level,
+            })
+        };
         self.compression = Some(CompressionRun::new(
             handle, name, format, level, items, operation, target,
         ));
@@ -3993,6 +4014,7 @@ fn absolute_dir(path: &Path) -> io::Result<Location> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Ruta local de una `Location` del panel (los tests son locales).
     fn local(location: &Location) -> &Path {
@@ -4283,6 +4305,112 @@ mod tests {
         app.panes[0].cursor = 2;
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.queue.len(), 2, "el historial no bloquea un reencolado");
+    }
+
+    /// Backend remoto que anota si le pidieron comprimir en el servidor.
+    struct RemotoQueComprime {
+        llamado: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FsBackend for RemotoQueComprime {
+        fn list(&self, _dir: &Location, _hidden: bool) -> Result<Vec<crate::fs::Entry>, FsError> {
+            Ok(Vec::new())
+        }
+
+        fn can(&self, cap: Capability) -> bool {
+            cap == Capability::Compress
+        }
+
+        fn compress_remote(
+            &self,
+            _sources: &[Location],
+            _output: &Location,
+            _format: archive::Format,
+            _level: i32,
+            _cancel: &AtomicBool,
+            progress: &mut dyn FnMut(crate::remote::backend::CompressEvent),
+        ) -> Result<crate::remote::backend::CompressSummary, FsError> {
+            use crate::remote::backend::{CompressEvent, CompressSummary};
+            self.llamado.store(true, Ordering::SeqCst);
+            progress(CompressEvent::Started {
+                total_bytes: 3,
+                files: 1,
+            });
+            progress(CompressEvent::Progress {
+                done: 3,
+                files: 1,
+                current: PathBuf::from("/r/x.txt"),
+            });
+            Ok(CompressSummary {
+                bytes_in: 3,
+                bytes_out: 2,
+                files: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn compresion_remoto_remoto_mismo_endpoint_va_al_servidor() {
+        use crate::cli::TransportHint;
+        use crate::remote::endpoint::EndpointId;
+        use crate::remote::location::RemotePath;
+
+        let endpoint = EndpointId::parse("h").unwrap();
+        let raiz = Location::remote(endpoint.clone(), RemotePath::new("/r").unwrap());
+        let archivo = Location::remote(endpoint.clone(), RemotePath::new("/r/x.txt").unwrap());
+        let llamado = std::sync::Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn FsBackend> = Arc::new(RemotoQueComprime {
+            llamado: Arc::clone(&llamado),
+        });
+        let zona_remota = Zona {
+            spec: ZoneSpec {
+                location: raiz.clone(),
+                transport: TransportHint::Ssh,
+                home: false,
+            },
+            backend,
+            modo: "enlace SSH".to_string(),
+            error: None,
+            cwd: raiz.clone(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let zona_local = Zona {
+            spec: ZoneSpec::local(dir.path()),
+            backend: Arc::new(LocalBackend::new()),
+            modo: "local".to_string(),
+            error: None,
+            cwd: Location::local(dir.path()),
+        };
+        let mut app =
+            App::con_zonas(config(dir.path(), dir.path()), [zona_local, zona_remota]).unwrap();
+        app.queue.push(QueueItem {
+            source: archivo,
+            target: raiz.join("pkg.tar.zst").unwrap(),
+            is_dir: false,
+            size: 3,
+            files: 1,
+            action: Action::Overwrite,
+            state: JobState::Pending,
+            operation: Operation::Copy,
+            error: None,
+            already_compressed: false,
+            finished_at: None,
+        });
+
+        app.start_compression(1, "pkg", archive::Format::Zstd, 6)
+            .expect("arranca la compresión");
+        for _ in 0..100 {
+            app.tick();
+            if app.compression.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.compression.is_none(), "la compresión no terminó");
+        assert!(
+            llamado.load(Ordering::SeqCst),
+            "el App no comprimió en el servidor"
+        );
     }
 
     #[test]

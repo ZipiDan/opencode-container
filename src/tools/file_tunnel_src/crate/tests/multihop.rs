@@ -47,7 +47,7 @@ fn los_saltos_viajan_como_menos_j() {
         !argv.iter().any(|arg| arg.contains("ProxyCommand")),
         "{argv:?}"
     );
-    assert_eq!(VERSION, 7, "el cable que viaja por los saltos es el de H08");
+    assert_eq!(VERSION, 8, "el cable del enlace directo");
 }
 
 #[test]

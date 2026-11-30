@@ -222,7 +222,7 @@ fn un_handshake_con_basura_no_quema_el_token() {
 fn el_cable_del_directo_es_la_version_7() {
     // `SetToken` reemplazó a `Auth`: un cliente y un servidor de versiones
     // distintas se rechazan en el handshake.
-    assert_eq!(VERSION, 7);
+    assert_eq!(VERSION, 8);
 }
 
 #[test]

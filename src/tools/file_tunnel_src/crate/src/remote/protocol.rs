@@ -29,10 +29,10 @@
 //!
 //! Lo que el ADR-0010 llama `hops` **no viaja en el frame**: la ruta de salto es
 //! parte de la **identidad** del endpoint ([`super::endpoint::EndpointId`]),
-//! así `host` y `host vía jump` son endpoints distintos (ADR-0003). El cable v7
+//! así `host` y `host vía jump` son endpoints distintos (ADR-0003). El cable v8
 //! no tiene campo de saltos a propósito: agregarlo cambiaría el tamaño de las
-//! tramas de control y H09 congela `VERSION = 7`. Cuando llegue el relay propio
-//! (post-v1), el frame de control gana su campo con una versión nueva.
+//! tramas de control y el cierre congela `VERSION = 8`. Cuando llegue el relay
+//! propio (post-v1), el frame de control gana su campo con una versión nueva.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -46,10 +46,11 @@ use crate::fs::EntryKind;
 
 /// Nombre y versión del protocolo, tal como viajan en `Hello`/`HelloOk`.
 pub const PROTO: &str = "FT/1";
-/// v7: `SetToken` (el cliente entrega el token del listener por el canal SSH,
-/// ADR-0015) y fuera `Auth`. Un cliente y un servidor de versiones distintas se
+/// v8: compresión server-side (`Compress`/`CompressStarted`/`CompressProgress`/
+/// `CompressOk`/`CompressErr`) para origen y destino en el mismo endpoint; el
+/// archivo no cruza el cable. Un cliente y un servidor de versiones distintas se
 /// rechazan en el handshake en vez de decodificar mal.
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 
 /// Tope de bytes por `Read`/`Write` de un stream. Un frame de datos tiene que
 /// entrar cómodo en [`MAX_PAYLOAD`], así que el cliente fragmenta y el servidor
@@ -114,6 +115,13 @@ const T_STREAM_ERR: u8 = 51;
 const T_COPY_SERVER_SIDE: u8 = 52;
 const T_COPY_PROGRESS: u8 = 53;
 const T_COPY_OK: u8 = 54;
+
+// Compresión server-side (96–100): el servidor empaqueta en su propio FS.
+const T_COMPRESS: u8 = 96;
+const T_COMPRESS_STARTED: u8 = 97;
+const T_COMPRESS_PROGRESS: u8 = 98;
+const T_COMPRESS_OK: u8 = 99;
+const T_COMPRESS_ERR: u8 = 100;
 
 // Transferencia de archivos (80–89): un `transfer_id` por archivo.
 const T_MANIFEST_OFFER: u8 = 80;
@@ -518,6 +526,42 @@ pub enum Frame {
         moved: bool,
     },
 
+    /// Comprime **en el servidor**: origen y destino viven en el mismo endpoint
+    /// y el cliente no ve los bytes del archivo (sólo el avance).
+    Compress {
+        req_id: u32,
+        /// Rutas absolutas del endpoint, ya normalizadas.
+        sources: Vec<PathBuf>,
+        output: PathBuf,
+        /// `0` = zstd, `1` = gzip, `2` = zip.
+        format: u8,
+        level: i32,
+    },
+    /// Arranque: totales para que la barra calcule el porcentaje.
+    CompressStarted {
+        req_id: u32,
+        total_bytes: u64,
+        files: usize,
+    },
+    /// Avance acumulado: el cliente no recibe datos del archivo.
+    CompressProgress {
+        req_id: u32,
+        done: u64,
+        files: usize,
+        current: PathBuf,
+    },
+    CompressOk {
+        req_id: u32,
+        bytes_in: u64,
+        bytes_out: u64,
+        files: usize,
+    },
+    CompressErr {
+        req_id: u32,
+        code: ErrorCode,
+        msg: String,
+    },
+
     /// Pedido de reanudación: el cliente pregunta qué hay en el `.part`.
     ManifestOffer {
         transfer_id: u32,
@@ -703,7 +747,8 @@ impl Frame {
             | Frame::DeepScan { req_id, .. }
             | Frame::CopyServerSide { req_id, .. }
             | Frame::GcParts { req_id, .. }
-            | Frame::PtyOpen { req_id, .. } => Some(*req_id),
+            | Frame::PtyOpen { req_id, .. }
+            | Frame::Compress { req_id, .. } => Some(*req_id),
             _ => None,
         }
     }
@@ -732,6 +777,10 @@ impl Frame {
             | Frame::CopyOk { req_id, .. }
             | Frame::GcOk { req_id, .. }
             | Frame::PtyOpenOk { req_id, .. }
+            | Frame::CompressStarted { req_id, .. }
+            | Frame::CompressProgress { req_id, .. }
+            | Frame::CompressOk { req_id, .. }
+            | Frame::CompressErr { req_id, .. }
             | Frame::ReqOk { req_id }
             | Frame::ReqErr { req_id, .. } => Some(*req_id),
             _ => None,
@@ -1097,6 +1146,63 @@ impl Wire for Frame {
                 w.u32(*req_id);
                 w.u64(*copied);
                 w.bool(*moved);
+            }
+            Frame::Compress {
+                req_id,
+                sources,
+                output,
+                format,
+                level,
+            } => {
+                w.u8(T_COMPRESS);
+                w.u32(*req_id);
+                w.u32(sources.len() as u32);
+                for source in sources {
+                    w.path(source);
+                }
+                w.path(output);
+                w.u8(*format);
+                w.i32(*level);
+            }
+            Frame::CompressStarted {
+                req_id,
+                total_bytes,
+                files,
+            } => {
+                w.u8(T_COMPRESS_STARTED);
+                w.u32(*req_id);
+                w.u64(*total_bytes);
+                w.u32(*files as u32);
+            }
+            Frame::CompressProgress {
+                req_id,
+                done,
+                files,
+                current,
+            } => {
+                w.u8(T_COMPRESS_PROGRESS);
+                w.u32(*req_id);
+                w.u64(*done);
+                w.u32(*files as u32);
+                w.path(current);
+            }
+            Frame::CompressOk {
+                req_id,
+                bytes_in,
+                bytes_out,
+                files,
+            } => {
+                w.u8(T_COMPRESS_OK);
+                w.u32(*req_id);
+                w.u64(*bytes_in);
+                w.u64(*bytes_out);
+                w.u32(*files as u32);
+            }
+            Frame::CompressErr { req_id, code, msg } => {
+                w.u8(T_COMPRESS_ERR);
+                w.u32(*req_id);
+                w.u8(code.code());
+                w.string(msg);
             }
             Frame::Hash {
                 req_id,
@@ -1476,6 +1582,47 @@ impl Wire for Frame {
                 req_id: r.u32("COPY_OK.req_id")?,
                 copied: r.u64("COPY_OK.copied")?,
                 moved: r.bool("COPY_OK.moved")?,
+            },
+            T_COMPRESS => {
+                let req_id = r.u32("COMPRESS.req_id")?;
+                let cantidad = r.u32("COMPRESS.sources")? as usize;
+                // Un tope duro: el pedido no puede traer más que una trama.
+                if cantidad > MAX_PAYLOAD / 4 {
+                    return Err("COMPRESS.sources: demasiadas rutas".to_string());
+                }
+                let mut sources = Vec::with_capacity(cantidad);
+                for _ in 0..cantidad {
+                    sources.push(r.path("COMPRESS.source")?);
+                }
+                Frame::Compress {
+                    req_id,
+                    sources,
+                    output: r.path("COMPRESS.output")?,
+                    format: r.u8("COMPRESS.format")?,
+                    level: r.i32("COMPRESS.level")?,
+                }
+            }
+            T_COMPRESS_STARTED => Frame::CompressStarted {
+                req_id: r.u32("COMPRESS_STARTED.req_id")?,
+                total_bytes: r.u64("COMPRESS_STARTED.total_bytes")?,
+                files: r.u32("COMPRESS_STARTED.files")? as usize,
+            },
+            T_COMPRESS_PROGRESS => Frame::CompressProgress {
+                req_id: r.u32("COMPRESS_PROGRESS.req_id")?,
+                done: r.u64("COMPRESS_PROGRESS.done")?,
+                files: r.u32("COMPRESS_PROGRESS.files")? as usize,
+                current: r.path("COMPRESS_PROGRESS.current")?,
+            },
+            T_COMPRESS_OK => Frame::CompressOk {
+                req_id: r.u32("COMPRESS_OK.req_id")?,
+                bytes_in: r.u64("COMPRESS_OK.bytes_in")?,
+                bytes_out: r.u64("COMPRESS_OK.bytes_out")?,
+                files: r.u32("COMPRESS_OK.files")? as usize,
+            },
+            T_COMPRESS_ERR => Frame::CompressErr {
+                req_id: r.u32("COMPRESS_ERR.req_id")?,
+                code: leer_codigo(&mut r, "COMPRESS_ERR.code")?,
+                msg: r.string("COMPRESS_ERR.msg")?,
             },
             T_HASH => Frame::Hash {
                 req_id: r.u32("HASH.req_id")?,
@@ -2210,6 +2357,35 @@ mod tests {
                 req_id: 21,
                 copied: 8192,
                 moved: false,
+            },
+            Frame::Compress {
+                req_id: 22,
+                sources: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
+                output: PathBuf::from("/tmp/a.tar.zst"),
+                format: 0,
+                level: 6,
+            },
+            Frame::CompressStarted {
+                req_id: 22,
+                total_bytes: 4096,
+                files: 2,
+            },
+            Frame::CompressProgress {
+                req_id: 22,
+                done: 2048,
+                files: 1,
+                current: PathBuf::from("/tmp/a"),
+            },
+            Frame::CompressOk {
+                req_id: 22,
+                bytes_in: 4096,
+                bytes_out: 1024,
+                files: 2,
+            },
+            Frame::CompressErr {
+                req_id: 22,
+                code: ErrorCode::Io,
+                msg: "no se pudo".to_string(),
             },
             Frame::Hash {
                 req_id: 13,

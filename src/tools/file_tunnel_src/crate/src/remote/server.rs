@@ -1037,6 +1037,18 @@ fn atender_pedido(
     {
         return copiar_en_servidor(canal, cfg, req_id, from, to, *move_source).map(|()| true);
     }
+    // Compresión server-side: el servidor empaqueta en su FS y manda progreso.
+    if let Frame::Compress {
+        sources,
+        output,
+        format,
+        level,
+        ..
+    } = frame
+    {
+        return comprimir_en_servidor(canal, cfg, req_id, sources, output, *format, *level)
+            .map(|()| true);
+    }
 
     let respuesta = match ejecutar_fs(frame, cfg, sesion) {
         Ok(respuesta) => respuesta,
@@ -1097,6 +1109,13 @@ fn validar_pedido(frame: &Frame) -> Result<(), String> {
         | Frame::Extents { path, .. } => vec![path],
         Frame::Rename { from, to, .. } => vec![from, to],
         Frame::DeepScan { root, .. } => vec![root],
+        Frame::Compress {
+            sources, output, ..
+        } => sources
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([output.as_path()])
+            .collect(),
         _ => Vec::new(),
     };
     for ruta in rutas {
@@ -1848,6 +1867,129 @@ fn cerrar_stream(sesion: &mut Sesion, stream: u32) -> Result<Frame, FsError> {
 
 /// Copia server-side: `rename` si es un mover y se puede, si no copia con
 /// progreso. `to` siempre es un temporal que pidió el cliente.
+/// `Compress`: empaqueta en el **servidor** con el mismo motor que el camino
+/// local. Manda `CompressStarted`/`CompressProgress` y termina con
+/// `CompressOk`/`CompressErr`. Un `Abort` del cliente cancela el hilo.
+fn comprimir_en_servidor(
+    canal: &mut dyn Canal<Frame>,
+    cfg: &mut ServerConfig,
+    req_id: u32,
+    sources: &[PathBuf],
+    output: &Path,
+    format: u8,
+    level: i32,
+) -> Result<(), Corte> {
+    let formato = match format {
+        0 => crate::archive::Format::Zstd,
+        1 => crate::archive::Format::Gzip,
+        2 => crate::archive::Format::Zip,
+        otro => {
+            let msg = format!("formato de compresión desconocido: {otro}");
+            let _ = canal.enviar(Frame::CompressErr {
+                req_id,
+                code: ErrorCode::Protocol,
+                msg,
+            });
+            return Ok(());
+        }
+    };
+    cfg.log.debug(&format!(
+        "compress {req_id} sources={} format={format} level={level}",
+        sources.len()
+    ));
+    let job = crate::archive::Job {
+        sources: sources
+            .iter()
+            .cloned()
+            .map(crate::archive::Source::Local)
+            .collect(),
+        destination: crate::archive::Destination::Local(output.to_path_buf()),
+        format: formato,
+        level,
+    };
+    let handle = crate::archive::spawn(job);
+    let mut done = 0u64;
+    loop {
+        match handle.rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(crate::archive::Event::Started { total_bytes, files }) => {
+                if canal
+                    .enviar(Frame::CompressStarted {
+                        req_id,
+                        total_bytes,
+                        files,
+                    })
+                    .is_err()
+                {
+                    return Err(Corte::SalidaCerrada);
+                }
+            }
+            Ok(crate::archive::Event::Progress {
+                delta,
+                files_done,
+                current,
+            }) => {
+                done += delta;
+                if canal
+                    .enviar(Frame::CompressProgress {
+                        req_id,
+                        done,
+                        files: files_done,
+                        current,
+                    })
+                    .is_err()
+                {
+                    return Err(Corte::SalidaCerrada);
+                }
+            }
+            Ok(crate::archive::Event::Finished { result, cancelled }) => {
+                let frame = match result {
+                    Ok(summary) => Frame::CompressOk {
+                        req_id,
+                        bytes_in: summary.bytes_in,
+                        bytes_out: summary.bytes_out,
+                        files: summary.files,
+                    },
+                    Err(msg) => Frame::CompressErr {
+                        req_id,
+                        code: if cancelled {
+                            ErrorCode::Aborted
+                        } else {
+                            ErrorCode::Io
+                        },
+                        msg: sanear(&msg),
+                    },
+                };
+                let _ = canal.enviar(frame);
+                return Ok(());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // El cliente puede mandar `Abort` mientras empaquetamos: se
+                // atiende sin bloquear y se corta el hilo de compresión.
+                while canal.hay_datos() {
+                    match canal.recibir() {
+                        Ok(Frame::Abort { .. }) => {
+                            handle.cancel.store(true, Ordering::SeqCst);
+                        }
+                        Ok(Frame::Ping { nonce, ttl }) => {
+                            if !responder_ping(canal, cfg, nonce, ttl) {
+                                return Err(Corte::SalidaCerrada);
+                            }
+                        }
+                        Ok(Frame::Pong { .. }) => {}
+                        Ok(_) => {}
+                        Err(ProtocolError::Closed) => {
+                            handle.cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
 fn copiar_en_servidor(
     canal: &mut dyn Canal<Frame>,
     cfg: &mut ServerConfig,
@@ -2340,7 +2482,7 @@ mod tests {
                 // H07: el servidor también sabe abrir un PTY.
                 assert_ne!(caps & Capability::Pty.bit(), 0);
                 assert_eq!(*caps, caps_del_backend().bits());
-                assert_eq!(*caps, 0x1ff, "todas: H05 Sparse + H07 Pty");
+                assert_eq!(*caps, 0x3ff, "todas: Sparse + Pty + Compress");
             }
             otro => panic!("la primera trama es el Hello, vino {otro:?}"),
         }

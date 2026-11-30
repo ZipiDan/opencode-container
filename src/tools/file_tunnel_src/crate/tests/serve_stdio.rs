@@ -161,7 +161,7 @@ fn el_hello_anuncia_capacidades_y_nada_de_listener() {
             assert_ne!(caps & 0b1000, 0, "caps={caps:#x}");
             assert_ne!(caps & 0b1_0000, 0, "Sparse, caps={caps:#x}");
             assert_ne!(caps & 0b1_0000_0000, 0, "Pty, caps={caps:#x}");
-            assert_eq!(caps, 0x1ff, "caps={caps:#x}");
+            assert_eq!(caps, 0x3ff, "caps={caps:#x}");
         }
         otro => panic!("esperaba Hello, vino {otro:?}"),
     }

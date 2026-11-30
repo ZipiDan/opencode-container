@@ -3,7 +3,7 @@
 
 [package]
 name = "file_tunnel"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Transferencia de archivos en dos paneles: modo local y cliente-servidor"

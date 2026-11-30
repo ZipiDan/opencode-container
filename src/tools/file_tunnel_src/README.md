@@ -44,7 +44,7 @@ file_tunnel /datos yo@host:/srv/datos --jump bastion,segundo   # multihop con ss
 | Cabecera | Una línea por panel con su carpeta actual (recortada al medio si no entra) |
 | Paneles | Zona 1 y Zona 2, con `../` arriba, carpetas primero y archivos con tamaño y fecha. Maximizados (`z`) agregan permisos, dueño:grupo, fecha con segundos y destino de los symlinks |
 | Cola | Vista de **pendientes** o **procesados** (`p`): origen, destino congelado, tamaño, operación y hora de fin. Vacía ocupa una línea; crece con los elementos hasta el 20% del alto, y con `o` se maximiza |
-| Estado | Una línea: porcentaje, velocidad en MB/s y Mb/s, archivos y ETA |
+| Estado | Una línea: porcentaje, velocidad en MB/s y Mb/s, archivos y ETA pegados a la izquierda, sobre una barra que ocupa todo el ancho (el texto no se mueve aunque cambie de largo y contrasta sobre la parte llena) |
 
 El panel con foco se marca con borde cian y `▸` en la cabecera.
 

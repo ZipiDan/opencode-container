@@ -316,6 +316,23 @@ El cliente prueba en ese orden y cae al siguiente con un aviso de una línea en
 la barra. Un fallo de conexión **no** aborta el arranque: la zona queda vacía
 con el motivo y la otra sigue usable.
 
+### Canales: control y bulk
+
+Cada zona remota negocia **dos canales** `FT/1` con el mismo servidor:
+
+- **control**: el enlace SSH (`serve --stdio`). Lo usan la navegación, el
+  shell (`Ctrl-S`) y las operaciones cortas.
+- **bulk**: un canal paralelo para compresión y transferencias. Se intenta
+  primero el **directo Noise** contra el listener (`--bind`); si no se puede,
+  se abre un **segundo canal SSH** sobre la **misma** conexión TCP
+  (`ControlMaster`, sin puerto nuevo); si tampoco, la zona usa el control para
+  todo.
+
+La barra muestra `modo: …` (control) y `bulk: …` con el resultado de la
+negociación (directo, segundo SSH o el motivo del fallo). Cada estado que
+muestra la barra queda en un **histórico acotado** (`App::status_history`) para
+la vista que vendrá.
+
 ### Deploy
 
 Antes de hablar `FT/1`, el cliente pregunta (`probe`) si el remoto ya tiene el

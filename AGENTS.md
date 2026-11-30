@@ -304,6 +304,11 @@ paso— y viaja en `src/tools/`.
   fallo de conexión no aborta el arranque: la zona queda vacía con el motivo.
   La barra muestra `modo: …` (p. ej. `directo (Noise) host:4096`) y el cwd
   remoto.
+- **Dos canales por zona remota**: `control` (SSH stdio) para navegación/shell
+  y `bulk` (directo Noise contra el listener o, si falla, un segundo canal SSH
+  con `ControlMaster` sobre la misma TCP) para compresión/transferencias. La
+  barra muestra `bulk: …` con el resultado de la negociación y cada estado que
+  muestra queda en un histórico acotado (`App::status_history`) para la TUI.
 - **Deploy**: `probe` + copia verificada del binario local a
   `~/.cache/file_tunnel/bin/<prefijo>/file_tunnel` (SHA-256, chequeo de
   arquitectura, `.tmp` + `rename`); `--no-deploy` lo salta y usa `exec`. Los

@@ -84,13 +84,19 @@ pub struct Opciones {
 
 /// Backend resuelto de una zona remota.
 ///
-/// Va en `Arc` porque la UI y el worker de transferencia lo comparten (H04-01).
+/// `backend` es el canal de **control** (navegación, shell, operaciones
+/// cortas). `bulk` es un canal **paralelo** para operaciones largas
+/// (compresión/transferencias): directo Noise si se pudo negociar o un
+/// segundo canal SSH; `None` si no hubo forma de abrirlo.
 pub struct Conexion {
     pub backend: Arc<dyn FsBackend>,
+    pub bulk: Option<Arc<dyn FsBackend>>,
     /// `$HOME` del remoto, si se pudo saber.
     pub home: Option<PathBuf>,
-    /// Cómo se llegó (`enlace SSH`, `exec`), para la barra de estado.
+    /// Cómo se llegó con el canal de control (`enlace SSH`, `exec`).
     pub modo: String,
+    /// Cómo quedó el canal paralelo, para la barra y el histórico.
+    pub bulk_modo: Option<String>,
     /// `None` si la zona quedó usable; si no, el motivo para la barra.
     pub error: Option<String>,
 }
@@ -99,8 +105,12 @@ pub struct Conexion {
 pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
     let mut ssh = SshOptions::from_endpoint(id);
     ssh.no_deploy = opts.no_deploy;
+    // El canal de control abre la conexión TCP y queda como `ControlMaster`;
+    // el segundo canal SSH (fallback del bulk) reusa esa misma TCP.
+    ssh.control_path = Some(ruta_control(id));
     let runner = SshRunner::new();
-    // Una cubeta por endpoint, compartida por las dos zonas (ADR-0006).
+    // Una cubeta por endpoint, compartida por las dos zonas y los dos canales
+    // (ADR-0006).
     let limite = opts.limitadores.para(id);
 
     // Probe + deploy: la falla no es fatal, decide si hay enlace o `exec`.
@@ -118,20 +128,62 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
         .collect();
 
     if let Ok(binario) = &outcome.resultado {
-        match enlazar(id, &ssh, opts, &runner, &binario.path, limite.clone()) {
-            Ok(resuelto) => {
-                if let Some(aviso) = resuelto.aviso {
-                    avisos.push(aviso);
+        match abrir_enlace_ssh(id, &ssh, opts, &runner, &binario.path, limite.clone(), true) {
+            Ok((control, home)) => {
+                let mut bulk: Option<Arc<dyn FsBackend>> = None;
+                let mut bulk_modo: Option<String> = None;
+
+                // 1) Canal paralelo nativo: Noise/TCP contra el listener.
+                #[cfg(feature = "direct")]
+                if let Some(destino) = control
+                    .listener()
+                    .and_then(|anunciado| destino_directo(id, anunciado))
+                {
+                    match desde_canal(id, &control, opts, &destino) {
+                        Ok((directo, aviso)) => {
+                            bulk_modo = Some(match &aviso {
+                                Some(nota) => format!("directo (Noise) {destino} · {nota}"),
+                                None => format!("directo (Noise) {destino}"),
+                            });
+                            if let Some(aviso) = aviso {
+                                avisos.push(aviso);
+                            }
+                            bulk = Some(Arc::new(directo));
+                        }
+                        Err(motivo) => avisos.push(format!("directo: {motivo}")),
+                    }
                 }
-                let modo = if resuelto.modo.starts_with("directo") {
-                    resuelto.modo
-                } else {
-                    format!("{} v{}", resuelto.modo, binario.version)
-                };
+
+                // 2) Fallback sin puerto nuevo: segundo canal SSH sobre la
+                //    misma conexión TCP (`ControlMaster`).
+                if bulk.is_none() {
+                    match abrir_enlace_ssh(
+                        id,
+                        &ssh,
+                        opts,
+                        &runner,
+                        &binario.path,
+                        limite.clone(),
+                        false,
+                    ) {
+                        Ok((segundo, _)) => {
+                            bulk = Some(Arc::new(segundo));
+                            bulk_modo = Some("segundo canal SSH".to_string());
+                        }
+                        Err(motivo) => {
+                            avisos.push(format!("segundo canal SSH: {motivo}"));
+                            bulk_modo = Some(format!("no disponible ({motivo})"));
+                        }
+                    }
+                }
+
+                let modo = format!("enlace SSH v{}", binario.version);
                 return Conexion {
-                    backend: resuelto.backend,
-                    home: resuelto.home,
+                    backend: Arc::new(control),
+                    bulk,
+                    home,
                     modo: con_limite(modo, opts),
+                    bulk_modo,
                     error: None,
                 };
             }
@@ -143,23 +195,27 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
     por_exec(id, &ssh, &runner, limite, avisos, opts)
 }
 
-/// `ssh host -- <bin> serve --stdio` y el handshake `Hello`/`HelloOk`.
-fn enlazar(
+/// `ssh host -- <bin> serve …` y el handshake `Hello`/`HelloOk`.
+///
+/// `con_both` decide si el servidor atiende también el listener directo (canal
+/// de control con `--bind`) o sólo stdio (segundo canal SSH de respaldo).
+fn abrir_enlace_ssh(
     id: &EndpointId,
     ssh: &SshOptions,
     opts: &Opciones,
     runner: &SshRunner,
     binario: &Path,
     limite: Option<Arc<TokenBucket>>,
-) -> Result<EnlaceResuelto, String> {
+    con_both: bool,
+) -> Result<(EnlaceBackend, Option<PathBuf>), String> {
     // Un solo argumento citado: el binario entra como `$1`, nunca interpolado
     // en el guion (C-01, ADR-0009). El techo de compresión del cliente viaja
     // para que lo que manda el servidor también lo respete.
     // Con `--bind` el servidor remoto atiende **dos frentes**: el stdin del
     // `ssh` (por donde viaja el token) y el listener directo (ADR-0017).
-    let mut guion = match opts.bind {
-        Some(direccion) => format!("exec \"$1\" serve --both --listen {direccion}"),
-        None => String::from("exec \"$1\" serve --stdio"),
+    let mut guion = match (con_both, opts.bind) {
+        (true, Some(direccion)) => format!("exec \"$1\" serve --both --listen {direccion}"),
+        _ => String::from("exec \"$1\" serve --stdio"),
     };
     if let Some(nivel) = opts.compress_max_level {
         guion.push_str(&format!(" --compress-max-level {nivel}"));
@@ -191,53 +247,17 @@ fn enlazar(
     let enlace = EnlaceBackend::new(canal, id.clone(), OPERACION)
         .map_err(|error| con_ssh(&errores, &error.to_string()))?;
     let home = enlace.home().map(Path::to_path_buf);
-
-    // Camino directo (H08-02): sólo si el operador pidió un listener y el
-    // servidor anunció una dirección alcanzable. El token viaja por **este**
-    // canal SSH, que ya autenticó el host.
-    #[cfg(feature = "direct")]
-    if let Some(destino) = enlace
-        .listener()
-        .and_then(|anunciado| destino_directo(id, anunciado))
-    {
-        match desde_canal(id, &enlace, opts, &destino, home.clone()) {
-            Ok(resuelto) => return Ok(resuelto),
-            Err(motivo) => {
-                // El canal SSH sirve igual: la zona no se queda sin enchufe.
-                return Ok(EnlaceResuelto {
-                    backend: Arc::new(enlace),
-                    home,
-                    modo: format!("enlace SSH (directo: {motivo})"),
-                    aviso: Some(format!("directo: {motivo}")),
-                });
-            }
-        }
-    }
-    Ok(EnlaceResuelto {
-        backend: Arc::new(enlace),
-        home,
-        modo: "enlace SSH".to_string(),
-        aviso: None,
-    })
+    Ok((enlace, home))
 }
 
-/// Lo que quedó: backend, `$HOME`, cómo se llegó y un aviso opcional.
-struct EnlaceResuelto {
-    backend: Arc<dyn FsBackend>,
-    home: Option<PathBuf>,
-    modo: String,
-    aviso: Option<String>,
-}
-
-/// Token + Noise + `EnlaceBackend` sobre el canal directo.
+/// Token + Noise + `EnlaceBackend` sobre el canal directo (bulk).
 #[cfg(feature = "direct")]
 fn desde_canal(
     id: &EndpointId,
     ssh: &EnlaceBackend,
     opts: &Opciones,
     destino: &str,
-    home: Option<PathBuf>,
-) -> Result<EnlaceResuelto, String> {
+) -> Result<(EnlaceBackend, Option<String>), String> {
     let token = token::generar()?;
     // El token sale por el canal SSH ya autenticado: nunca por `argv`.
     ssh.set_token(token)
@@ -248,16 +268,20 @@ fn desde_canal(
         .map_err(|error| format!("handshake del directo: {error}"))?;
     // Si el listener que se pidió no era loopback, el operador tiene que
     // enterarse en la barra (G3-05), no sólo en el `stderr` del servidor.
-    let aviso = aviso_expuesto(opts.bind);
-    Ok(EnlaceResuelto {
-        backend: Arc::new(directo),
-        home,
-        modo: match &aviso {
-            Some(nota) => format!("directo (Noise) {destino} · {nota}"),
-            None => format!("directo (Noise) {destino}"),
-        },
-        aviso,
-    })
+    Ok((directo, aviso_expuesto(opts.bind)))
+}
+
+/// Socket de `ControlMaster` único por proceso y endpoint.
+fn ruta_control(id: &EndpointId) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    id.to_string().hash(&mut hash);
+    std::env::temp_dir().join(format!(
+        "ft-ctl-{}-{:016x}.sock",
+        std::process::id(),
+        hash.finish()
+    ))
 }
 
 /// Aviso de exposición: un listener fuera de loopback da archivos **y shell**
@@ -318,8 +342,10 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
     match directo_manual(id, opts) {
         Ok((backend, home)) => Conexion {
             backend,
+            bulk: None,
             home,
             modo,
+            bulk_modo: None,
             error: None,
         },
         // Si además el listener expone, el aviso no se pierde por haber
@@ -333,8 +359,10 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
                 backend: Arc::new(SinEnlace {
                     motivo: "sin conexión directa",
                 }),
+                bulk: None,
                 home: None,
                 modo: "sin conexión".to_string(),
+                bulk_modo: None,
                 error: Some(sanear(&detalle)),
             }
         }
@@ -348,8 +376,10 @@ pub fn por_directo(_id: &EndpointId, _opts: &Opciones) -> Conexion {
         backend: Arc::new(SinEnlace {
             motivo: "sin enlace directo",
         }),
+        bulk: None,
         home: None,
         modo: "sin conexión".to_string(),
+        bulk_modo: None,
         error: Some(SIN_DIRECTO.to_string()),
     }
 }
@@ -398,16 +428,20 @@ fn por_exec(
     match ExecBackend::new(runner.clone(), id.clone(), ssh.clone()) {
         Ok(exec) => Conexion {
             backend: Arc::new(exec.con_limite(limite)),
+            bulk: None,
             home: home_remoto(runner, id, ssh),
             modo: con_limite(format!("exec{detalle}"), opts),
+            bulk_modo: None,
             error: None,
         },
         Err(error) => Conexion {
             backend: Arc::new(SinEnlace {
                 motivo: "sin conexión con el remoto",
             }),
+            bulk: None,
             home: None,
             modo: "sin conexión".to_string(),
+            bulk_modo: None,
             error: Some(format!("{}{detalle}", sanear(&error.to_string()))),
         },
     }

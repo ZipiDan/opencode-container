@@ -72,7 +72,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let idle = idle_text(app);
+    let idle = app.idle_status();
     let style = if app.message_text().is_some() {
         Style::default().fg(Color::Yellow)
     } else {
@@ -138,19 +138,6 @@ fn deletion_text(run: &DeletionRun) -> String {
         text.push_str(&format!("  · {}", sanitize(&run.current)));
     }
     text
-}
-
-fn idle_text(app: &App) -> String {
-    if let Some(message) = app.message_text() {
-        return message.to_string();
-    }
-    if let Some(summary) = &app.summary {
-        return summary.clone();
-    }
-    format!(
-        "Inactivo · {} pendientes · a agrega · F5 copia · F6 mueve · o cola · h ayuda",
-        app.pending_count()
-    )
 }
 
 #[cfg(test)]

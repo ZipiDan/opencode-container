@@ -15,6 +15,20 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 1.0.0 y núcleo `tunnel_core` 0.5.0
 
+### Fixed
+
+- **`file_tunnel` — compresión remoto→remoto en el mismo endpoint**: ahora se
+  hace **en el servidor** (protocolo `FT/1` v8: `Compress`, `CompressStarted`,
+  `CompressProgress`, `CompressOk`, `CompressErr`). El archivo ya no se
+  descarga al cliente para comprimirlo; sólo llega el avance. `zip` también lo
+  escribe el servidor. Cancelar (`Esc`) manda `Abort` y corta el empaquetado.
+- **`file_tunnel` — pantalla de la shell**: cada `Ctrl-S` (local, `ssh -t` o
+  PTY propia) arranca en una pantalla limpia; antes la salida de Zona 1 y Zona
+  2 se acumulaba en la pantalla normal.
+- **`file_tunnel` — `a`**: ya no bloquea el encolado con validaciones de
+  copia/movimiento (se evalúan al arrancar `F5`/`F6`) y no duplica un path que
+  ya está pendiente.
+
 ### Added
 
 - **`sqlite3` en la imagen**: cliente CLI de SQLite (Debian 3.46.1, un único

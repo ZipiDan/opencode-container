@@ -310,7 +310,7 @@ fn el_enlace_directo_completo_con_bootstrap_ssh() {
     let Some(env) = entorno() else {
         return;
     };
-    assert_eq!(VERSION, 7, "el cable del E2E");
+    assert_eq!(VERSION, 8, "el cable del E2E");
     assert!(
         binario_estatico().is_file(),
         "falta {}: corré build_static.sh",

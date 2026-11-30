@@ -12,7 +12,7 @@ sola ventana, con recuadros redondeados.
   **directo** por Noise sobre TCP. El servidor es el **mismo binario**
   (`serve`), se despliega solo por SSH y comparte el canal autenticado de
   `rosh_tunnel`/`port_tunnel` (`tunnel_core`) con token de un solo uso. Es el
-  primer release estable del programa (protocolo `FT/1` **7**).
+  primer release estable del programa (protocolo `FT/1` **8**).
 
 Ninguna de las dos zonas avisa si hay red de por medio: los paneles, la cola y
 las teclas son las mismas.
@@ -139,11 +139,14 @@ Los tres usan el mismo diálogo:
 - **Nivel**: arranca en el nivel por defecto **6**; rango 1–19 para zstd y 1–9
   para gzip y zip. Con el foco en el nivel, `←`/`→` lo ajusta.
 - **Destino**: `1` para Zona 1 o `2` para Zona 2 (la carpeta actual del panel).
-  Tanto el **origen** como el **destino** pueden ser remotos. Los orígenes
-  remotos se descargan a un temporal local antes de empaquetar; el paquete se
-  arma localmente y, si el destino es remoto, se sube al endpoint (temporal
-  `.ftpart` + `rename`). Así tar y zip comparten un único escritor (zip necesita
-  `Seek`, que un stream remoto no ofrece).
+  Tanto el **origen** como el **destino** pueden ser remotos. Si **todos** los
+  orígenes y el destino están en el **mismo endpoint**, la compresión se hace
+  **en el servidor** (protocolo v8): el cliente sólo recibe el avance y los
+  bytes del archivo no cruzan el cable. Si los orígenes son de otro endpoint (o
+  locales), se descargan/leen en un temporal local antes de empaquetar; el
+  paquete se arma localmente y, si el destino es remoto, se sube al endpoint
+  (temporal `.ftpart` + `rename`). Así tar y zip comparten un único escritor
+  (zip necesita `Seek`, que un stream remoto no ofrece).
   `Enter` recorre Nombre → Nivel → Destino; mientras el foco está en el nombre,
   los dígitos se escriben en el nombre.
 

@@ -107,3 +107,58 @@ fn comprime_origen_remoto_a_destino_remoto_por_el_enlace() {
     // La carpeta de origen no se tocó.
     assert!(Path::new(&origen.join("uno.txt")).exists());
 }
+
+#[test]
+fn comprime_en_el_servidor_sin_cruzar_el_archivo() {
+    let servidor = comun::Servidor::nuevo_en(tempfile::tempdir().unwrap(), "local@compress");
+    let dir = servidor.dir().to_path_buf();
+
+    // 1 MiB de texto repetido: si el archivo bajara al cliente, el cable
+    // crecería ~1 MiB aunque el .tar.zst final sea chico.
+    let origen = dir.join("grande.txt");
+    std::fs::write(&origen, vec![b'A'; 1024 * 1024]).unwrap();
+
+    let antes = servidor.cable();
+    let handle = archive::spawn_remote(
+        servidor.backend(),
+        vec![servidor.loc("grande.txt")],
+        servidor.loc("grande.tar.zst"),
+        Format::Zstd,
+        Format::Zstd.default_level(),
+    );
+    let recolectados = eventos(handle);
+    let resumen = recolectados
+        .iter()
+        .find_map(|event| match event {
+            Event::Finished {
+                result: Ok(resumen),
+                cancelled: false,
+            } => Some(resumen),
+            Event::Finished {
+                result: Err(error),
+                cancelled,
+            } => panic!("la compresión server-side falló (cancelado={cancelled}): {error}"),
+            _ => None,
+        })
+        .expect("la compresión server-side falló");
+    assert_eq!(resumen.files, 1);
+
+    let cruzo = servidor.cable().saturating_sub(antes);
+    assert!(
+        cruzo < 256 * 1024,
+        "el archivo cruzó el cable: {cruzo} bytes (debía comprimirse en el servidor)"
+    );
+
+    let paquete = dir.join("grande.tar.zst");
+    assert!(paquete.exists(), "no quedó el paquete en el servidor");
+    let reader = zstd::Decoder::new(std::fs::File::open(&paquete).unwrap()).unwrap();
+    let mut tar_archive = tar::Archive::new(reader);
+    let mut encontrado = false;
+    for entry in tar_archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().unwrap() == Path::new("grande.txt") {
+            encontrado = true;
+        }
+    }
+    assert!(encontrado, "el tar no trae grande.txt");
+}

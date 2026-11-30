@@ -112,11 +112,14 @@ pub enum Capability {
     /// El servidor sabe abrir un PTY con `$SHELL -l` (H07-02): es lo que
     /// habilita `Ctrl-S` sin `ssh -t` en las zonas de enlace.
     Pty = 8,
+    /// El servidor comprime **en su propio FS** (`Compress`): origen y destino
+    /// en el mismo endpoint no cruzan los bytes por el cable.
+    Compress = 9,
 }
 
 impl Capability {
     /// Todas, en el orden de los bits. Es la lista que usan `all()` y los tests.
-    pub const TODAS: [Capability; 9] = [
+    pub const TODAS: [Capability; 10] = [
         Capability::Rename,
         Capability::SetTimes,
         Capability::SetMode,
@@ -126,6 +129,7 @@ impl Capability {
         Capability::List,
         Capability::Stat,
         Capability::Pty,
+        Capability::Compress,
     ];
 
     pub fn bit(self) -> u32 {
@@ -248,6 +252,29 @@ pub trait WriteSink: Write + Send {
     /// Hay que llamarlo **antes del primer `write`**: la marca viaja en cada
     /// trama de datos. Los backends que no comprimen no hacen nada.
     fn set_already_compressed(&mut self, _already: bool) {}
+}
+
+/// Suceso de una compresión **server-side**: el cliente no ve los bytes, sólo
+/// el avance. `done` es acumulado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompressEvent {
+    Started {
+        total_bytes: u64,
+        files: usize,
+    },
+    Progress {
+        done: u64,
+        files: usize,
+        current: PathBuf,
+    },
+}
+
+/// Resultado de una compresión server-side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompressSummary {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub files: usize,
 }
 
 /// Una operación de filesystem. La usan `app.rs` y `transfer.rs`.
@@ -432,6 +459,25 @@ pub trait FsBackend: Send + Sync {
     /// ¿Sabe abrir un PTY? La UI elige `ssh -t` o el PTY propio con esto.
     fn supports_pty(&self) -> bool {
         false
+    }
+
+    /// Comprime **en el servidor** rutas del mismo endpoint, sin que los bytes
+    /// del archivo crucen el cable.
+    ///
+    /// `sources` y `output` tienen que ser del endpoint de este backend. El
+    /// avance llega por `progress`; `cancel` lo consulta el bucle y el cliente
+    /// manda `Abort` cuando el usuario cancela. Sin la capacidad
+    /// [`Capability::Compress`] el llamador cae al camino con temporal local.
+    fn compress_remote(
+        &self,
+        _sources: &[Location],
+        _output: &Location,
+        _format: crate::archive::Format,
+        _level: i32,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _progress: &mut dyn FnMut(CompressEvent),
+    ) -> Result<CompressSummary, FsError> {
+        Err(no_soportado("comprimir en el servidor"))
     }
 
     /// Toma el lock del destino (`O_EXCL` sobre `<part>.lock`). Un segundo
@@ -1130,7 +1176,7 @@ mod tests {
         }
         assert_eq!(todas, CapabilitySet::all(), "0x1ff: todas");
         let todas = CapabilitySet::all();
-        assert_eq!(todas.bits(), 0x1ff, "9 capacidades");
+        assert_eq!(todas.bits(), 0x3ff, "10 capacidades");
         for cap in Capability::TODAS {
             assert!(todas.contains(cap), "{cap:?}");
         }

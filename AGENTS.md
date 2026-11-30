@@ -284,7 +284,7 @@ remoto estable** (H01–H09; gates G1 aprobado, G2 aprobado con notas y G3
 aprobado con los fixes de G3-01…G3-12; el E2E real está registrado en
 `documents/reports/e2e-2026-11-29.md`). El servidor es el **mismo binario**
 (`file_tunnel serve`) y el enlace
-propio `FT/1` (VERSION **7**) corre sobre SSH (`stdin`/`stdout` del `ssh`) o
+propio `FT/1` (VERSION **8**) corre sobre SSH (`stdin`/`stdout` del `ssh`) o
 sobre **Noise/TCP** reusando `tunnel_core` con un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
 estático (x86_64-musl, 2.49 MB) se construye con `crate/build_static.sh` —que

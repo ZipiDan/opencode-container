@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{create_temp, Format, CANCELLED};
 use crate::fs as vfs;
 use crate::fs::EntryKind;
-use crate::remote::backend::FsBackend;
+use crate::remote::backend::{CompressEvent, FsBackend, FsError};
 use crate::remote::location::Location;
 use crate::remote::protocol::instante_de;
 
@@ -129,6 +129,70 @@ pub fn spawn(job: Job) -> Handle {
         .name("file_tunnel-archive".to_string())
         .spawn(move || run(job, tx, worker_cancel))
         .expect("no se pudo crear el hilo de compresión");
+
+    Handle { rx, cancel }
+}
+
+/// Comprime **en el servidor** (origen y destino del mismo endpoint): el
+/// cliente no recibe los bytes del archivo, sólo el avance por `CompressProgress`.
+pub fn spawn_remote(
+    backend: Arc<dyn FsBackend>,
+    sources: Vec<Location>,
+    output: Location,
+    format: Format,
+    level: i32,
+) -> Handle {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+
+    thread::Builder::new()
+        .name("file_tunnel-archive-remote".to_string())
+        .spawn(move || {
+            let mut previo = 0u64;
+            let mut progreso = |evento: CompressEvent| match evento {
+                CompressEvent::Started { total_bytes, files } => {
+                    let _ = tx.send(Event::Started { total_bytes, files });
+                }
+                CompressEvent::Progress {
+                    done,
+                    files,
+                    current,
+                } => {
+                    let delta = done.saturating_sub(previo);
+                    previo = done;
+                    let _ = tx.send(Event::Progress {
+                        delta,
+                        files_done: files,
+                        current,
+                    });
+                }
+            };
+            let resultado = backend.compress_remote(
+                &sources,
+                &output,
+                format,
+                level,
+                &worker_cancel,
+                &mut progreso,
+            );
+            let cancelado = worker_cancel.load(Ordering::SeqCst)
+                || matches!(resultado, Err(FsError::Cancelled));
+            let resultado = match resultado {
+                Ok(summary) => Ok(Summary {
+                    bytes_in: summary.bytes_in,
+                    files: summary.files,
+                    bytes_out: summary.bytes_out,
+                }),
+                Err(FsError::Cancelled) => Err(CANCELLED.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = tx.send(Event::Finished {
+                result: resultado,
+                cancelled: cancelado,
+            });
+        })
+        .expect("no se pudo crear el hilo de compresión remota");
 
     Handle { rx, cancel }
 }

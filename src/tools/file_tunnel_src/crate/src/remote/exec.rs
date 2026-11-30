@@ -478,6 +478,9 @@ impl FsBackend for ExecBackend {
             Capability::List | Capability::Stat => self.utilities.stat_gnu,
             // El modo `exec` no tiene canal propio: la shell va por `ssh -t`.
             Capability::Pty => false,
+            // `exec` no comprime en el servidor: cae al camino con temporal
+            // local del cliente.
+            Capability::Compress => false,
         }
     }
 }

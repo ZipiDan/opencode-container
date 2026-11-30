@@ -15,8 +15,8 @@ pub mod compress;
 pub mod extract;
 
 pub use compress::{
-    default_name, output_name, spawn, Destination, Event, Handle, Job, RemoteSource, RemoteUpload,
-    Source, Summary,
+    default_name, output_name, spawn, spawn_remote, Destination, Event, Handle, Job, RemoteSource,
+    RemoteUpload, Source, Summary,
 };
 pub use extract::{spawn_extract, ExtractEvent, ExtractHandle, ExtractJob, ExtractSummary, Kind};
 

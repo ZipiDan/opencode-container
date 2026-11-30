@@ -31,6 +31,12 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **`file_tunnel` — dos canales por zona remota**: `control` (SSH stdio) para
+  navegación/shell y `bulk` (directo Noise contra el listener, o un segundo
+  canal SSH con `ControlMaster` sobre la misma conexión TCP) para compresión y
+  transferencias. El resultado de la negociación se muestra en la barra
+  (`bulk: …`) y cada estado queda en un histórico acotado
+  (`App::status_history`) para la vista que vendrá.
 - **`sqlite3` en la imagen**: cliente CLI de SQLite (Debian 3.46.1, un único
   paquete nuevo porque `libsqlite3-0` ya viene con Python) para consultar bases
   sin escribir un script de Python: `-header -column`, `.mode json` y

@@ -11,6 +11,7 @@
 //! - los conflictos se resuelven antes de arrancar, así el worker no necesita
 //!   preguntar nada a mitad de la copia.
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -651,6 +652,11 @@ pub struct Zona {
     pub spec: ZoneSpec,
     /// Compartido con el worker de transferencia (`arc` clonado por trabajo).
     pub backend: Arc<dyn FsBackend>,
+    /// Canal paralelo para operaciones largas (compresión/transferencias).
+    /// `None` = se usa `backend` para todo.
+    pub bulk: Option<Arc<dyn FsBackend>>,
+    /// Cómo quedó el canal paralelo, para la barra y el histórico.
+    pub bulk_modo: Option<String>,
     /// Cómo se conectó (`local`, `enlace SSH`, `exec`), para la barra.
     pub modo: String,
     /// `None` si el backend responde; si no, por qué no hay enlace.
@@ -667,7 +673,7 @@ impl Zona {
     /// motivo en `error` y sin entradas, y la otra sigue usable. Sólo una ruta
     /// local inválida sigue siendo fatal (como antes de H03).
     fn resolver(mut spec: ZoneSpec, remotas: &Opciones) -> io::Result<Zona> {
-        let (backend, modo, error, home) = match spec.location.clone() {
+        let (backend, bulk, modo, bulk_modo, error, home) = match spec.location.clone() {
             Location::Local(path) => {
                 // El local valida al arrancar y **canonicaliza** la carpeta: así
                 // `file_tunnel .` muestra la ruta absoluta en la cabecera (no un
@@ -675,7 +681,9 @@ impl Zona {
                 spec.location = absolute_dir(&path)?;
                 (
                     Arc::new(LocalBackend::new()) as Arc<dyn FsBackend>,
+                    None,
                     "local".to_string(),
+                    None,
                     None,
                     None,
                 )
@@ -683,14 +691,16 @@ impl Zona {
             Location::Remote { endpoint, .. } => {
                 // `file-tunnel://` es el listener directo (token por `stdin`,
                 // sin SSH); `ssh://` y `exec://` hacen el bootstrap y, si el
-                // servidor anuncia listener, intentan el directo (H08).
+                // servidor anuncia listener, negocian el canal paralelo.
                 let conexion = match spec.transport {
                     TransportHint::Direct => conexion::por_directo(&endpoint, remotas),
                     _ => conexion::por_ssh(&endpoint, remotas),
                 };
                 (
                     conexion.backend,
+                    conexion.bulk,
                     conexion.modo,
+                    conexion.bulk_modo,
                     conexion.error,
                     conexion.home,
                 )
@@ -700,6 +710,8 @@ impl Zona {
         Ok(Zona {
             spec,
             backend,
+            bulk,
+            bulk_modo,
             modo,
             error,
             cwd,
@@ -730,6 +742,16 @@ struct DeepScanRun {
     index: usize,
     scanned: usize,
 }
+
+/// Entrada del histórico de estados que se mostraron en la barra.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub at: SystemTime,
+    pub text: String,
+}
+
+/// Tope del histórico de estados (para la TUI que vendrá).
+const MAX_STATUS_HISTORY: usize = 500;
 
 pub struct App {
     pub panes: [Pane; 2],
@@ -787,6 +809,10 @@ pub struct App {
     session_wall: Option<SystemTime>,
     /// Filtro de cola con el que se lanzó la tanda (si había búsqueda activa).
     session_filter: Option<String>,
+    /// Histórico acotado de los estados que mostró la barra (para la TUI).
+    pub status_history: VecDeque<StatusEntry>,
+    /// Último estado registrado, para no duplicar entradas consecutivas.
+    last_status: Option<String>,
 }
 
 impl App {
@@ -848,6 +874,8 @@ impl App {
             session_started: None,
             session_wall: None,
             session_filter: None,
+            status_history: VecDeque::new(),
+            last_status: None,
         };
         app.reload_pane(0);
         app.reload_pane(1);
@@ -863,6 +891,15 @@ impl App {
     /// El `Arc` del backend de una ruta: es lo que se le pasa al worker.
     fn backend_arc(&self, path: &Location) -> Arc<dyn FsBackend> {
         Arc::clone(&self.zonas[self.zona_de(path)].backend)
+    }
+
+    /// `Arc` del canal paralelo (bulk) para operaciones largas; si la zona no
+    /// tiene bulk, cae al de control.
+    fn backend_arc_bulk(&self, path: &Location) -> Arc<dyn FsBackend> {
+        let zona = &self.zonas[self.zona_de(path)];
+        zona.bulk
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&zona.backend))
     }
 
     /// Zona de una ruta: la del endpoint para un remoto, la primera local para
@@ -910,7 +947,13 @@ impl App {
             .iter()
             .zip(self.panes.iter())
             .filter(|(zona, _)| !zona.spec.is_local())
-            .map(|(zona, panel)| format!("modo: {} · remoto: {}", zona.modo, panel.cwd))
+            .map(|(zona, panel)| {
+                let bulk = match &zona.bulk_modo {
+                    Some(modo) => format!(" · bulk: {modo}"),
+                    None => String::new(),
+                };
+                format!("modo: {} · remoto: {}{bulk}", zona.modo, panel.cwd)
+            })
             .collect();
         (!partes.is_empty()).then(|| partes.join("  ·  "))
     }
@@ -1725,6 +1768,40 @@ impl App {
 
     pub fn message_text(&self) -> Option<&str> {
         self.message.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// Texto que muestra la barra cuando no hay una operación en curso.
+    pub fn idle_status(&self) -> String {
+        if let Some(message) = self.message_text() {
+            return message.to_string();
+        }
+        if let Some(summary) = &self.summary {
+            return summary.clone();
+        }
+        format!(
+            "Inactivo · {} pendientes · a agrega · F5 copia · F6 mueve · o cola · h ayuda",
+            self.pending_count()
+        )
+    }
+
+    /// Registra en el histórico el estado idle cuando cambia. Las operaciones
+    /// en curso no se registran: serían cientos de ticks de progreso.
+    fn registrar_estado(&mut self) {
+        if self.is_busy() || self.deep_scan.is_some() {
+            return;
+        }
+        let actual = self.idle_status();
+        if self.last_status.as_deref() == Some(actual.as_str()) {
+            return;
+        }
+        if self.status_history.len() >= MAX_STATUS_HISTORY {
+            self.status_history.pop_front();
+        }
+        self.status_history.push_back(StatusEntry {
+            at: SystemTime::now(),
+            text: actual.clone(),
+        });
+        self.last_status = Some(actual);
     }
 
     fn set_message(&mut self, text: impl Into<String>) {
@@ -2715,8 +2792,8 @@ impl App {
                         None,
                     ),
                     already_compressed: item.already_compressed,
-                    origin: self.backend_arc(&item.source),
-                    destino: self.backend_arc(&item.target),
+                    origin: self.backend_arc_bulk(&item.source),
+                    destino: self.backend_arc_bulk(&item.target),
                 }
             })
             .collect();
@@ -2855,7 +2932,7 @@ impl App {
                 .map(|&index| self.queue[index].source.clone())
                 .collect();
             archive::spawn_remote(
-                self.backend_arc(&target),
+                self.backend_arc_bulk(&target),
                 locations,
                 target.clone(),
                 format,
@@ -3701,6 +3778,7 @@ impl App {
         if changed {
             self.redraw = true;
         }
+        self.registrar_estado();
     }
 
     fn finish_transfer(&mut self, cancelled: bool) {
@@ -4358,9 +4436,13 @@ mod tests {
         let endpoint = EndpointId::parse("h").unwrap();
         let raiz = Location::remote(endpoint.clone(), RemotePath::new("/r").unwrap());
         let archivo = Location::remote(endpoint.clone(), RemotePath::new("/r/x.txt").unwrap());
-        let llamado = std::sync::Arc::new(AtomicBool::new(false));
-        let backend: Arc<dyn FsBackend> = Arc::new(RemotoQueComprime {
-            llamado: Arc::clone(&llamado),
+        let control_llamado = Arc::new(AtomicBool::new(false));
+        let bulk_llamado = Arc::new(AtomicBool::new(false));
+        let control: Arc<dyn FsBackend> = Arc::new(RemotoQueComprime {
+            llamado: Arc::clone(&control_llamado),
+        });
+        let bulk: Arc<dyn FsBackend> = Arc::new(RemotoQueComprime {
+            llamado: Arc::clone(&bulk_llamado),
         });
         let zona_remota = Zona {
             spec: ZoneSpec {
@@ -4368,7 +4450,9 @@ mod tests {
                 transport: TransportHint::Ssh,
                 home: false,
             },
-            backend,
+            backend: control,
+            bulk: Some(bulk),
+            bulk_modo: Some("directo (Noise) h:1".to_string()),
             modo: "enlace SSH".to_string(),
             error: None,
             cwd: raiz.clone(),
@@ -4377,6 +4461,8 @@ mod tests {
         let zona_local = Zona {
             spec: ZoneSpec::local(dir.path()),
             backend: Arc::new(LocalBackend::new()),
+            bulk: None,
+            bulk_modo: None,
             modo: "local".to_string(),
             error: None,
             cwd: Location::local(dir.path()),
@@ -4408,9 +4494,28 @@ mod tests {
         }
         assert!(app.compression.is_none(), "la compresión no terminó");
         assert!(
-            llamado.load(Ordering::SeqCst),
-            "el App no comprimió en el servidor"
+            bulk_llamado.load(Ordering::SeqCst),
+            "el canal bulk no comprimió en el servidor"
         );
+        assert!(
+            !control_llamado.load(Ordering::SeqCst),
+            "el canal de control no debía comprimir"
+        );
+    }
+
+    #[test]
+    fn el_historico_guarda_los_estados_de_la_barra() {
+        let (_dir, mut app) = setup();
+        app.tick();
+        app.set_message("hola histórico");
+        app.tick();
+        assert!(
+            app.status_history
+                .iter()
+                .any(|entrada| entrada.text.contains("hola histórico")),
+            "el estado no quedó en el histórico"
+        );
+        assert!(!app.status_history.is_empty());
     }
 
     #[test]

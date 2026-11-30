@@ -28,6 +28,7 @@ use file_tunnel_core::remote::conexion::{self, Opciones};
 use file_tunnel_core::remote::endpoint::EndpointId;
 use file_tunnel_core::remote::location::{Location, RemotePath};
 use file_tunnel_core::remote::Limitadores;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 const VARS: [&str; 4] = ["FT_E2E_HOST", "FT_E2E_PORT", "FT_E2E_USER", "FT_E2E_KEY"];
@@ -141,7 +142,14 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
 
     let conexion = conexion::por_ssh(&env.endpoint, &opciones());
     assert_eq!(conexion.error, None, "{:?}", conexion.modo);
-    eprintln!("e2e_compresion: modo {}", conexion.modo);
+    eprintln!(
+        "e2e_compresion: modo {} · bulk {:?}",
+        conexion.modo, conexion.bulk_modo
+    );
+    assert!(
+        conexion.bulk_modo.is_some(),
+        "tenía que negociar el canal paralelo (segundo SSH con bind=None)"
+    );
 
     // El "remoto" es el mismo host: el servidor ve el path absoluto.
     let remoto = TempDir::new().expect("carpeta remota");
@@ -152,7 +160,10 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
     std::os::unix::fs::symlink("uno.txt", origen.join("enlace")).expect("symlink");
 
     let paquete = remoto.path().join("paquete.tar.zst");
-    let backend = conexion.backend;
+    let backend = conexion
+        .bulk
+        .clone()
+        .unwrap_or_else(|| Arc::clone(&conexion.backend));
     let handle = archive::spawn_remote(
         backend,
         vec![loc(&env.endpoint, &origen)],

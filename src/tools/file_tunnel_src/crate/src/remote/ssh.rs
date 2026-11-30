@@ -72,6 +72,9 @@ pub struct SshOptions {
     /// El timeout del enlace **directo** no vive acá: es del transporte
     /// (H08) y el CLI lo sigue parseando como `--direct-timeout`.
     pub command_timeout: Duration,
+    /// Socket de `ControlMaster` de OpenSSH: el segundo canal SSH reusa la
+    /// misma conexión TCP en vez de abrir otra. `None` = sin multiplexado.
+    pub control_path: Option<PathBuf>,
 }
 
 impl Default for SshOptions {
@@ -83,6 +86,7 @@ impl Default for SshOptions {
             server_path: None,
             connect_timeout: CONNECT_TIMEOUT,
             command_timeout: COMMAND_TIMEOUT,
+            control_path: None,
         }
     }
 }
@@ -232,6 +236,17 @@ impl SshRunner {
         args.push(OsString::from("ServerAliveInterval=15"));
         args.push(OsString::from("-o"));
         args.push(OsString::from("ServerAliveCountMax=3"));
+        if let Some(control) = &opts.control_path {
+            // `auto`: el primer `ssh` crea el master y el segundo reusa la
+            // misma conexión TCP. `ControlPersist` mantiene el master un rato
+            // si el canal de control muere, para que el segundo sobreviva.
+            args.push(OsString::from("-o"));
+            args.push(OsString::from("ControlMaster=auto"));
+            args.push(OsString::from("-o"));
+            args.push(OsString::from(format!("ControlPath={}", control.display())));
+            args.push(OsString::from("-o"));
+            args.push(OsString::from("ControlPersist=60"));
+        }
         if !opts.jump.is_empty() {
             let saltos: Vec<String> = opts.jump.iter().map(|salto| salto.to_string()).collect();
             args.push(OsString::from("-J"));

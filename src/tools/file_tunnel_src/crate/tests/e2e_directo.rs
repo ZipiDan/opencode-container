@@ -33,7 +33,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use file_tunnel_core::remote::backend::LocalBackend;
+use file_tunnel_core::remote::backend::{FsBackend, LocalBackend};
 use file_tunnel_core::remote::conexion::Opciones;
 use file_tunnel_core::remote::location::{Location, RemotePath};
 use file_tunnel_core::remote::manifest::ManifestV1;
@@ -45,6 +45,14 @@ use tempfile::TempDir;
 
 /// Las dos obligatorias.
 const REQUERIDAS: [&str; 2] = ["FT_E2E_SSHD", "FT_E2E_IP"];
+
+/// Canal **directo** (bulk): el segundo canal que negocia `por_ssh`.
+fn directo(conexion: &conexion::Conexion) -> &dyn FsBackend {
+    conexion
+        .bulk
+        .as_deref()
+        .expect("el canal directo debía negociarse")
+}
 
 struct Entorno {
     sshd: PathBuf,
@@ -322,16 +330,15 @@ fn el_enlace_directo_completo_con_bootstrap_ssh() {
     // 1) Bootstrap real: probe + deploy + `serve --both --listen ip:0`.
     let conexion = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(conexion.error, None, "{:?}", conexion.modo);
+    let bulk_modo = conexion.bulk_modo.as_deref().unwrap_or("");
     assert!(
-        conexion.modo.contains("directo"),
-        "tenía que usar el enlace directo, no stdio: {}",
-        conexion.modo
+        bulk_modo.contains("directo"),
+        "tenía que negociar el enlace directo: {bulk_modo}"
     );
     // La barra muestra la dirección del listener (Noise en loopback del host).
     assert!(
-        conexion.modo.contains(&env.ip.to_string()),
-        "modo sin la IP del listener: {}",
-        conexion.modo
+        bulk_modo.contains(&env.ip.to_string()),
+        "modo sin la IP del listener: {bulk_modo}"
     );
 
     // 2) FS real sobre Noise: list, mkdir, rename, borrar.
@@ -340,7 +347,7 @@ fn el_enlace_directo_completo_con_bootstrap_ssh() {
         id.clone(),
         RemotePath::new(remoto.path()).expect("ruta remota"),
     );
-    let backend = &conexion.backend;
+    let backend = directo(&conexion);
     std::fs::write(remoto.path().join("uno.txt"), b"uno").expect("escribir");
     let entradas = backend.list(&raiz, false).expect("list por el directo");
     assert!(entradas.iter().any(|entrada| entrada.name == "uno.txt"));
@@ -396,7 +403,15 @@ fn corte_y_reanudacion_sobre_el_directo() {
     //    cliente a mitad de camino).
     let primera = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(primera.error, None, "{:?}", primera.modo);
-    assert!(primera.modo.contains("directo"), "{}", primera.modo);
+    assert!(
+        primera
+            .bulk_modo
+            .as_deref()
+            .unwrap_or("")
+            .contains("directo"),
+        "{:?}",
+        primera.bulk_modo
+    );
     let cancel = AtomicBool::new(false);
     let mut escritos = 0u64;
     let mut progreso = |bytes: u64, _loc: &Location| {
@@ -408,7 +423,7 @@ fn corte_y_reanudacion_sobre_el_directo() {
     let corte = relay::copiar(
         &LocalBackend::new(),
         &Location::local(&origen),
-        primera.backend.as_ref(),
+        directo(&primera),
         &destino,
         &OpcionesCopia {
             verify: true,
@@ -428,18 +443,26 @@ fn corte_y_reanudacion_sobre_el_directo() {
 
     // 3) Reconexión: se suelta la sesión y se hace un bootstrap nuevo (token y
     //    sesión Noise nuevos, como al reiniciar).
-    let modo_primera = primera.modo.clone();
+    let modo_primera = primera.bulk_modo.clone();
     drop(primera);
     let segunda = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(segunda.error, None, "{:?}", segunda.modo);
-    assert!(segunda.modo.contains("directo"), "{}", segunda.modo);
-    assert_ne!(modo_primera, String::new());
+    assert!(
+        segunda
+            .bulk_modo
+            .as_deref()
+            .unwrap_or("")
+            .contains("directo"),
+        "{:?}",
+        segunda.bulk_modo
+    );
+    assert!(modo_primera.is_some());
 
     let mut nada = |_bytes: u64, _loc: &Location| {};
     relay::copiar(
         &LocalBackend::new(),
         &Location::local(&origen),
-        segunda.backend.as_ref(),
+        directo(&segunda),
         &destino,
         &OpcionesCopia {
             verify: true,
@@ -489,8 +512,7 @@ fn gc_de_temporales_por_el_directo() {
 
     let sesion = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(sesion.error, None, "{:?}", sesion.modo);
-    let gc = sesion
-        .backend
+    let gc = directo(&sesion)
         .gc_parts(&raiz, Duration::from_secs(7 * 24 * 3600))
         .expect("gc por el directo");
     assert_eq!(gc.removed, 1, "{gc:?}");

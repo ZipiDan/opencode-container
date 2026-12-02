@@ -171,7 +171,39 @@ el uid/gid numérico no viaja por el protocolo: queda el del usuario que corre
 `file_tunnel`. ZIP conserva permisos y symlinks, pero no uid/gid y el mtime tiene
 resolución de 2 segundos (limitación del formato). Los archivos especiales se omiten. Si dos orígenes traen el mismo
 nombre de primer nivel, el segundo entra como `nombre.1` para no pisarse al
-extraer. Se escribe en un temporal `O_EXCL` y se renombra al final.
+extraer. Se escribe en un temporal `O_EXCL` y se renombra al final; si la
+operación se cancela o falla, ese temporal se borra (ver *Temporales huérfanos*).
+
+## Temporales huérfanos (`.ftpart`)
+
+Comprimir escribe en un temporal oculto junto al destino
+(`.<nombre>.ftpart.<pid>.<n>`) y lo renombra al nombre final cuando termina.
+Cancelar (`Esc`, `Ctrl-C` o el `y` del diálogo de salida) **borra el temporal**:
+el worker lo elimina al salir del alcance, también si falla o si el hilo revienta.
+Y al salir con una tarea en curso, `file_tunnel` cancela y **espera** a que el
+worker cierre (hasta 5 s) antes de terminar, en vez de matar el hilo a mitad de
+escritura. Sólo quedan huérfanos si el proceso muere sin poder limpiar
+(`kill -9`, corte de luz) o si el worker no contesta en esa ventana.
+
+Para encontrarlos bajo el home (los temporales de un job en curso tienen fecha
+de modificación fresca, así que el filtro por edad nunca los toca):
+
+```bash
+# inventario: fecha, tamaño y ruta
+find "$HOME" -xdev -type f -name '*.ftpart*' \
+  -printf '%TY-%Tm-%Td %TH:%TM %10s B  %p\n' 2>/dev/null | sort
+
+# total
+find "$HOME" -xdev -type f -name '*.ftpart*' -printf '%s\n' 2>/dev/null \
+  | awk '{b+=$1} END {printf "%d archivos, %.1f MiB\n", NR, b/1048576}'
+
+# borrar los que llevan más de una hora (muestra qué borra)
+find "$HOME" -xdev -type f -name '*.ftpart*' -mmin +60 -print -delete
+```
+
+`-xdev` no cruza a otros filesystems. Si `$TMPDIR` cae bajo el home, la copia de
+orígenes remotos también aparece ahí como `.file_tunnel-stage-*` (se borra al
+terminar o al cancelar).
 
 ## Descomprimir (Ctrl+D)
 
@@ -297,9 +329,10 @@ conserva: es una foto del árbol.
 `q` (o `F10`) sale sin cambiar nada. `Q` sale dejando indicada la carpeta de la
 zona con foco. Con una transferencia, compresión, descompresión o borrado en
 curso los dos piden confirmación (`[y] salir y cancelar`), porque salir cancela
-la tarea. Un proceso hijo no puede cambiar el directorio del shell que lo
-lanzó, así que `file_tunnel` escribe esa carpeta en el archivo indicado por
-`--cwd-file <ruta>` y una función de shell hace el `cd`:
+la tarea; al confirmar se espera a que el worker borre su temporal antes de
+cerrar (ver *Temporales huérfanos*). Un proceso hijo no puede cambiar el
+directorio del shell que lo lanzó, así que `file_tunnel` escribe esa carpeta en
+el archivo indicado por `--cwd-file <ruta>` y una función de shell hace el `cd`:
 
 ```bash
 ft() {

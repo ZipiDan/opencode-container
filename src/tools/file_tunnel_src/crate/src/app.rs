@@ -38,6 +38,9 @@ use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
 pub const MESSAGE_LIFETIME: Duration = Duration::from_secs(6);
 /// Cadencia de la UI cuando hay algo en curso (transferencia, conteo, aviso).
 pub const TICK: Duration = Duration::from_millis(100);
+/// Cuánto se espera a que el worker cancele y borre su temporal antes de
+/// salir igual (un worker colgado no puede dejar la app sin cerrarse).
+pub const QUIT_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -830,6 +833,9 @@ pub struct App {
     pub status_history: VecDeque<StatusEntry>,
     /// `e`: histórico expandido y navegable. `None` es la barra de una línea.
     pub status_view: Option<StatusView>,
+    /// Salida confirmada con una tarea en curso: `(with_dir, desde cuándo)`.
+    /// Se sale cuando el worker terminó de cancelar y borrar su temporal.
+    quit_after_cancel: Option<(bool, Instant)>,
     /// Último estado registrado, para no duplicar entradas consecutivas.
     last_status: Option<String>,
 }
@@ -896,6 +902,7 @@ impl App {
             session_filter: None,
             status_history: VecDeque::new(),
             status_view: None,
+            quit_after_cancel: None,
             last_status: None,
         };
         app.reload_pane(0);
@@ -1910,17 +1917,16 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.redraw = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.transfer.is_some() {
-                self.cancel_transfer();
-            } else if self.compression.is_some() {
-                self.cancel_compression();
-            } else if self.decompression.is_some() {
-                self.cancel_decompression();
-            } else if self.deletion.is_some() {
-                self.cancel_deletion();
+            if self.is_busy() {
+                self.cancel_running();
             } else {
                 self.should_quit = true;
             }
+            return;
+        }
+
+        // Cancelando para salir: sólo queda esperar a que el worker limpie.
+        if self.quit_after_cancel.is_some() {
             return;
         }
 
@@ -2395,9 +2401,34 @@ impl App {
         self.quit_now(with_dir);
     }
 
+    /// Salida confirmada: cancela y **espera** a que el worker borre su
+    /// temporal. Salir en el acto deja el `.ftpart` de la compresión huérfano:
+    /// el hilo muere con el proceso antes de limpiar.
+    fn start_quit(&mut self, with_dir: bool) {
+        self.cancel_running();
+        if !self.is_busy() {
+            self.quit_now(with_dir);
+            return;
+        }
+        self.quit_after_cancel = Some((with_dir, Instant::now()));
+    }
+
+    /// Sale cuando la tarea cancelada ya terminó, o cuando se agotó la espera
+    /// (`QUIT_GRACE`): un worker que no contesta no puede colgar la salida.
+    fn finish_pending_quit(&mut self) {
+        let Some((with_dir, since)) = self.quit_after_cancel else {
+            return;
+        };
+        if self.is_busy() && since.elapsed() < QUIT_GRACE {
+            return;
+        }
+        self.quit_now(with_dir);
+    }
+
     /// Sale ya: con `with_dir` deja la carpeta de la zona con foco para que el
     /// wrapper haga `cd` (un proceso no puede cambiar el cwd del shell padre).
     fn quit_now(&mut self, with_dir: bool) {
+        self.quit_after_cancel = None;
         self.chosen_directory = with_dir.then(|| self.current_zone_dir());
         self.should_quit = true;
     }
@@ -3516,10 +3547,7 @@ impl App {
             Dialog::ConfirmQuit { with_dir } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.dialog = None;
-                    // Si terminó mientras el diálogo estaba abierto, no hay
-                    // nada que cancelar.
-                    self.cancel_running();
-                    self.quit_now(with_dir);
+                    self.start_quit(with_dir);
                 }
                 _ => self.dialog = None,
             },
@@ -3895,6 +3923,7 @@ impl App {
             self.redraw = true;
         }
         self.registrar_estado();
+        self.finish_pending_quit();
     }
 
     fn finish_transfer(&mut self, cancelled: bool) {
@@ -6592,6 +6621,11 @@ mod tests {
             Some(Dialog::ConfirmQuit { with_dir: true })
         ));
         press(&mut app, KeyCode::Char('y'));
+        assert!(
+            !app.should_quit,
+            "primero espera a que el worker cancele y borre su temporal"
+        );
+        wait_finish(&mut app);
         assert!(app.should_quit, "confirmar sale");
         assert!(
             app.chosen_directory.is_some(),

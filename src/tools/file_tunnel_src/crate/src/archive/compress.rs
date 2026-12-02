@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{create_temp, Format, CANCELLED};
+use super::{create_temp, Format, TempFile, CANCELLED};
 use crate::fs as vfs;
 use crate::fs::EntryKind;
 use crate::remote::backend::{CompressEvent, FsBackend, FsError};
@@ -550,22 +550,18 @@ fn build(
         return Err(CANCELLED.to_string());
     }
     let (temp, file) = create_temp(output)?;
-    let result = match format {
+    // Si algo falla (cancelación, error de escritura, panic) el temporal se
+    // borra solo: nunca queda un `.ftpart` huérfano junto al destino.
+    let mut guard = TempFile::new(temp.clone());
+    let mut summary = match format {
         Format::Zip => write_zip(sources, &temp, file, level, tx, cancel),
         _ => write_archive(sources, &temp, file, format, level, tx, cancel),
-    };
-    match result {
-        Ok(mut summary) => {
-            fs::rename(&temp, output)
-                .map_err(|err| format!("no se pudo renombrar {}: {err}", output.display()))?;
-            summary.bytes_out = fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
-            Ok(summary)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error)
-        }
-    }
+    }?;
+    fs::rename(&temp, output)
+        .map_err(|err| format!("no se pudo renombrar {}: {err}", output.display()))?;
+    guard.keep();
+    summary.bytes_out = fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
+    Ok(summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1403,6 +1399,69 @@ mod tests {
         )));
     }
 
+    /// Bytes que no comprimen: con ceros zstd terminaría antes del primer
+    /// aviso y la cancelación no probaría nada.
+    fn pseudoaleatorio(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// Cancelar a mitad de la escritura no deja el `.ftpart` huérfano junto al
+    /// destino: el `TempFile` lo borra al salir del alcance.
+    #[test]
+    fn cancelar_a_mitad_borra_el_temporal() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("grande.bin");
+        std::fs::write(&source, pseudoaleatorio(48 << 20)).unwrap();
+        let output = dir.path().join("paquete.tar.zst");
+
+        let handle = spawn(Job {
+            sources: vec![Source::Local(source)],
+            destination: Destination::Local(output.clone()),
+            format: Format::Zstd,
+            level: Format::Zstd.default_level(),
+        });
+        let mut pedido = false;
+        let mut terminado = None;
+        for event in handle.rx.iter() {
+            match event {
+                // El primer aviso llega después del primer MiB: queda mucha
+                // escritura por delante.
+                Event::Progress { .. } if !pedido => {
+                    handle.cancel.store(true, Ordering::SeqCst);
+                    pedido = true;
+                }
+                Event::Finished { result, cancelled } => {
+                    terminado = Some((result, cancelled));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let (result, cancelled) = terminado.expect("el worker no avisó el final");
+        assert!(cancelled, "el aviso dice que se canceló");
+        assert!(
+            result.unwrap_err().contains(CANCELLED),
+            "el error viene envuelto con el origen"
+        );
+        assert!(!output.exists(), "no hay archivo final a medias");
+        let restos: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("ftpart"))
+            .collect();
+        assert!(restos.is_empty(), "quedó el temporal huérfano: {restos:?}");
+    }
+
     #[test]
     fn cancelar_antes_de_empezar_no_deja_archivo() {
         let dir = tempfile::tempdir().unwrap();
@@ -1604,3 +1663,4 @@ mod tests {
         );
     }
 }
+

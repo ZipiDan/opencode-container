@@ -20,7 +20,7 @@ pub use compress::{
 };
 pub use extract::{spawn_extract, ExtractEvent, ExtractHandle, ExtractJob, ExtractSummary, Kind};
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -106,4 +106,31 @@ pub(crate) fn create_temp(output: &Path) -> Result<(PathBuf, File), String> {
         "no se pudo crear un temporal único en {}",
         parent.display()
     ))
+}
+
+/// Temporal que se borra solo si nadie lo consumió con `keep`: cubre la
+/// cancelación, cualquier error y hasta un panic del worker sin repetir el
+/// `remove_file` en cada rama.
+pub(crate) struct TempFile {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl TempFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, kept: false }
+    }
+
+    /// El `rename` al destino final salió bien: el temporal ya no existe.
+    pub(crate) fn keep(&mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }

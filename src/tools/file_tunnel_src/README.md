@@ -82,8 +82,8 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
 | `Esc` | Cerrar diálogo, cancelar la transferencia, cortar el conteo de `S` o salir de la cola |
-| `F10` / `q` | Salir sin cambiar de carpeta |
-| `Q` | Salir dejando la carpeta de la zona con foco para hacer `cd` (ver abajo) |
+| `F10` / `q` | Salir sin cambiar de carpeta. Con una tarea en curso pide confirmación: salir la cancela |
+| `Q` | Salir dejando la carpeta de la zona con foco para hacer `cd` (ver abajo); con una tarea en curso también pide confirmación |
 
 `F5`/`F6` con la cola vacía agregan primero el elemento bajo el cursor, para
 copiar o mover de un tirón. `Insert` agrega o quita de la cola y es la forma de
@@ -295,7 +295,9 @@ conserva: es una foto del árbol.
 ## Salir con `Q` e integración con el shell
 
 `q` (o `F10`) sale sin cambiar nada. `Q` sale dejando indicada la carpeta de la
-zona con foco. Un proceso hijo no puede cambiar el directorio del shell que lo
+zona con foco. Con una transferencia, compresión, descompresión o borrado en
+curso los dos piden confirmación (`[y] salir y cancelar`), porque salir cancela
+la tarea. Un proceso hijo no puede cambiar el directorio del shell que lo
 lanzó, así que `file_tunnel` escribe esa carpeta en el archivo indicado por
 `--cwd-file <ruta>` y una función de shell hace el `cd`:
 

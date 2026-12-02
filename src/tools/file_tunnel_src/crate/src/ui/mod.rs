@@ -30,6 +30,12 @@ pub const MIN_HEIGHT: u16 = 18;
 
 const HEADER_HEIGHT: u16 = 4; // borde + 2 líneas + borde
 const STATUS_HEIGHT: u16 = 3; // borde + 1 línea + borde
+
+/// Fila de la cabecera que muestra la ruta de `zone` (0 = Zona 1, 1 = Zona 2).
+/// El editor de ruta (teclas `1`/`2`) se cuelga justo debajo de esa línea.
+pub fn header_zone_row(zone: usize) -> u16 {
+    1 + zone as u16
+}
 const EMPTY_QUEUE_HEIGHT: u16 = 3; // borde + 1 línea + borde
 const QUEUE_PERCENT: u16 = 20;
 const PANES_MIN_HEIGHT: u16 = 6;
@@ -286,5 +292,12 @@ mod tests {
         let zones = layout_zones(area, 0, None);
         assert!(zones.left.width > 0 && zones.right.width > 0);
         assert_eq!(zones.status.bottom(), area.bottom());
+    }
+
+    #[test]
+    fn las_lineas_de_zona_entran_en_la_cabecera() {
+        for zone in 0..2 {
+            assert!(header_zone_row(zone) < HEADER_HEIGHT - 1);
+        }
     }
 }

@@ -396,7 +396,8 @@ paso— y viaja en `src/tools/`.
   autocompletado por `Tab` (una coincidencia la escribe; varias muestran una
   lista navegable con `↑`/`↓`), validación contra el disco (`is_dir`, admite
   `~` y rutas relativas a la zona), `Enter` aplica y enfoca esa zona, `Esc`
-  descarta (con la lista abierta el primer `Esc` sólo la cierra).
+  descarta (con la lista abierta el primer `Esc` sólo la cierra). El diálogo se
+  cuelga de la cabecera a todo el ancho, justo debajo de la línea de su zona.
 - **Salida `Q`**: igual que `q` pero escribe la carpeta de la zona con foco en
   `--cwd-file <ruta>` para que una función de shell haga `cd`; sin el flag sale
   como `q`. Un proceso no puede cambiar el cwd del shell padre.

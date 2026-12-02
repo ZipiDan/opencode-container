@@ -765,3 +765,37 @@ fn el_dialogo_de_conflicto_nombra_el_destino() {
     assert!(screen.contains("renombrar"));
     assert_eq!(app.focus, Focus::Left);
 }
+
+/// Fila (0-based) de la primera línea del volcado que contiene `needle`.
+fn row_of(screen: &str, needle: &str) -> usize {
+    screen
+        .lines()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("no encontré {needle}:\n{screen}"))
+}
+
+#[test]
+fn el_editor_de_ruta_cuelga_de_la_linea_de_su_zona() {
+    let (_dir, mut app) = setup(1);
+
+    press(&mut app, KeyCode::Char('1'));
+    let screen = render(&mut app, 100, 30);
+    assert_eq!(
+        row_of(&screen, "Ir a carpeta · Zona 1"),
+        row_of(&screen, "▸ Zona 1") + 1,
+        "el editor de la Zona 1 va justo debajo de su línea:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Zona 2  /"),
+        "la caja tapa la línea de la Zona 2:\n{screen}"
+    );
+
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('2'));
+    let screen = render(&mut app, 100, 30);
+    assert_eq!(
+        row_of(&screen, "Ir a carpeta · Zona 2"),
+        row_of(&screen, "Zona 2  /") + 1,
+        "el editor de la Zona 2 va justo debajo de su línea:\n{screen}"
+    );
+}

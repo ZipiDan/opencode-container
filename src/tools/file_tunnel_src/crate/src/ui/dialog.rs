@@ -28,28 +28,49 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (title, width_cap) = title_and_cap(dialog);
 
-    let width = area
-        .width
-        .saturating_sub(8)
-        .min(width_cap)
-        .max(30)
-        .min(area.width);
+    let width = dialog_width(area, dialog, width_cap);
     let inner_width = width.saturating_sub(2) as usize;
     let lines = body(dialog, app, inner_width);
-
-    let height = (lines.len() as u16 + 2)
-        .min(area.height.saturating_sub(1))
-        .max(5)
-        .min(area.height);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let rect = Rect::new(x, y, width, height);
+    let rect = dialog_rect(area, dialog, width, lines.len() as u16);
 
     frame.render_widget(Clear, rect);
     let block = zone_block(zone_title(format!(" {title} "), true), true);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Ancho de la caja. El editor de ruta ocupa la fila entera de la cabecera que
+/// tapa: si fuera más angosto, la línea de la otra zona asomaría por los
+/// costados. El resto se centra con 4 columnas de margen.
+fn dialog_width(area: Rect, dialog: &Dialog, width_cap: u16) -> u16 {
+    if matches!(dialog, Dialog::Path { .. }) {
+        return area.width;
+    }
+    area.width
+        .saturating_sub(8)
+        .min(width_cap)
+        .max(30)
+        .min(area.width)
+}
+
+/// Caja del diálogo. El editor de ruta se cuelga de la línea de su zona en la
+/// cabecera (justo debajo, tapando la línea siguiente); el resto se centra.
+fn dialog_rect(area: Rect, dialog: &Dialog, width: u16, lines: u16) -> Rect {
+    if let Dialog::Path { zone, .. } = dialog {
+        let y = area.y + super::header_zone_row(*zone) + 1;
+        // Nunca se sale por abajo: en terminales chicas se recorta el alto.
+        let height = (lines + 2).max(5).min(area.bottom().saturating_sub(y));
+        return Rect::new(area.x, y, width, height.max(1));
+    }
+
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let height = (lines + 2)
+        .min(area.height.saturating_sub(1))
+        .max(5)
+        .min(area.height);
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
 }
 
 fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {

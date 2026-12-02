@@ -250,7 +250,9 @@ listado original con su cursor.
 
 `1` y `2` abren el editor de la ruta de la Zona 1 y la Zona 2, sin importar dónde
 esté el foco. La casilla arranca **con la ruta actual** (y `/` final) para
-seguir escribiendo encima; `Ctrl-U` la limpia si querés empezar de cero.
+seguir escribiendo encima; `Ctrl-U` la limpia si querés empezar de cero. El
+diálogo se cuelga de la cabecera, justo debajo de la línea de su zona y a todo
+el ancho, así que no hay que buscarlo en el centro de la pantalla.
 
 - **`Enter`** valida y aplica: tiene que ser una carpeta existente. Acepta rutas
   absolutas, relativas a la carpeta actual de esa zona y `~` para el home. Si no

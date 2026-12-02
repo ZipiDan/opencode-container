@@ -103,6 +103,7 @@ fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
         Dialog::ConfirmDelete { .. } => ("Confirmar borrado", 74),
         Dialog::Decompress { .. } => ("Descomprimir", 80),
         Dialog::ConfirmBulkDelete { .. } => ("Eliminar archivos", 78),
+        Dialog::ConfirmQuit { .. } => ("Salir con una tarea en curso", 78),
         Dialog::Conflict { .. } => ("Conflicto de destino", 82),
         Dialog::Error { .. } => ("Error", 78),
     }
@@ -134,6 +135,7 @@ fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
             bytes,
         } => bulk_delete_lines(*items, *files, *bytes),
         Dialog::Conflict { indexes, pos } => conflict_lines(app, indexes, *pos, width),
+        Dialog::ConfirmQuit { .. } => confirm_quit_lines(app, width),
         Dialog::Error { title, lines } => error_lines(title, lines, width),
     }
 }
@@ -540,6 +542,29 @@ fn confirm_delete_lines(path: &Location, is_dir: bool, width: usize) -> Vec<Line
         Span::raw(" cancelar"),
     ]));
     lines
+}
+
+fn confirm_quit_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let operacion = app.running_operation().unwrap_or("una operación");
+    vec![
+        Line::from(format!("Hay {operacion} en curso.")),
+        Line::from(""),
+        Line::styled(
+            fit("Si salís ahora, se cancela.", width),
+            Style::default().fg(Color::Yellow),
+        ),
+        Line::styled(
+            fit("Lo que falte queda sin hacer.", width),
+            Style::default().fg(Color::Yellow),
+        ),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[y]", Style::default().fg(Color::Cyan)),
+            Span::raw(" salir y cancelar        "),
+            Span::styled("[Esc]", Style::default().fg(Color::Cyan)),
+            Span::raw(" seguir trabajando"),
+        ]),
+    ]
 }
 
 fn conflict_lines(app: &App, indexes: &[usize], pos: usize, width: usize) -> Vec<Line<'static>> {

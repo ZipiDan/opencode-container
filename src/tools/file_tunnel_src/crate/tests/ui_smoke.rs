@@ -834,6 +834,22 @@ fn e_expande_el_historial_y_lo_colapsa_dejando_el_foco() {
 }
 
 #[test]
+fn salir_con_una_tarea_corriendo_pide_confirmacion() {
+    let (_dir, mut app) = setup(1);
+    app.panes[0].cursor = 1; // archivo00.txt
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Char('q'));
+
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("Salir con una tarea en curso"), "{screen}");
+    assert!(screen.contains("Hay una transferencia en curso."), "{screen}");
+    assert!(screen.contains("Si salís ahora, se cancela."), "{screen}");
+    assert!(screen.contains("[y] salir y cancelar"), "{screen}");
+    assert!(screen.contains("[Esc] seguir trabajando"), "{screen}");
+}
+
+#[test]
 fn el_historial_no_lista_la_linea_de_reposo() {
     let (_dir, mut app) = setup(1);
     app.tick(); // un tick en reposo no agrega nada

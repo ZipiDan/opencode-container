@@ -363,7 +363,9 @@ paso— y viaja en `src/tools/`.
   `Ctrl-S` entrega la terminal al shell del usuario (`$SHELL`) en la carpeta del
   panel y, al salir, recarga los paneles (una búsqueda profunda se conserva),
   `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
-  en `--cwd-file` para que el wrapper haga `cd`, `Esc` cancela o sale de la cola.
+  en `--cwd-file` para que el wrapper haga `cd` (con una tarea en curso los dos
+  piden confirmación en un diálogo, porque salir la cancela), `Esc` cancela o
+  sale de la cola.
 - **Semántica**: origen y destino se congelan al encolar; los conflictos se
   preguntan **antes** de arrancar (sobrescribir/saltar/renombrar/aplicar a
   todos); copia a `.ftpart` + rename; recursivo con permisos y mtime; symlinks

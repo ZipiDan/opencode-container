@@ -372,6 +372,11 @@ pub enum Dialog {
         files: usize,
         bytes: u64,
     },
+    /// `q`/`Q` con una operación en curso: salir la cancela, así que se pide
+    /// confirmación. `with_dir` recuerda si la salida era la de `Q`.
+    ConfirmQuit {
+        with_dir: bool,
+    },
     Conflict {
         indexes: Vec<usize>,
         pos: usize,
@@ -1775,11 +1780,38 @@ impl App {
         }
     }
 
+    /// Operación en curso, con el nombre que usan los avisos. El orden importa:
+    /// sólo hay una a la vez.
+    pub fn running_operation(&self) -> Option<&'static str> {
+        if self.transfer.is_some() {
+            Some("una transferencia")
+        } else if self.compression.is_some() {
+            Some("una compresión")
+        } else if self.decompression.is_some() {
+            Some("una descompresión")
+        } else if self.deletion.is_some() {
+            Some("un borrado")
+        } else {
+            None
+        }
+    }
+
     fn is_busy(&self) -> bool {
-        self.transfer.is_some()
-            || self.compression.is_some()
-            || self.decompression.is_some()
-            || self.deletion.is_some()
+        self.running_operation().is_some()
+    }
+
+    /// Cancela la operación en curso, si hay: es lo que hace `Esc` y lo que se
+    /// pide al salir con una tarea corriendo.
+    fn cancel_running(&mut self) {
+        if self.transfer.is_some() {
+            self.cancel_transfer();
+        } else if self.compression.is_some() {
+            self.cancel_compression();
+        } else if self.decompression.is_some() {
+            self.cancel_decompression();
+        } else if self.deletion.is_some() {
+            self.cancel_deletion();
+        }
     }
 
     pub fn message_text(&self) -> Option<&str> {
@@ -2353,42 +2385,31 @@ impl App {
         }
     }
 
-    fn blocked_by_operation(&mut self) -> bool {
-        if self.transfer.is_some() {
-            self.set_message("transferencia en curso: Esc para cancelar");
-            return true;
+    /// `q`/`Q`: con una operación en curso no sale de golpe; pide confirmación
+    /// porque salir la cancela.
+    fn ask_quit(&mut self, with_dir: bool) {
+        if self.is_busy() {
+            self.dialog = Some(Dialog::ConfirmQuit { with_dir });
+            return;
         }
-        if self.compression.is_some() {
-            self.set_message("compresión en curso: Esc para cancelar");
-            return true;
-        }
-        if self.decompression.is_some() {
-            self.set_message("descompresión en curso: Esc para cancelar");
-            return true;
-        }
-        if self.deletion.is_some() {
-            self.set_message("borrado en curso: Esc para cancelar");
-            return true;
-        }
-        false
+        self.quit_now(with_dir);
+    }
+
+    /// Sale ya: con `with_dir` deja la carpeta de la zona con foco para que el
+    /// wrapper haga `cd` (un proceso no puede cambiar el cwd del shell padre).
+    fn quit_now(&mut self, with_dir: bool) {
+        self.chosen_directory = with_dir.then(|| self.current_zone_dir());
+        self.should_quit = true;
     }
 
     fn request_quit(&mut self) {
-        if self.blocked_by_operation() {
-            return;
-        }
-        self.chosen_directory = None;
-        self.should_quit = true;
+        self.ask_quit(false);
     }
 
     /// `Q`: sale dejando la carpeta de la zona con foco para que el wrapper
-    /// haga `cd` (un proceso no puede cambiar el cwd del shell padre).
+    /// haga `cd`.
     fn request_quit_with_dir(&mut self) {
-        if self.blocked_by_operation() {
-            return;
-        }
-        self.chosen_directory = Some(self.current_zone_dir());
-        self.should_quit = true;
+        self.ask_quit(true);
     }
 
     /// Carpeta elegida con `Q` como URI (`ZoneSpec::to_uri`): ruta plana en
@@ -2474,20 +2495,8 @@ impl App {
     }
 
     fn escape(&mut self) {
-        if self.transfer.is_some() {
-            self.cancel_transfer();
-            return;
-        }
-        if self.compression.is_some() {
-            self.cancel_compression();
-            return;
-        }
-        if self.decompression.is_some() {
-            self.cancel_decompression();
-            return;
-        }
-        if self.deletion.is_some() {
-            self.cancel_deletion();
+        if self.is_busy() {
+            self.cancel_running();
             return;
         }
         if self.focus == Focus::Queue {
@@ -3500,6 +3509,17 @@ impl App {
                     if let Err(message) = self.start_deletion() {
                         self.set_message(message);
                     }
+                }
+                _ => self.dialog = None,
+            },
+            // Salir con una tarea corriendo la cancela: sólo `y` confirma.
+            Dialog::ConfirmQuit { with_dir } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.dialog = None;
+                    // Si terminó mientras el diálogo estaba abierto, no hay
+                    // nada que cancelar.
+                    self.cancel_running();
+                    self.quit_now(with_dir);
                 }
                 _ => self.dialog = None,
             },
@@ -6547,16 +6567,43 @@ mod tests {
     }
 
     #[test]
-    fn q_no_sale_mientras_hay_transferencia() {
+    fn q_con_una_tarea_corriendo_pide_confirmacion() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
         press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::F(5));
+        assert!(app.transfer.is_some());
+
         press(&mut app, KeyCode::Char('q'));
+        assert!(!app.should_quit, "primero pregunta");
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmQuit { with_dir: false })
+        ));
+
+        press(&mut app, KeyCode::Esc);
         assert!(!app.should_quit);
-        assert!(app
-            .message_text()
-            .unwrap()
-            .contains("transferencia en curso"));
+        assert!(app.dialog.is_none());
+        assert!(app.transfer.is_some(), "seguir trabajando no cancela nada");
+
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmQuit { with_dir: true })
+        ));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.should_quit, "confirmar sale");
+        assert!(
+            app.chosen_directory.is_some(),
+            "`Q` deja la carpeta para el `cd`"
+        );
+    }
+
+    #[test]
+    fn q_sin_tareas_sale_sin_preguntar() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit);
+        assert!(app.dialog.is_none());
     }
 }

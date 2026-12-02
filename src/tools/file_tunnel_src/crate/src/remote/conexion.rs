@@ -25,6 +25,7 @@ use tunnel_wire::compress;
 
 use super::backend::{Capability, FsBackend, FsError, WriteSink};
 use super::child::{ChildTransport, Errores};
+use super::credencial::Credenciales;
 use super::deploy::{BootEvent, Bootstrap};
 #[cfg(feature = "direct")]
 use super::direct;
@@ -75,6 +76,9 @@ pub struct Opciones {
     pub idle_timeout: Duration,
     /// `--session-lifetime` del servidor (`None` = sin tope).
     pub session_lifetime: Option<Duration>,
+    /// Contraseñas de la sesión, por endpoint: las guarda el arranque cuando
+    /// el servidor las pide.
+    pub credenciales: Credenciales,
     /// Binario que se despliega al remoto; `None` = el ejecutable actual.
     ///
     /// Lo usa el E2E para desplegar el binario estático (`build_static.sh`) en
@@ -99,12 +103,18 @@ pub struct Conexion {
     pub bulk_modo: Option<String>,
     /// `None` si la zona quedó usable; si no, el motivo para la barra.
     pub error: Option<String>,
+    /// El servidor pide contraseña y no había ninguna: el arranque la pide (en
+    /// la terminal, antes de la TUI) y reintenta esta misma conexión.
+    pub pide_password: bool,
 }
 
 /// Enlace `FT/1` sobre SSH, con `exec` como red de seguridad.
 pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
     let mut ssh = SshOptions::from_endpoint(id);
     ssh.no_deploy = opts.no_deploy;
+    // Si el arranque ya pidió la contraseña, viaja en todos los canales del
+    // endpoint (probe, deploy, enlace, bulk y shell).
+    ssh.password = opts.credenciales.password(id);
     // El canal de control abre la conexión TCP y queda como `ControlMaster`;
     // el segundo canal SSH (fallback del bulk) reusa esa misma TCP.
     ssh.control_path = Some(ruta_control(id));
@@ -185,6 +195,7 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
                     modo: con_limite(modo, opts),
                     bulk_modo,
                     error: None,
+                    pide_password: false,
                 };
             }
             // El handshake o el `spawn` fallaron: se cae a `exec` (invariante 3
@@ -192,7 +203,17 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
             Err(motivo) => avisos.push(format!("enlace: {motivo}")),
         }
     }
-    por_exec(id, &ssh, &runner, limite, avisos, opts)
+    let mut conexion = por_exec(id, &ssh, &runner, limite, avisos, opts);
+    // La detección sale de lo último que dijo `ssh`: si el servidor todavía
+    // acepta `password`, se le pide al usuario en vez de dejarlo en «permiso
+    // denegado» (que suena definitivo y no lo es). Vale también cuando ya se
+    // mandó una y la rechazó: el arranque la vuelve a pedir, con tope de
+    // intentos.
+    conexion.pide_password = conexion
+        .error
+        .as_deref()
+        .is_some_and(super::ssh::admite_password);
+    conexion
 }
 
 /// `ssh host -- <bin> serve …` y el handshake `Hello`/`HelloOk`.
@@ -347,6 +368,7 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
             modo,
             bulk_modo: None,
             error: None,
+            pide_password: false,
         },
         // Si además el listener expone, el aviso no se pierde por haber
         // fallado la conexión (G3-05).
@@ -364,6 +386,7 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
                 modo: "sin conexión".to_string(),
                 bulk_modo: None,
                 error: Some(sanear(&detalle)),
+                pide_password: false,
             }
         }
     }
@@ -381,6 +404,7 @@ pub fn por_directo(_id: &EndpointId, _opts: &Opciones) -> Conexion {
         modo: "sin conexión".to_string(),
         bulk_modo: None,
         error: Some(SIN_DIRECTO.to_string()),
+        pide_password: false,
     }
 }
 
@@ -433,6 +457,7 @@ fn por_exec(
             modo: con_limite(format!("exec{detalle}"), opts),
             bulk_modo: None,
             error: None,
+            pide_password: false,
         },
         Err(error) => Conexion {
             backend: Arc::new(SinEnlace {
@@ -443,6 +468,7 @@ fn por_exec(
             modo: "sin conexión".to_string(),
             bulk_modo: None,
             error: Some(format!("{}{detalle}", sanear(&error.to_string()))),
+            pide_password: false,
         },
     }
 }
@@ -624,6 +650,7 @@ mod tests {
             direct_timeout: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(3600),
             session_lifetime: None,
+            credenciales: Default::default(),
             binario: None,
         };
         let mut ssh = SshOptions::from_endpoint(&endpoint());

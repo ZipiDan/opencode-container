@@ -13,8 +13,15 @@
 //! ssh -T -o BatchMode=yes -o ConnectTimeout=N [-J a,b] [-p puerto] host -- argv
 //! ```
 //!
-//! `-T` evita pedir PTY (rompería el framing), `BatchMode=yes` falla en vez de
-//! pedir contraseña y el destino va sin puerto: el puerto lo lleva `-p`.
+//! `-T` evita pedir PTY (rompería el framing) y el destino va sin puerto: el
+//! puerto lo lleva `-p`.
+//!
+//! `BatchMode=yes` hace que `ssh` falle en vez de pedir contraseña. Cuando el
+//! servidor **sí** la pide, la capa de arriba guarda una en
+//! [`SshOptions::password`] y acá se resuelve sin tocar la terminal: `ssh` corre
+//! con `BatchMode=no` y `SSH_ASKPASS_REQUIRE=force`, y el askpass es este mismo
+//! binario (`main` imprime la contraseña y sale). Así el prompt nunca compite
+//! con la TUI ni con el framing de `stdin`.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -26,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::credencial::Secreto;
 use super::endpoint::{EndpointId, Hop, PORT_DEFAULT};
 
 /// `ConnectTimeout` por defecto: acota el intento de conexión.
@@ -43,6 +51,13 @@ pub const MAX_SALIDA: usize = 1024 * 1024;
 /// (ESC/ANSI, `\r`) y truncado (L-08). Lo que no se puede dibujar, no se
 /// escapa.
 pub const MAX_TEXTO: usize = 200;
+
+/// Marca de entorno que pone al binario en modo askpass (la mira `main`).
+pub const ASKPASS_MARCA: &str = "FILE_TUNNEL_ASKPASS";
+
+/// Contraseña que el askpass imprime. Vive sólo en el entorno del `ssh` hijo:
+/// ni en `argv` (visible en `ps`) ni en disco.
+pub const ASKPASS_SECRETO: &str = "FILE_TUNNEL_ASKPASS_SECRETO";
 
 pub fn sanear(texto: &str) -> String {
     let limpio = crate::format::sanitize(texto.trim());
@@ -75,6 +90,8 @@ pub struct SshOptions {
     /// Socket de `ControlMaster` de OpenSSH: el segundo canal SSH reusa la
     /// misma conexión TCP en vez de abrir otra. `None` = sin multiplexado.
     pub control_path: Option<PathBuf>,
+    /// Contraseña del endpoint, cuando el servidor la pide (va por askpass).
+    pub password: Option<Secreto>,
 }
 
 impl Default for SshOptions {
@@ -87,6 +104,7 @@ impl Default for SshOptions {
             connect_timeout: CONNECT_TIMEOUT,
             command_timeout: COMMAND_TIMEOUT,
             control_path: None,
+            password: None,
         }
     }
 }
@@ -157,6 +175,44 @@ impl std::fmt::Display for SshError {
 
 impl std::error::Error for SshError {}
 
+/// ¿El `stderr` de `ssh` dice que una contraseña destrabaría la sesión?
+///
+/// OpenSSH cierra con `Permission denied (publickey,password).` listando los
+/// métodos que el servidor todavía aceptaba. Si `password` (o
+/// `keyboard-interactive`, que es la variante con PAM) está en esa lista, hay
+/// algo que pedirle al usuario. Sin lista no se adivina: `hostkey`, red o
+/// `publickey` a secas no se arreglan con una contraseña.
+pub fn admite_password(stderr: &str) -> bool {
+    stderr.lines().any(|linea| {
+        let renglon = linea.trim().to_lowercase();
+        let Some((_, resto)) = renglon.split_once("permission denied (") else {
+            return false;
+        };
+        let Some((metodos, _)) = resto.split_once(')') else {
+            return false;
+        };
+        metodos
+            .split(',')
+            .any(|metodo| matches!(metodo.trim(), "password" | "keyboard-interactive"))
+    })
+}
+
+/// Variables para que `ssh` obtenga la contraseña sin terminal.
+///
+/// `SSH_ASKPASS` apunta a este mismo binario: `main` ve la marca, imprime la
+/// contraseña y sale. `SSH_ASKPASS_REQUIRE=force` (OpenSSH ≥ 8.4) obliga a usar
+/// el askpass aunque haya una terminal, que es la de la TUI. Si no hay
+/// askpass disponible, `ssh` falla la autenticación en vez de escribir el
+/// prompt arriba de la pantalla.
+fn aplicar_askpass(cmd: &mut Command, password: &Secreto) {
+    cmd.env(ASKPASS_MARCA, "1");
+    cmd.env(ASKPASS_SECRETO, password.as_str());
+    cmd.env("SSH_ASKPASS_REQUIRE", "force");
+    if let Ok(ruta) = std::env::current_exe() {
+        cmd.env("SSH_ASKPASS", ruta);
+    }
+}
+
 /// Ejecuta `ssh` con un argv explícito y captura stdout/stderr/status.
 #[derive(Debug, Clone)]
 pub struct SshRunner {
@@ -224,7 +280,25 @@ impl SshRunner {
         let mut args: Vec<OsString> = self.base_args.iter().map(OsString::from).collect();
         args.push(OsString::from(if tty { "-t" } else { "-T" }));
         args.push(OsString::from("-o"));
-        args.push(OsString::from("BatchMode=yes"));
+        // Con contraseña hay que dejar que `ssh` autentique: la respuesta la da
+        // el askpass (ver `comando`), nunca la terminal.
+        args.push(OsString::from(if opts.password.is_some() {
+            "BatchMode=no"
+        } else {
+            "BatchMode=yes"
+        }));
+        if opts.password.is_some() {
+            // Una sola oportunidad: reintentar con la misma contraseña sólo
+            // alarga la espera y puede disparar el bloqueo por intentos.
+            args.push(OsString::from("-o"));
+            args.push(OsString::from("NumberOfPasswordPrompts=1"));
+            // `keyboard-interactive` pregunta varias cosas (PAM) y el askpass
+            // responde siempre lo mismo: mejor `password`, que es una sola.
+            args.push(OsString::from("-o"));
+            args.push(OsString::from(
+                "PreferredAuthentications=publickey,password",
+            ));
+        }
         args.push(OsString::from("-o"));
         args.push(OsString::from(format!(
             "ConnectTimeout={}",
@@ -314,6 +388,9 @@ impl SshRunner {
         for (clave, valor) in &self.env {
             cmd.env(clave, valor);
         }
+        if let Some(password) = &opts.password {
+            aplicar_askpass(&mut cmd, password);
+        }
         cmd
     }
 
@@ -330,6 +407,9 @@ impl SshRunner {
         cmd.args(self.argv_shell(destino, opts, comando));
         for (clave, valor) in &self.env {
             cmd.env(clave, valor);
+        }
+        if let Some(password) = &opts.password {
+            aplicar_askpass(&mut cmd, password);
         }
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -558,6 +638,90 @@ mod tests {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn con_password_se_deja_de_batchmode_y_se_pide_una_sola_vez() {
+        let opts = SshOptions {
+            password: Some(Secreto::nuevo("clave")),
+            ..SshOptions::default()
+        };
+        let argv = argv_de(&SshRunner::new(), "calisto@h", &opts, "true");
+        assert!(argv.iter().any(|arg| arg == "BatchMode=no"));
+        assert!(!argv.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(argv.iter().any(|arg| arg == "NumberOfPasswordPrompts=1"));
+        assert!(argv
+            .iter()
+            .any(|arg| arg == "PreferredAuthentications=publickey,password"));
+        // Sin contraseña no aparece ninguna de las tres.
+        let sin = argv_de(
+            &SshRunner::new(),
+            "calisto@h",
+            &SshOptions::default(),
+            "true",
+        );
+        assert!(sin.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(!sin
+            .iter()
+            .any(|arg| arg.starts_with("NumberOfPasswordPrompts")));
+    }
+
+    #[test]
+    fn el_password_viaja_por_askpass_y_no_por_argv() {
+        let opts = SshOptions {
+            password: Some(Secreto::nuevo("clave-secreta")),
+            ..SshOptions::default()
+        };
+        let cmd = SshRunner::new().comando(&endpoint("h"), &opts, OsStr::new("true"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(clave, valor)| {
+                (
+                    clave.to_string_lossy().into_owned(),
+                    valor.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let valor = |clave: &str| {
+            envs.iter()
+                .find(|(k, _)| k == clave)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(valor(ASKPASS_MARCA).as_deref(), Some("1"));
+        assert_eq!(valor("SSH_ASKPASS_REQUIRE").as_deref(), Some("force"));
+        assert_eq!(valor(ASKPASS_SECRETO).as_deref(), Some("clave-secreta"));
+        // El askpass es este mismo binario (en los tests, el del test runner).
+        assert!(valor("SSH_ASKPASS").is_some());
+        // Nada de la contraseña en el argv (visible en `ps`).
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!argv.iter().any(|arg| arg.contains("clave-secreta")));
+    }
+
+    #[test]
+    fn admite_password_lee_la_lista_de_metodos() {
+        for stderr in [
+            "calisto@h: Permission denied (publickey,password).",
+            "calisto@h: Permission denied (password).",
+            "calisto@h: Permission denied (publickey,keyboard-interactive).",
+            "Permission denied, please try again.\ncalisto@h: Permission denied (password).",
+            // El mensaje compuesto de `conexion` agrega paréntesis alrededor:
+            // la lista se corta en el primer `)`.
+            "calisto@h: Permission denied (password). (falló: SSH pide contraseña: calisto@h: Permission denied (password).)",
+        ] {
+            assert!(admite_password(stderr), "«{stderr}» acepta password");
+        }
+        for stderr in [
+            "calisto@h: Permission denied (publickey).",
+            "Host key verification failed.",
+            "ssh: connect to host h port 22: Connection refused",
+            "",
+            "Permission denied",
+        ] {
+            assert!(!admite_password(stderr), "«{stderr}» no acepta password");
+        }
     }
 
     #[test]

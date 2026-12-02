@@ -304,6 +304,17 @@ paso— y viaja en `src/tools/`.
   fallo de conexión no aborta el arranque: la zona queda vacía con el motivo.
   La barra muestra `modo: …` (p. ej. `directo (Noise) host:4096`) y el cwd
   remoto.
+- **Contraseña SSH**: `ssh` va con `BatchMode=yes`, así que nunca espera un
+  tecleo. Si el servidor rechaza la llave y el `stderr` cierra con `Permission
+  denied (…,password)` (o `keyboard-interactive`, el caso PAM), el arranque pide
+  la contraseña **en la terminal, antes de la TUI** (eco apagado, hasta 3
+  intentos) y reintenta: `BatchMode=no` + `NumberOfPasswordPrompts=1` y el
+  `SSH_ASKPASS` es el mismo binario (`SSH_ASKPASS_REQUIRE=force`), que la
+  imprime y sale. Vive **sólo en RAM** por endpoint (nunca disco ni `argv`) y
+  sirve para los dos canales y la shell del endpoint. La detección es por la
+  lista de métodos que imprime `ssh`, así que un servidor de doble factor
+  (`AuthenticationMethods publickey,password`) también la pide; con llave sola
+  o `(publickey)` no se pregunta nada.
 - **Dos canales por zona remota**: `control` (SSH stdio) para navegación/shell
   y `bulk` (directo Noise contra el listener o, si falla, un segundo canal SSH
   con `ControlMaster` sobre la misma TCP) para compresión/transferencias. La

@@ -374,6 +374,33 @@ El cliente prueba en ese orden y cae al siguiente con un aviso de una línea en
 la barra. Un fallo de conexión **no** aborta el arranque: la zona queda vacía
 con el motivo y la otra sigue usable.
 
+### Contraseña SSH
+
+`ssh` corre con `BatchMode=yes`, así que nunca se queda esperando un tecleo. Si
+el servidor rechaza la llave y **todavía acepta `password`** (o
+`keyboard-interactive`, la variante con PAM), el arranque lo detecta por el
+`stderr` de `ssh` (`Permission denied (publickey,password).`) y pide la
+contraseña en la terminal, con el eco apagado, antes de entrar a la TUI:
+
+```
+file_tunnel: Zona 2 (daniel@10.1.4.169:24680) pide contraseña.
+Contraseña:
+```
+
+La contraseña vive **sólo en RAM**, por endpoint, durante la sesión: no toca el
+disco ni viaja en `argv`. Se la entrega `ssh` por `SSH_ASKPASS`: el askpass es
+este mismo binario (`SSH_ASKPASS_REQUIRE=force`), que la imprime y sale, así que
+el prompt nunca compite con la pantalla ni con el framing de `stdin`. Con ella
+se reintenta la conexión y la credencial sirve para los dos canales y la shell
+`Ctrl-S` del mismo endpoint. Hasta 3 intentos por zona; después la zona queda
+con el motivo en la barra, como cualquier falla de conexión.
+
+Casos que **no** piden contraseña: la llave entra (nada que pedir), el servidor
+sólo acepta `publickey` (`Permission denied (publickey).`), o el problema es de
+red o de host key. Un servidor con doble factor (`AuthenticationMethods
+publickey,password`) sí la pide: sshd no la anuncia hasta que la llave entró.
+
+
 ### Canales: control y bulk
 
 Cada zona remota negocia **dos canales** `FT/1` con el mismo servidor:

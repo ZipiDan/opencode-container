@@ -147,6 +147,9 @@ pub enum Failure {
     /// No se encontró el `ssh` inyectado o no se pudo lanzar.
     SshMissing(String),
     AuthFailed(String),
+    /// El servidor acepta contraseña y no hay una guardada: hay que pedirla
+    /// (la pide el arranque, antes de la TUI, y se reintenta la conexión).
+    PasswordRequired(String),
     HostKey(String),
     /// `ssh` falló por otro motivo (incluye el código de salida remoto).
     Ssh {
@@ -173,6 +176,7 @@ impl std::fmt::Display for Failure {
         match self {
             Failure::SshMissing(msg) => write!(f, "no se pudo lanzar ssh: {msg}"),
             Failure::AuthFailed(msg) => write!(f, "SSH rechazó la autenticación: {msg}"),
+            Failure::PasswordRequired(msg) => write!(f, "SSH pide contraseña: {msg}"),
             Failure::HostKey(msg) => write!(f, "host key: {msg}"),
             Failure::Ssh { status, stderr } => write!(f, "ssh terminó con {status}: {stderr}"),
             Failure::NoBinary { arch } => write!(f, "no hay binario para {arch}"),
@@ -210,7 +214,13 @@ fn clasificar(status: i32, stderr: &str) -> Failure {
     if texto.contains("host key verification failed") {
         Failure::HostKey(super::ssh::sanear(stderr))
     } else if texto.contains("permission denied") || texto.contains("no supported authentication") {
-        Failure::AuthFailed(super::ssh::sanear(stderr))
+        // Si el servidor todavía acepta `password`, la falla no es definitiva:
+        // el arranque pide la contraseña y reintenta.
+        if super::ssh::admite_password(stderr) {
+            Failure::PasswordRequired(super::ssh::sanear(stderr))
+        } else {
+            Failure::AuthFailed(super::ssh::sanear(stderr))
+        }
     } else if texto.contains("connection timed out") || texto.contains("operation timed out") {
         Failure::Timeout
     } else {
@@ -1233,6 +1243,15 @@ mod tests {
         assert!(matches!(
             clasificar(255, "Permission denied (publickey)"),
             Failure::AuthFailed(_)
+        ));
+        // Con `password` en la lista no es definitivo: se pide y se reintenta.
+        assert!(matches!(
+            clasificar(255, "yo@h: Permission denied (publickey,password)."),
+            Failure::PasswordRequired(_)
+        ));
+        assert!(matches!(
+            clasificar(255, "yo@h: Permission denied (password)."),
+            Failure::PasswordRequired(_)
         ));
         assert!(matches!(
             clasificar(255, "Host key verification failed."),

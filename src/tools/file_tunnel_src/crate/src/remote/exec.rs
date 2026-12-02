@@ -501,7 +501,14 @@ fn error_de_ssh(error: SshError) -> FsError {
             if texto.contains("no such file") || texto.contains("cannot statx") {
                 FsError::NotFound
             } else if texto.contains("permission denied") {
-                FsError::Permission
+                // Con contraseña en la lista, el texto de ssh es la única pista
+                // de que el servidor la aceptaría: la conexión lo necesita para
+                // decidir si vale la pena pedirla.
+                if super::ssh::admite_password(&stderr) {
+                    FsError::Io(sanear(&stderr))
+                } else {
+                    FsError::Permission
+                }
             } else if stderr.trim().is_empty() {
                 FsError::Io(format!("el comando remoto terminó con {status}"))
             } else {

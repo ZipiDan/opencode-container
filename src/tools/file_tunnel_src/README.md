@@ -400,6 +400,52 @@ sólo acepta `publickey` (`Permission denied (publickey).`), o el problema es de
 red o de host key. Un servidor con doble factor (`AuthenticationMethods
 publickey,password`) sí la pide: sshd no la anuncia hasta que la llave entró.
 
+### Escalada a root
+
+Si el usuario con el que se entra **no es root**, el arranque ofrece correr el
+servidor remoto como root:
+
+```
+file_tunnel: Zona 2 (ftsolo@10.1.4.65:22) entra como usuario 1001, no root.
+¿Ejecutar el servidor remoto como root? [s/N]:
+file_tunnel: ¿con qué comando pedimos root?
+  1) sudo -n          sin contraseña (NOPASSWD)
+  2) sudo             con contraseña; entorno de root
+  3) sudo -u root     lo mismo, usuario explícito
+  4) comando personalizado
+```
+
+La cabecera y la barra pasan a mostrar `root@host:puerto:/ruta` (el login
+sigue siendo el original; el endpoint no cambia, así que `Q` emite el mismo
+`ssh://usuario@…` que se escribió).
+
+El primero que funciona es `sudo -n` (servidores con `NOPASSWD`). La contraseña
+que se prueba primero es la de SSH; si `sudo` la rechaza se pide una nueva (eco
+apagado, hasta 3 intentos, nunca se muestra). Sólo si `id -u` devuelve `0` con
+ese prefijo se abre el canal: el `serve` corre como root y la zona abre en
+`/root` (sudo fija `HOME=/root`). Si se dijo que sí y no se consigue root, el
+programa **termina** con el motivo.
+
+Cómo viaja la clave: la verificación usa `sudo -S` (la clave por `stdin`, una
+sola oportunidad, sin los tres reintentos ciegos de sudo) y el canal de datos
+`sudo -A` con `SUDO_ASKPASS` apuntando al binario desplegado. Para eso la clave
+se escribe en un archivo `0600` en un **tmpfs** del remoto
+(`${XDG_RUNTIME_DIR:-/dev/shm}`), nunca en la línea de comandos, y se borra al
+salir.
+
+Lo que **no** sirve como prefijo, y por qué (medido, no supuesto):
+
+| Comando | Qué pasa |
+|---|---|
+| `sudo -i`, `sudo -s` | re-ejecutan el comando con el shell de root y se comen las comillas del guion; el servidor no arranca |
+| `sudo su`, `sudo bash` | toman el primer argumento como usuario / archivo de script |
+| `su -`, `su root`, `doas` | leen la clave de `/dev/tty`, que en el canal de datos no existe |
+
+Los tres primeros se rechazan con un aviso al elegirlos. Para lo que sí hace
+falta (`HOME=/root`), `sudo` a secas ya lo da. Con `--no-deploy` no hay binario
+remoto para el askpass, así que sólo se ofrece `sudo -n` o un comando que no
+pida clave.
+
 
 ### Canales: control y bulk
 

@@ -179,6 +179,19 @@ impl Location {
         }
     }
 
+    /// Como [`Display`], pero mostrando otro usuario en el endpoint.
+    ///
+    /// La identidad (`EndpointId`) no cambia: sigue siendo la del login. Esto
+    /// es sólo para la cabecera y la barra cuando el servidor corre como root.
+    pub fn display_como(&self, usuario: Option<&str>) -> String {
+        match (self, usuario) {
+            (Location::Remote { endpoint, path }, Some(usuario)) => {
+                format!("{}:{}", endpoint.host_port_como(usuario), path)
+            }
+            _ => self.to_string(),
+        }
+    }
+
     pub fn parent(&self) -> Option<Location> {
         match self {
             Location::Local(path) => path
@@ -322,6 +335,19 @@ mod tests {
             RemotePath::new("/x").unwrap(),
         );
         assert_eq!(simple.to_string(), "h:/x");
+    }
+
+    #[test]
+    fn el_display_puede_mostrar_otro_usuario() {
+        let loc = Location::remote(endpoint(), RemotePath::new("/home/yo").unwrap());
+        assert_eq!(loc.display_como(None), "calisto@h:2222:/home/yo");
+        assert_eq!(loc.display_como(Some("root")), "root@h:2222:/home/yo");
+        // El endpoint no se toca: `Q` sigue emitiendo el usuario del login.
+        assert_eq!(loc.to_string(), "calisto@h:2222:/home/yo");
+        assert_eq!(
+            Location::local("/tmp/x").display_como(Some("root")),
+            "/tmp/x"
+        );
     }
 
     #[test]

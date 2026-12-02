@@ -22,6 +22,7 @@ pub mod deploy;
 pub mod direct;
 pub mod endpoint;
 pub mod enlace;
+pub mod escalada;
 pub mod exec;
 pub mod framed;
 pub mod limit;
@@ -51,6 +52,7 @@ pub use deploy::{
 };
 pub use endpoint::{EndpointId, EndpointSpec};
 pub use enlace::EnlaceBackend;
+pub use escalada::{Eleccion, Escaladas};
 pub use exec::ExecBackend;
 pub use framed::{Counters, FramedChannel, FramedTransport, ProtocolError};
 pub use limit::{Limitadores, Reloj, RelojReal, TokenBucket};

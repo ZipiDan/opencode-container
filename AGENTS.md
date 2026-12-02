@@ -315,6 +315,19 @@ paso— y viaja en `src/tools/`.
   lista de métodos que imprime `ssh`, así que un servidor de doble factor
   (`AuthenticationMethods publickey,password`) también la pide; con llave sola
   o `(publickey)` no se pregunta nada.
+- **Escalada a root**: si el usuario remoto no es root, el arranque (antes de
+  la TUI) ofrece correr el servidor como root con `sudo -n` / `sudo` /
+  `sudo -u root` o un comando propio; la clave es la de SSH o, si sudo la
+  rechaza, una nueva (3 intentos, eco apagado). Verifica `id -u == 0` con
+  `sudo -S` (una oportunidad, sin los 3 reintentos de sudo) y recién entonces
+  abre el canal con `sudo -A` + `SUDO_ASKPASS` = el binario desplegado; la clave
+  vive en un archivo `0600` de tmpfs (`${XDG_RUNTIME_DIR:-/dev/shm}`) y se borra
+  al salir. Si dijo que sí y no hay root, el programa termina con el motivo.
+  `sudo -i`/`-s`/`su`/`bash` y `su`/`doas` se rechazan: re-parsean el comando o
+  piden `/dev/tty` (medido), así que `sudo` pelado es el que se usa (ya da
+  `HOME=/root`, la zona abre en `/root`). La cabecera y la barra muestran
+  `root@host:puerto:/ruta` (`Zona.usuario_remoto`, sólo para mostrar: el
+  `EndpointId` no cambia y `Q` sigue emitiendo el usuario del login).
 - **Dos canales por zona remota**: `control` (SSH stdio) para navegación/shell
   y `bulk` (directo Noise contra el listener o, si falla, un segundo canal SSH
   con `ControlMaster` sobre la misma TCP) para compresión/transferencias. La

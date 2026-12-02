@@ -118,6 +118,7 @@ fn opciones() -> Opciones {
         idle_timeout: Duration::from_secs(3600),
         session_lifetime: Some(Duration::from_secs(600)),
         credenciales: Default::default(),
+        escaladas: Default::default(),
         binario: Some(binario_estatico()),
     }
 }

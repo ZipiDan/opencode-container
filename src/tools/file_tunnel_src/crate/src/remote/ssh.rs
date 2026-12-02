@@ -92,6 +92,9 @@ pub struct SshOptions {
     pub control_path: Option<PathBuf>,
     /// Contraseña del endpoint, cuando el servidor la pide (va por askpass).
     pub password: Option<Secreto>,
+    /// Prefijo que pide root en el remoto (`sudo -A -p '' -i`, …). Se antepone
+    /// a cada comando: es lo que hace que el servidor corra como root.
+    pub escalada: Option<String>,
 }
 
 impl Default for SshOptions {
@@ -105,6 +108,7 @@ impl Default for SshOptions {
             command_timeout: COMMAND_TIMEOUT,
             control_path: None,
             password: None,
+            escalada: None,
         }
     }
 }
@@ -336,7 +340,17 @@ impl SshRunner {
         // (L-01).
         args.push(OsString::from("--"));
         args.push(OsString::from(destino.ssh_destination()));
-        args.push(comando.to_os_string());
+        // El prefijo de escalada se antepone al comando remoto: sshd lo corre
+        // con `$SHELL -c`, así que `A=1 sudo -A … sh -c '…'` es válido. El
+        // framing no se toca: sudo no lee `stdin` con `-A`.
+        match &opts.escalada {
+            Some(prefijo) => {
+                let mut completo = OsString::from(prefijo);
+                completo.push(comando);
+                args.push(completo);
+            }
+            None => args.push(comando.to_os_string()),
+        }
         args
     }
 

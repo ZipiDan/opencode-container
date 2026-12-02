@@ -153,6 +153,13 @@ impl EndpointId {
         destino(self.user.as_deref(), &self.host, Some(self.port))
     }
 
+    /// Igual que [`EndpointId::host_port`] pero con **otro** usuario: es lo
+    /// que se muestra cuando el servidor corre como root y la identidad sigue
+    /// siendo la del login.
+    pub fn host_port_como(&self, user: &str) -> String {
+        destino(Some(user), &self.host, Some(self.port))
+    }
+
     /// Destino de `ssh`: `[user@]host`, sin puerto y con el IPv6 entre
     /// corchetes (si no, `::1` no se relee igual que `[::1]`).
     pub fn ssh_destination(&self) -> String {

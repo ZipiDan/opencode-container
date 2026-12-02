@@ -233,6 +233,43 @@ fn la_ayuda_se_abre_con_f1_y_se_cierra_con_esc() {
 }
 
 #[test]
+fn la_ayuda_scrollea_y_deja_fija_la_firma() {
+    let (_dir, mut app) = setup(1);
+    let firma = format!(
+        "By Calisto and BJ - Versión: {}",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    press(&mut app, KeyCode::F(1));
+    let screen = render(&mut app, 100, 24);
+    assert!(screen.contains(&firma), "la firma va al pie:\n{screen}");
+    assert!(screen.contains("↑↓ Scroll"), "el atajo va a la derecha:\n{screen}");
+    assert!(screen.contains("mover el cursor"), "{screen}");
+    assert!(
+        !screen.contains("Los conflictos de destino"),
+        "la ayuda no entra entera en 24 filas:\n{screen}"
+    );
+
+    for _ in 0..10 {
+        press(&mut app, KeyCode::Down);
+    }
+    let screen = render(&mut app, 100, 24);
+    assert!(!screen.contains("↑ ↓ / j k"), "ya scrolleó:\n{screen}");
+    assert!(screen.contains(&firma), "la firma no scrollea:\n{screen}");
+
+    press(&mut app, KeyCode::End);
+    let screen = render(&mut app, 100, 24);
+    assert!(
+        screen.contains("Los conflictos de destino"),
+        "`End` llega al final:\n{screen}"
+    );
+
+    press(&mut app, KeyCode::Home);
+    let screen = render(&mut app, 100, 24);
+    assert!(screen.contains("↑ ↓ / j k"), "`Home` vuelve arriba:\n{screen}");
+}
+
+#[test]
 fn la_ayuda_documenta_tab_o_y_h() {
     let (_dir, mut app) = setup(1);
     press(&mut app, KeyCode::Char('h'));
@@ -502,7 +539,7 @@ fn el_editor_de_ruta_lista_las_carpetas_y_marca_la_elegida() {
     assert!(screen.contains("▸ alfa/"), "{screen}");
     assert!(screen.contains("  beta/"), "{screen}");
     assert!(
-        screen.contains("↑↓ elegir · Enter usa la carpeta · Esc cierra la lista"),
+        screen.contains("↑↓ elegir · Enter usa la carpeta · Ctrl-h ocultos · Esc cierra"),
         "{screen}"
     );
 }
@@ -849,6 +886,113 @@ fn salir_con_una_tarea_corriendo_pide_confirmacion() {
     assert!(screen.contains("[Esc] seguir trabajando"), "{screen}");
 }
 
+/// App con `cantidad` carpetas en la zona 1: sirve para las listas largas.
+fn app_con_carpetas(cantidad: usize) -> (tempfile::TempDir, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    for index in 0..cantidad {
+        std::fs::create_dir(left.join(format!("carpeta{index:02}"))).unwrap();
+    }
+    let app = App::new(config(&left, &right)).unwrap();
+    (dir, app)
+}
+
+fn press_ctrl(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::CONTROL));
+}
+
+fn opciones(app: &App) -> (usize, usize, usize) {
+    match &app.dialog {
+        Some(file_tunnel_core::app::Dialog::Path {
+            completion: Some(list),
+            ..
+        }) => (list.options.len(), list.selected, list.scroll),
+        _ => panic!("esperaba la lista de sugerencias abierta"),
+    }
+}
+
+#[test]
+fn la_lista_de_sugerencias_crece_hasta_la_mitad_de_la_pantalla() {
+    let (_dir, mut app) = app_con_carpetas(12);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Tab);
+    let screen = render(&mut app, 100, 30);
+
+    // 12 opciones entran en la mitad de 30 filas: se ven todas, sin recortar.
+    assert!(screen.contains("carpeta00/"), "{screen}");
+    assert!(
+        screen.contains("carpeta11/"),
+        "la lista crece con las opciones:\n{screen}"
+    );
+}
+
+#[test]
+fn la_lista_scrollea_sin_pegar_el_cursor_abajo() {
+    let (_dir, mut app) = app_con_carpetas(40);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Tab);
+    // 15 filas visibles (mitad de 30): al bajar 30 el cursor va al final.
+    for _ in 0..30 {
+        press(&mut app, KeyCode::Down);
+    }
+    render(&mut app, 100, 30);
+    let (total, selected, scroll) = opciones(&app);
+    assert_eq!((total, selected), (40, 30));
+    assert_eq!(scroll, 30 + 1 - 15, "la ventana sigue al cursor");
+
+    // Subir una fila mueve el cursor, no la ventana: no queda pegado abajo.
+    press(&mut app, KeyCode::Up);
+    render(&mut app, 100, 30);
+    let (_, selected, scroll) = opciones(&app);
+    assert_eq!(selected, 29);
+    assert_eq!(scroll, 16, "la ventana no se mueve hasta salir por arriba");
+
+    // Al salir por arriba, sí scrollea.
+    for _ in 0..14 {
+        press(&mut app, KeyCode::Up);
+    }
+    render(&mut app, 100, 30);
+    let (_, selected, scroll) = opciones(&app);
+    assert_eq!(selected, 15);
+    assert_eq!(scroll, 15, "el cursor llegó al borde y la lista se movió");
+}
+
+#[test]
+fn ctrl_h_oculta_y_muestra_las_carpetas_ocultas_de_la_lista() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("izquierda");
+    let right = dir.path().join("derecha");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::create_dir(left.join(".oculta")).unwrap();
+    std::fs::create_dir(left.join("visible")).unwrap();
+    let mut app = App::new(config(&left, &right)).unwrap();
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Tab);
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains(".oculta/"), "{screen}");
+    assert!(screen.contains("visible/"), "{screen}");
+
+    press_ctrl(&mut app, KeyCode::Char('h'));
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        !screen.contains(".oculta/"),
+        "Ctrl-H esconde las ocultas de la lista:\n{screen}"
+    );
+    assert!(screen.contains("visible/"), "{screen}");
+
+    press_ctrl(&mut app, KeyCode::Char('h'));
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        screen.contains(".oculta/"),
+        "Ctrl-H de nuevo las muestra:\n{screen}"
+    );
+}
+
 #[test]
 fn el_historial_no_lista_la_linea_de_reposo() {
     let (_dir, mut app) = setup(1);
@@ -909,3 +1053,6 @@ fn el_historial_navega_con_flechas_y_se_queda_en_los_bordes() {
     press(&mut app, KeyCode::PageUp);
     assert_eq!(app.status_view.unwrap().cursor, 1);
 }
+
+
+

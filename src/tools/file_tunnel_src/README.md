@@ -80,7 +80,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `r` | Renombrar la entrada bajo el cursor, con el nombre actual precargado |
 | `F8` | Borrar archivos: el del panel, o **todos los pendientes de la cola** (confirmación con cantidad); en procesados no aplica. El borrado del panel también queda en procesados como `eliminado` |
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
-| `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales) |
+| `h` / `F1` | Ayuda (F1 lo interceptan algunas terminales). Si no entra en pantalla se recorre con `↑ ↓` / `PgUp` / `PgDn` / `Home` / `End`; al pie queda fija la firma `By Calisto and BJ - Versión: <versión>` con `↑↓ Scroll` a la derecha |
 | `Esc` | Cerrar diálogo, cancelar la transferencia, cortar el conteo de `S` o salir de la cola |
 | `F10` / `q` | Salir sin cambiar de carpeta. Con una tarea en curso pide confirmación: salir la cancela |
 | `Q` | Salir dejando la carpeta de la zona con foco para hacer `cd` (ver abajo); con una tarea en curso también pide confirmación |
@@ -294,6 +294,11 @@ el ancho, así que no hay que buscarlo en el centro de la pantalla.
 - **`Tab`** autocompleta con las subcarpetas: si hay una sola coincidencia la
   escribe y agrega `/`; si hay varias muestra la lista, se recorre con `↑`/`↓`
   (o `Tab`) y `Enter` inserta la elegida para seguir editando.
+- La lista **crece con las opciones** y se corta en la mitad de la pantalla: si
+  hay más, scrollea. Las flechas recorren la ventana visible y recién cuando el
+  cursor llega al borde la lista se mueve (no queda pegado abajo).
+- **`Ctrl-H`** esconde las carpetas ocultas (las que empiezan con `.`) de la
+  lista, y de nuevo las muestra. Al abrir el editor se muestran.
 - **`Esc`** cierra la lista si está abierta; de nuevo `Esc` descarta todo y deja
   la ruta anterior.
 

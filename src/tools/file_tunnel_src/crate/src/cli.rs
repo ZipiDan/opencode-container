@@ -411,6 +411,18 @@ pub fn parse_zone_con(
         return parse_uri(esquema, resto, via, jump);
     }
 
+    // Sin los dos puntos (`ssh//host`) el esquema se leería como usuario y ssh
+    // contestaría «Permission denied (publickey)», que no señala el typo.
+    if let Some(esquema) = ["ssh", "file-tunnel"].into_iter().find(|esquema| {
+        cuerpo
+            .strip_prefix(esquema)
+            .is_some_and(|resto| resto.starts_with("//"))
+    }) {
+        return Err(format!(
+            "«{texto}»: falta el «:» del esquema; se escribe {esquema}://host:puerto/ruta"
+        ));
+    }
+
     if !cuerpo.contains('@') && !cuerpo.contains(':') {
         return Ok(ZoneSpec::local(cuerpo));
     }
@@ -1082,6 +1094,23 @@ mod tests {
     fn esquema_desconocido_es_error() {
         let error = zona("http://h:80/x").unwrap_err();
         assert!(error.contains("esquema desconocido"), "{error}");
+    }
+
+    #[test]
+    fn esquema_sin_dos_puntos_es_error() {
+        // `ssh//host` se colaba como usuario `ssh//yo` y ssh fallaba con
+        // «Permission denied (publickey)», sin señalar el typo.
+        for texto in [
+            "ssh//yo@h:2222:/x",
+            "ssh//yo@h:2222/x",
+            "file-tunnel//yo@h:4096/x",
+        ] {
+            let error = zona(texto).unwrap_err();
+            assert!(
+                error.contains("falta el «:» del esquema"),
+                "{texto}: {error}"
+            );
+        }
     }
 
     #[test]

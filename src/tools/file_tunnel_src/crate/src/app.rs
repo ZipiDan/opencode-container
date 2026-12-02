@@ -327,6 +327,9 @@ pub struct PathCompletion {
     pub prefix: String,
     pub options: Vec<String>,
     pub selected: usize,
+    /// Primera opción de la ventana visible: el dibujo la mueve sólo cuando el
+    /// cursor se sale, como en los paneles.
+    pub scroll: usize,
 }
 
 /// Qué se crea en la carpeta del panel: `n` un archivo, `N`/F7 una carpeta.
@@ -337,7 +340,10 @@ pub enum NewKind {
 }
 
 pub enum Dialog {
-    Help,
+    /// Ayuda general. `scroll` es la primera línea visible: no siempre entra.
+    Help {
+        scroll: usize,
+    },
     Create {
         kind: NewKind,
         input: String,
@@ -354,6 +360,9 @@ pub enum Dialog {
         input: String,
         error: Option<String>,
         completion: Option<PathCompletion>,
+        /// `Ctrl-H`: la lista de sugerencias esconde las carpetas con `.`
+        /// inicial. Arranca mostrándolas.
+        show_hidden: bool,
     },
     Compress {
         format: archive::Format,
@@ -388,6 +397,13 @@ pub enum Dialog {
         title: String,
         lines: Vec<String>,
     },
+}
+
+/// Relleno para `Option::take` en el dibujo: nunca se abre sola.
+impl Default for Dialog {
+    fn default() -> Self {
+        Dialog::Help { scroll: 0 }
+    }
 }
 
 pub struct TransferRun {
@@ -1989,7 +2005,7 @@ impl App {
                 self.toggle_hidden();
             }
             KeyCode::F(1) | KeyCode::Char('h') | KeyCode::Char('H') => {
-                self.dialog = Some(Dialog::Help)
+                self.dialog = Some(Dialog::default())
             }
             KeyCode::Char('o') => self.activate_queue(),
             KeyCode::Char('e') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2103,7 +2119,7 @@ impl App {
                 return;
             }
             KeyCode::F(1) | KeyCode::Char('h') if !control => {
-                self.dialog = Some(Dialog::Help);
+                self.dialog = Some(Dialog::default());
                 return;
             }
             _ => {}
@@ -2150,12 +2166,29 @@ impl App {
             input,
             error: None,
             completion: None,
+            show_hidden: true,
         });
     }
 
     /// `Tab`: completa con la única carpeta que empieza con lo escrito o
     /// devuelve las opciones para elegir con las flechas.
-    fn path_tab(&self, zone: usize, input: &str) -> Result<PathTab, String> {
+    fn path_tab(&self, zone: usize, input: &str, show_hidden: bool) -> Result<PathTab, String> {
+        let mut list = self.path_options(zone, input, show_hidden)?;
+        if list.options.len() == 1 {
+            let única = list.options.remove(0);
+            return Ok(PathTab::Filled(format!("{}{única}/", list.prefix)));
+        }
+        Ok(PathTab::Options(list))
+    }
+
+    /// Carpetas que completan lo escrito, ocultando las que empiezan con `.`
+    /// cuando `show_hidden` es falso (`Ctrl-H` en el diálogo).
+    fn path_options(
+        &self,
+        zone: usize,
+        input: &str,
+        show_hidden: bool,
+    ) -> Result<PathCompletion, String> {
         let base = self.panes[zone].cwd.clone();
         let (directory, name_prefix) = split_path(input);
         // Sin carpeta escrita se completa desde la carpeta actual de la zona.
@@ -2179,25 +2212,26 @@ impl App {
             }
         };
         let prefix = name_prefix.to_lowercase();
-        let mut matches: Vec<String> = self
+        let options: Vec<String> = self
             .subcarpetas(&target)?
             .into_iter()
             .filter(|name| name.to_lowercase().starts_with(&prefix))
+            .filter(|name| show_hidden || !name.starts_with('.'))
             .collect();
 
-        match matches.len() {
-            0 if name_prefix.is_empty() => Err(format!("sin subcarpetas en {target}")),
-            0 => Err(format!("sin coincidencias para «{name_prefix}»")),
-            1 => Ok(PathTab::Filled(format!(
-                "{directory}{}/",
-                matches.remove(0)
-            ))),
-            _ => Ok(PathTab::Options(PathCompletion {
-                prefix: directory.to_string(),
-                options: matches,
-                selected: 0,
-            })),
+        if options.is_empty() {
+            return Err(if name_prefix.is_empty() {
+                format!("sin subcarpetas en {target}")
+            } else {
+                format!("sin coincidencias para «{name_prefix}»")
+            });
         }
+        Ok(PathCompletion {
+            prefix: directory.to_string(),
+            options,
+            selected: 0,
+            scroll: 0,
+        })
     }
 
     /// Subcarpetas de `dir` para el autocompletado: en local con `child_dirs`
@@ -3290,12 +3324,23 @@ impl App {
 
     fn handle_dialog_key(&mut self, dialog: Dialog, key: KeyEvent) {
         match dialog {
-            Dialog::Help => {
-                if is_close_key(key) {
-                    self.dialog = None;
-                } else {
-                    self.dialog = Some(Dialog::Help);
-                }
+            Dialog::Help { scroll } => {
+                // La ayuda es más larga que muchas pantallas: las flechas la
+                // recorren. El dibujo recorta al último renglón real.
+                let next = match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
+                    KeyCode::Down | KeyCode::Char('j') => Some(scroll.saturating_add(1)),
+                    KeyCode::PageUp => Some(scroll.saturating_sub(10)),
+                    KeyCode::PageDown => Some(scroll.saturating_add(10)),
+                    KeyCode::Home => Some(0),
+                    KeyCode::End => Some(usize::MAX),
+                    _ => None,
+                };
+                self.dialog = match next {
+                    Some(scroll) => Some(Dialog::Help { scroll }),
+                    None if is_close_key(key) => None,
+                    None => Some(Dialog::Help { scroll }),
+                };
             }
             Dialog::Error { title, lines } => {
                 if is_close_key(key) {
@@ -3346,6 +3391,7 @@ impl App {
                 zone,
                 mut input,
                 mut completion,
+                mut show_hidden,
                 ..
             } => {
                 let mut error = None;
@@ -3361,12 +3407,27 @@ impl App {
                         Some(list) => {
                             list.selected = (list.selected + 1) % list.options.len();
                         }
-                        None => match self.path_tab(zone, &input) {
+                        None => match self.path_tab(zone, &input, show_hidden) {
                             Ok(PathTab::Filled(text)) => input = text,
                             Ok(PathTab::Options(list)) => completion = Some(list),
                             Err(message) => error = Some(message),
                         },
                     },
+                    // Ctrl-H: la lista abierta se rehace sin (o con) las
+                    // carpetas ocultas. Sin lista queda la preferencia para el
+                    // próximo `Tab`.
+                    KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        show_hidden = !show_hidden;
+                        if completion.is_some() {
+                            match self.path_options(zone, &input, show_hidden) {
+                                Ok(list) => completion = Some(list),
+                                Err(message) => {
+                                    completion = None;
+                                    error = Some(message);
+                                }
+                            }
+                        }
+                    }
                     KeyCode::Up | KeyCode::Down if completion.is_some() => {
                         if let Some(list) = completion.as_mut() {
                             let step = if key.code == KeyCode::Up { -1 } else { 1 };
@@ -3405,6 +3466,7 @@ impl App {
                     input,
                     error,
                     completion,
+                    show_hidden,
                 });
             }
             Dialog::Compress {
@@ -4429,12 +4491,12 @@ mod tests {
         cambiar(&mut app, 0, &sub.clone());
 
         press(&mut app, KeyCode::Char('h'));
-        assert!(matches!(app.dialog, Some(Dialog::Help)));
+        assert!(matches!(app.dialog, Some(Dialog::Help { .. })));
         assert_eq!(local(&app.panes[0].cwd), sub, "h no debe navegar al padre");
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('H'));
-        assert!(matches!(app.dialog, Some(Dialog::Help)));
+        assert!(matches!(app.dialog, Some(Dialog::Help { .. })));
     }
 
     #[test]

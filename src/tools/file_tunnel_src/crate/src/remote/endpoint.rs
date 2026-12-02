@@ -63,6 +63,8 @@ pub enum SpecError {
     BadPort,
     /// `/via` sin ningún salto.
     EmptyJump,
+    /// Usuario con espacios o barras.
+    BadUser,
     /// Host con espacios o barras.
     BadHost,
     /// `user` o `host` que empieza con `-`: se confundiría con una opción de
@@ -80,6 +82,7 @@ impl fmt::Display for SpecError {
             SpecError::MissingUser => "hay un «@» sin usuario",
             SpecError::BadPort => "el puerto no es un número de 1 a 65535",
             SpecError::EmptyJump => "«/via» sin saltos",
+            SpecError::BadUser => "el usuario tiene espacios o barras",
             SpecError::BadHost => "el host tiene espacios o barras",
             SpecError::OptionLike => {
                 "un usuario o host que empieza con «-» se leería como opción de ssh"
@@ -270,6 +273,13 @@ fn parse_hop(texto: &str) -> Result<Hop, SpecError> {
             if user.starts_with('-') {
                 return Err(SpecError::OptionLike);
             }
+            // Un `/` en el usuario siempre es un error de tipeo: casi siempre
+            // un `ssh//host` al que le falta el `:`. ssh lo toma como nombre de
+            // usuario y contesta «Permission denied (publickey)», que no dice
+            // nada del problema real.
+            if user.contains(|c: char| c.is_whitespace()) || user.contains('/') {
+                return Err(SpecError::BadUser);
+            }
             (Some(user.to_string()), resto)
         }
         None => (None, texto),
@@ -426,6 +436,16 @@ mod tests {
             SpecError::Empty
         );
         assert_eq!(EndpointSpec::parse("a h").unwrap_err(), SpecError::BadHost);
+        // Un usuario con barras o espacios no existe en SSH y esconde un
+        // esquema mal escrito (`ssh//host`).
+        assert_eq!(
+            EndpointSpec::parse("ssh//yo@h").unwrap_err(),
+            SpecError::BadUser
+        );
+        assert_eq!(
+            EndpointSpec::parse("yo z@h").unwrap_err(),
+            SpecError::BadUser
+        );
         // Un `-` inicial sería una opción de ssh.
         assert_eq!(
             EndpointSpec::parse("-oProxyCommand=x@h").unwrap_err(),

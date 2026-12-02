@@ -11,7 +11,7 @@
 //! ancho real del recuadro: si no, un nombre largo hace wrap, empuja el
 //! contenido y deja las opciones de confirmar/cancelar fuera de la pantalla.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
@@ -22,22 +22,108 @@ use crate::app::{App, CompressFocus, Dialog, NewKind, PathCompletion};
 use crate::format::{format_bytes, sanitize, truncate_middle};
 use crate::remote::location::Location;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(dialog) = &app.dialog else {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    // El diálogo sale del `App` mientras se dibuja: la lista de sugerencias
+    // actualiza su ventana y el resto lo lee prestado de `app`.
+    let Some(mut dialog) = app.dialog.take() else {
         return;
     };
-    let (title, width_cap) = title_and_cap(dialog);
+    let (title, width_cap) = title_and_cap(&dialog);
 
-    let width = dialog_width(area, dialog, width_cap);
+    let width = dialog_width(area, &dialog, width_cap);
     let inner_width = width.saturating_sub(2) as usize;
-    let lines = body(dialog, app, inner_width);
-    let rect = dialog_rect(area, dialog, width, lines.len() as u16);
+    let rows = completion_rows(area, &dialog);
+    if let Dialog::Path {
+        completion: Some(list),
+        ..
+    } = &mut dialog
+    {
+        visible_window(list, rows);
+    }
+    // La firma queda fija al pie de la ayuda: no se pierde aunque scrollee.
+    let credit = matches!(dialog, Dialog::Help { .. }).then(help_credit);
+    let mut lines = body(&dialog, app, inner_width, rows);
+    let extra = u16::from(credit.is_some());
+    let rect = dialog_rect(area, &dialog, width, lines.len() as u16 + extra);
 
     frame.render_widget(Clear, rect);
     let block = zone_block(zone_title(format!(" {title} "), true), true);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let body_area = Rect {
+        height: inner.height.saturating_sub(extra),
+        ..inner
+    };
+    // La ayuda se recorre con las flechas: la ventana se guarda en el diálogo y
+    // nunca deja el cursor pasado del último renglón.
+    if let Dialog::Help { scroll } = &mut dialog {
+        *scroll = (*scroll).min(lines.len().saturating_sub(body_area.height as usize));
+        lines = lines.split_off(*scroll);
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
+    if let Some(credit) = credit {
+        // Misma fila, dos widgets: firma a la izquierda y atajo a la derecha.
+        let row = Rect::new(inner.x, body_area.bottom(), inner.width, 1);
+        frame.render_widget(Paragraph::new(credit), row);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "↑↓ Scroll",
+                Style::default().fg(Color::DarkGray),
+            ))
+            .alignment(Alignment::Right),
+            row,
+        );
+    }
+
+    app.dialog = Some(dialog);
+}
+
+/// Firma al pie de la ayuda: el mismo `CARGO_PKG_VERSION` que imprime `--version`.
+fn help_credit() -> Line<'static> {
+    Line::styled(
+        format!("By Calisto and BJ - Versión: {}", env!("CARGO_PKG_VERSION")),
+        Style::default().fg(Color::Gray),
+    )
+}
+
+/// Líneas que ocupa la caja del editor de ruta además de la lista: la `Ruta
+/// actual`, el campo y el pie, más los dos bordes.
+const PATH_CHROME: usize = 7;
+
+/// Filas de la lista de sugerencias: crece con la lista y se corta en la mitad
+/// de la pantalla (o en lo que entre debajo de la cabecera).
+fn completion_rows(area: Rect, dialog: &Dialog) -> usize {
+    let Dialog::Path {
+        zone,
+        completion: Some(list),
+        ..
+    } = dialog
+    else {
+        return 0;
+    };
+    let top = area.y + super::header_zone_row(*zone) + 1;
+    let room = (area.bottom().saturating_sub(top) as usize).saturating_sub(PATH_CHROME);
+    list.options
+        .len()
+        .min(usize::from(area.height) / 2)
+        .min(room)
+        .max(1)
+}
+
+/// Mueve la ventana de la lista sólo cuando el cursor se sale de lo visible:
+/// las flechas recorren la ventana y después la hacen scrollear, como en los
+/// paneles. Sin esto el cursor quedaba pegado al borde de abajo al subir.
+fn visible_window(list: &mut PathCompletion, rows: usize) {
+    let total = list.options.len();
+    let rows = rows.min(total).max(1);
+    let mut start = list.scroll.min(total.saturating_sub(rows));
+    if list.selected < start {
+        start = list.selected;
+    } else if list.selected >= start + rows {
+        start = list.selected + 1 - rows;
+    }
+    list.scroll = start;
 }
 
 /// Ancho de la caja. El editor de ruta ocupa la fila entera de la cabecera que
@@ -75,7 +161,7 @@ fn dialog_rect(area: Rect, dialog: &Dialog, width: u16, lines: u16) -> Rect {
 
 fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
     match dialog {
-        Dialog::Help => ("Ayuda", 78),
+        Dialog::Help { .. } => ("Ayuda", 78),
         Dialog::Create { kind, .. } => (
             match kind {
                 NewKind::File => "Nuevo archivo",
@@ -109,9 +195,9 @@ fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
     }
 }
 
-fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
+fn body(dialog: &Dialog, app: &App, width: usize, rows: usize) -> Vec<Line<'static>> {
     match dialog {
-        Dialog::Help => help_lines(),
+        Dialog::Help { .. } => help_lines(),
         Dialog::Create { kind, input, error } => create_lines(*kind, input, error, width),
         Dialog::Rename { path, input, error } => rename_lines(path, input, error, width),
         Dialog::Path {
@@ -119,7 +205,8 @@ fn body(dialog: &Dialog, app: &App, width: usize) -> Vec<Line<'static>> {
             input,
             error,
             completion,
-        } => path_lines(app, *zone, input, error, completion.as_ref(), width),
+            ..
+        } => path_lines(app, *zone, input, error, completion.as_ref(), width, rows),
         Dialog::Compress {
             format,
             input,
@@ -231,8 +318,6 @@ fn rename_lines(
 }
 
 /// Editor de la ruta de una zona: ruta actual, entrada, opciones y pie.
-const COMPLETION_ROWS: usize = 8;
-
 #[allow(clippy::too_many_arguments)]
 fn path_lines(
     app: &App,
@@ -241,6 +326,7 @@ fn path_lines(
     error: &Option<String>,
     completion: Option<&PathCompletion>,
     width: usize,
+    rows: usize,
 ) -> Vec<Line<'static>> {
     let current = sanitize(&app.panes[zone].cwd.to_string());
     let mut lines = vec![
@@ -268,10 +354,12 @@ fn path_lines(
         ));
     }
     if let Some(list) = completion {
-        let start = (list.selected + 1)
-            .saturating_sub(COMPLETION_ROWS)
-            .min(list.options.len().saturating_sub(COMPLETION_ROWS));
-        let end = (start + COMPLETION_ROWS).min(list.options.len());
+        // `visible_window` ya dejó `scroll` donde corresponde; acá sólo se
+        // recorta la ventana al alto disponible.
+        let total = list.options.len();
+        let rows = rows.min(total).max(1);
+        let start = list.scroll.min(total.saturating_sub(rows));
+        let end = (start + rows).min(total);
         for (position, name) in list.options.iter().enumerate().take(end).skip(start) {
             let is_selected = position == list.selected;
             let marker = if is_selected { "▸ " } else { "  " };
@@ -286,7 +374,7 @@ fn path_lines(
         }
     }
     let footer = if completion.is_some() {
-        "↑↓ elegir · Enter usa la carpeta · Esc cierra la lista"
+        "↑↓ elegir · Enter usa la carpeta · Ctrl-h ocultos · Esc cierra"
     } else {
         "Enter acepta · Tab completa · Ctrl-u limpia · Esc cancela"
     };

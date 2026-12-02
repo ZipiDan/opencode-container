@@ -364,8 +364,8 @@ paso— y viaja en `src/tools/`.
   panel y, al salir, recarga los paneles (una búsqueda profunda se conserva),
   `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
   en `--cwd-file` para que el wrapper haga `cd` (con una tarea en curso los dos
-  piden confirmación en un diálogo, porque salir la cancela), `Esc` cancela o
-  sale de la cola.
+  piden confirmación en un diálogo, porque salir la cancela; al confirmar se
+  espera a que el worker borre su temporal), `Esc` cancela o sale de la cola.
 - **Semántica**: origen y destino se congelan al encolar; los conflictos se
   preguntan **antes** de arrancar (sobrescribir/saltar/renombrar/aplicar a
   todos); copia a `.ftpart` + rename; recursivo con permisos y mtime; symlinks
@@ -417,7 +417,12 @@ paso— y viaja en `src/tools/`.
   configurable (6 por defecto) y nombre y
   Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en
   un hilo aparte con progreso, cancela con Esc y escribe con temporal `O_EXCL` +
-  rename. Usa las crates `zstd` y `flate2` directas; no toca el módulo de
+  rename. El temporal lo borra un `TempFile` (Drop de `archive/mod.rs`) si la
+  operación falla, se cancela o el hilo revienta; no hay GC de `.ftpart` de
+  compresión, así que sólo quedan huérfanos si el proceso muere sin limpiar
+  (`kill -9`). Por eso al salir con una tarea en curso (`y` del diálogo) la app
+  cancela y espera hasta `QUIT_GRACE` (5 s) a que el worker cierre. Usa las
+  crates `zstd` y `flate2` directas; no toca el módulo de
   compresión de tramas de `tunnel_core`.
 - **Descompresión `Ctrl-D`**: `.tar.zst`/`.tar.gz`/`.tgz` extraen el contenido y
   `.gz`/`.zst` descomprimen a un archivo único; diálogo de zona, sin sobrescribir

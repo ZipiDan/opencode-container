@@ -27,8 +27,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)
     frame.render_widget(block, area);
 
     let lines = vec![
-        zone_line(&app.panes[0], app.focus == Focus::Left, inner.width),
-        zone_line(&app.panes[1], app.focus == Focus::Right, inner.width),
+        zone_line(
+            &app.panes[0],
+            app.focus == Focus::Left,
+            inner.width,
+            app.zonas[0].usuario_remoto.as_deref(),
+        ),
+        zone_line(
+            &app.panes[1],
+            app.focus == Focus::Right,
+            inner.width,
+            app.zonas[1].usuario_remoto.as_deref(),
+        ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -90,11 +100,13 @@ fn render_search(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn zone_line(pane: &Pane, is_active: bool, width: u16) -> Line<'static> {
+/// Línea de una zona. `usuario` es el que **atiende** el servidor remoto
+/// (`root` tras una escalada); la ruta sigue siendo la del login.
+fn zone_line(pane: &Pane, is_active: bool, width: u16, usuario: Option<&str>) -> Line<'static> {
     let marker = if is_active { "▸" } else { " " };
     let label = format!("{marker} {}  ", pane.zone.title());
     let path_width = (width as usize).saturating_sub(label.len());
-    let path = truncate_middle(&sanitize(&pane.cwd.to_string()), path_width);
+    let path = truncate_middle(&sanitize(&pane.cwd.display_como(usuario)), path_width);
 
     let label_style = if is_active {
         Style::default()

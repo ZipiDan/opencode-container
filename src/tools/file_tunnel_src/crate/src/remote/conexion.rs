@@ -31,6 +31,7 @@ use super::deploy::{BootEvent, Bootstrap};
 use super::direct;
 use super::endpoint::EndpointId;
 use super::enlace::EnlaceBackend;
+use super::escalada::{self, Escaladas};
 use super::exec::ExecBackend;
 use super::framed::FramedChannel;
 use super::limit::{Limitadores, TokenBucket};
@@ -79,6 +80,8 @@ pub struct Opciones {
     /// Contraseñas de la sesión, por endpoint: las guarda el arranque cuando
     /// el servidor las pide.
     pub credenciales: Credenciales,
+    /// Comandos de escalada a root elegidos en el arranque, por endpoint.
+    pub escaladas: Escaladas,
     /// Binario que se despliega al remoto; `None` = el ejecutable actual.
     ///
     /// Lo usa el E2E para desplegar el binario estático (`build_static.sh`) en
@@ -106,6 +109,9 @@ pub struct Conexion {
     /// El servidor pide contraseña y no había ninguna: el arranque la pide (en
     /// la terminal, antes de la TUI) y reintenta esta misma conexión.
     pub pide_password: bool,
+    /// El servidor remoto corre como root por la escalada: la cabecera lo
+    /// muestra aunque el login siga siendo el del usuario.
+    pub como_root: bool,
 }
 
 /// Enlace `FT/1` sobre SSH, con `exec` como red de seguridad.
@@ -138,7 +144,19 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
         .collect();
 
     if let Ok(binario) = &outcome.resultado {
-        match abrir_enlace_ssh(id, &ssh, opts, &runner, &binario.path, limite.clone(), true) {
+        // El bootstrap (probe y deploy) va como el usuario dueño de su caché;
+        // el servidor y los comandos de datos, con el prefijo de escalada. El
+        // askpass de `sudo` es el binario que acaba de quedar en el remoto.
+        let ssh_datos = datos_escalados(&ssh, opts, id, Some(&binario.path), &mut avisos);
+        match abrir_enlace_ssh(
+            id,
+            &ssh_datos,
+            opts,
+            &runner,
+            &binario.path,
+            limite.clone(),
+            true,
+        ) {
             Ok((control, home)) => {
                 let mut bulk: Option<Arc<dyn FsBackend>> = None;
                 let mut bulk_modo: Option<String> = None;
@@ -169,7 +187,7 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
                 if bulk.is_none() {
                     match abrir_enlace_ssh(
                         id,
-                        &ssh,
+                        &ssh_datos,
                         opts,
                         &runner,
                         &binario.path,
@@ -196,6 +214,7 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
                     bulk_modo,
                     error: None,
                     pide_password: false,
+                    como_root: ssh_datos.escalada.is_some(),
                 };
             }
             // El handshake o el `spawn` fallaron: se cae a `exec` (invariante 3
@@ -203,7 +222,15 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
             Err(motivo) => avisos.push(format!("enlace: {motivo}")),
         }
     }
-    let mut conexion = por_exec(id, &ssh, &runner, limite, avisos, opts);
+    // Sin enlace, el fallback `exec` también va escalado: cada operación es
+    // un `ssh` con el mismo prefijo.
+    let askpass = outcome
+        .resultado
+        .as_ref()
+        .ok()
+        .map(|binario| binario.path.as_path());
+    let ssh_exec = datos_escalados(&ssh, opts, id, askpass, &mut avisos);
+    let mut conexion = por_exec(id, &ssh_exec, &runner, limite, avisos, opts);
     // La detección sale de lo último que dijo `ssh`: si el servidor todavía
     // acepta `password`, se le pide al usuario en vez de dejarlo en «permiso
     // denegado» (que suena definitivo y no lo es). Vale también cuando ya se
@@ -214,6 +241,43 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
         .as_deref()
         .is_some_and(super::ssh::admite_password);
     conexion
+}
+
+/// Copia de las opciones de `ssh` con el prefijo de escalada, si se eligió.
+///
+/// `askpass` es el binario remoto que `sudo` invoca con `-A`. Sin binario
+/// (deploy imposible: otra arquitectura o `--no-deploy`) no hay askpass: si la
+/// escalada necesita contraseña se descarta con un aviso y la zona sigue como
+/// el usuario, en vez de fallar con «sudo: no askpass program specified».
+fn datos_escalados(
+    ssh: &SshOptions,
+    opts: &Opciones,
+    id: &EndpointId,
+    askpass: Option<&Path>,
+    avisos: &mut Vec<String>,
+) -> SshOptions {
+    let mut escalado = ssh.clone();
+    let Some(eleccion) = opts.escaladas.de(id) else {
+        return escalado;
+    };
+    let (prefijo, nota) = match askpass {
+        Some(ruta) => (eleccion.prefijo(&escalada::askpass(ruta)), None),
+        None if eleccion.password.is_none() => (eleccion.prefijo(""), None),
+        None => (
+            String::new(),
+            Some(format!(
+                "sin binario remoto no hay askpass para «{}»: la zona sigue como usuario",
+                eleccion.comando
+            )),
+        ),
+    };
+    if let Some(nota) = nota {
+        avisos.push(nota);
+    }
+    if !prefijo.is_empty() {
+        escalado.escalada = Some(prefijo);
+    }
+    escalado
 }
 
 /// `ssh host -- <bin> serve …` y el handshake `Hello`/`HelloOk`.
@@ -369,6 +433,7 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
             bulk_modo: None,
             error: None,
             pide_password: false,
+            como_root: false,
         },
         // Si además el listener expone, el aviso no se pierde por haber
         // fallado la conexión (G3-05).
@@ -387,6 +452,7 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
                 bulk_modo: None,
                 error: Some(sanear(&detalle)),
                 pide_password: false,
+                como_root: false,
             }
         }
     }
@@ -405,6 +471,7 @@ pub fn por_directo(_id: &EndpointId, _opts: &Opciones) -> Conexion {
         bulk_modo: None,
         error: Some(SIN_DIRECTO.to_string()),
         pide_password: false,
+        como_root: false,
     }
 }
 
@@ -458,6 +525,7 @@ fn por_exec(
             bulk_modo: None,
             error: None,
             pide_password: false,
+            como_root: ssh.escalada.is_some(),
         },
         Err(error) => Conexion {
             backend: Arc::new(SinEnlace {
@@ -469,6 +537,7 @@ fn por_exec(
             bulk_modo: None,
             error: Some(format!("{}{detalle}", sanear(&error.to_string()))),
             pide_password: false,
+            como_root: ssh.escalada.is_some(),
         },
     }
 }
@@ -651,6 +720,7 @@ mod tests {
             idle_timeout: Duration::from_secs(3600),
             session_lifetime: None,
             credenciales: Default::default(),
+            escaladas: Default::default(),
             binario: None,
         };
         let mut ssh = SshOptions::from_endpoint(&endpoint());

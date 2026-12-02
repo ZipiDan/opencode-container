@@ -689,6 +689,9 @@ pub struct Zona {
     /// El servidor pide contraseña y no había ninguna: el arranque la pide en
     /// la terminal y vuelve a resolver la zona.
     pub pide_password: bool,
+    /// Usuario con el que atiende el servidor cuando no es el del login: `root`
+    /// tras una escalada. Sólo para mostrar.
+    pub usuario_remoto: Option<String>,
     /// Carpeta con la que abre el panel: el `$HOME` remoto si la zona se
     /// escribió sin ruta.
     pub cwd: Location,
@@ -701,7 +704,7 @@ impl Zona {
     /// motivo en `error` y sin entradas, y la otra sigue usable. Sólo una ruta
     /// local inválida sigue siendo fatal (como antes de H03).
     fn resolver(mut spec: ZoneSpec, remotas: &Opciones) -> io::Result<Zona> {
-        let (backend, bulk, modo, bulk_modo, error, home, pide_password) =
+        let (backend, bulk, modo, bulk_modo, error, home, pide_password, como_root) =
             match spec.location.clone() {
                 Location::Local(path) => {
                     // El local valida al arrancar y **canonicaliza** la carpeta: así
@@ -715,6 +718,7 @@ impl Zona {
                         None,
                         None,
                         None,
+                        false,
                         false,
                     )
                 }
@@ -734,6 +738,7 @@ impl Zona {
                         conexion.error,
                         conexion.home,
                         conexion.pide_password,
+                        conexion.como_root,
                     )
                 }
             };
@@ -746,6 +751,7 @@ impl Zona {
             modo,
             error,
             pide_password,
+            usuario_remoto: como_root.then(|| "root".to_string()),
             cwd,
         })
     }
@@ -914,6 +920,12 @@ impl App {
         if let Some(endpoint) = self.zonas[index].spec.endpoint() {
             self.remotas.credenciales.guardar(endpoint, secreto);
         }
+        self.reconectar(index)
+    }
+
+    /// Vuelve a resolver la zona `index` con las credenciales y la escalada
+    /// que tenga la sesión en este momento.
+    pub fn reconectar(&mut self, index: usize) -> io::Result<()> {
         let spec = self.zonas[index].spec.clone();
         let zona = Zona::resolver(spec, &self.remotas)?;
         let cwd = zona.cwd.clone();
@@ -1051,7 +1063,8 @@ impl App {
                     Some(modo) => format!(" · bulk: {modo}"),
                     None => String::new(),
                 };
-                format!("modo: {} · remoto: {}{bulk}", zona.modo, panel.cwd)
+                let cwd = panel.cwd.display_como(zona.usuario_remoto.as_deref());
+                format!("modo: {} · remoto: {cwd}{bulk}", zona.modo)
             })
             .collect();
         (!partes.is_empty()).then(|| partes.join("  ·  "))
@@ -4718,6 +4731,7 @@ mod tests {
             modo: "enlace SSH".to_string(),
             error: None,
             pide_password: false,
+            usuario_remoto: None,
             cwd: raiz.clone(),
         };
         let dir = tempfile::tempdir().unwrap();
@@ -4729,6 +4743,7 @@ mod tests {
             modo: "local".to_string(),
             error: None,
             pide_password: false,
+            usuario_remoto: None,
             cwd: Location::local(dir.path()),
         };
         let mut app =

@@ -14,7 +14,9 @@ use std::time::Duration;
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config, ZoneSpec};
 use file_tunnel_core::remote::conexion;
-use file_tunnel_core::remote::ssh::{ASKPASS_MARCA, ASKPASS_SECRETO};
+use file_tunnel_core::remote::escalada::{self, Eleccion};
+use file_tunnel_core::remote::ssh::{SshOptions, SshRunner, ASKPASS_MARCA, ASKPASS_SECRETO};
+use file_tunnel_core::remote::EndpointId;
 use file_tunnel_core::remote::Secreto;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
@@ -267,6 +269,8 @@ fn start_tui(run: cli::RunConfig) -> i32 {
         session_lifetime: run.remote.session_lifetime,
         // Contraseñas que se pidan en el arranque: viven en RAM, por endpoint.
         credenciales: file_tunnel_core::remote::Credenciales::nuevas(),
+        // Comandos de escalada a root elegidos en el arranque.
+        escaladas: file_tunnel_core::remote::Escaladas::nuevas(),
         // El binario que corre ahora es el que se despliega.
         binario: None,
     };
@@ -285,9 +289,12 @@ fn run_tui(config: Config, zones: [ZoneSpec; 2], remotas: &conexion::Opciones) -
     // El servidor sólo contesta «pide contraseña» después de rechazar la llave,
     // así que el prompt va acá: terminal normal, antes del alternate screen.
     pedir_passwords(&mut app)?;
+    // Y si el usuario remoto no es root, se ofrece escalar (misma terminal).
+    escalar_a_root(&mut app, remotas)?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore().and_then(|()| show_cursor());
+    limpiar_secretos(remotas);
     // `Q` entrega la zona como URI: ruta plana en local y `ssh://`/`file-tunnel://`
     // en remoto, con el puerto y el percent-encoding que arma `to_uri`.
     if let Some(uri) = app.chosen_uri() {
@@ -301,6 +308,27 @@ fn run_tui(config: Config, zones: [ZoneSpec; 2], remotas: &conexion::Opciones) -
         }
     }
     result.and(restore)
+}
+
+/// Borra del remoto los archivos con la clave de `sudo` al salir.
+///
+/// Mejor esfuerzo: si el remoto ya no responde, no se falla por eso (el archivo
+/// está en un tmpfs y el nombre es único por proceso).
+fn limpiar_secretos(remotas: &conexion::Opciones) {
+    let runner = SshRunner::new();
+    for endpoint in remotas.escaladas.endpoints() {
+        let Some(archivo) = remotas
+            .escaladas
+            .de(&endpoint)
+            .and_then(|eleccion| eleccion.archivo)
+        else {
+            continue;
+        };
+        let mut ssh = SshOptions::from_endpoint(&endpoint);
+        ssh.no_deploy = remotas.no_deploy;
+        ssh.password = remotas.credenciales.password(&endpoint);
+        escalada::borrar_secreto(&runner, &endpoint, &ssh, &archivo);
+    }
 }
 
 /// Pide en la terminal la contraseña de cada zona que la necesite.
@@ -336,14 +364,27 @@ fn pedir_passwords(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
-/// Lee una línea con el eco apagado (la contraseña no queda en pantalla).
-fn leer_password(prompt: &str) -> io::Result<Secreto> {
+/// Lee una línea de la terminal. Con `eco = false` no se ve lo tecleado.
+///
+/// Devuelve la línea sin el salto final. `tcgetattr`/`tcsetattr` se restauran
+/// siempre, aunque la lectura falle: la terminal no queda sin eco.
+fn leer_linea_eco(prompt: &str, eco: bool) -> io::Result<String> {
     use std::io::{BufRead, IsTerminal};
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err(io::Error::other("no hay una terminal para pedirla"));
+        return Err(io::Error::other("no hay una terminal para preguntar"));
     }
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    if eco {
+        let mut linea = String::new();
+        if stdin.lock().read_line(&mut linea)? == 0 {
+            return Err(io::Error::other("fin de la entrada"));
+        }
+        return Ok(linea.trim_end_matches(['\r', '\n']).to_string());
+    }
+
     let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
     // Sin `tcgetattr` no se puede apagar el eco: mejor no pedirla que mostrarla.
     if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
@@ -355,20 +396,245 @@ fn leer_password(prompt: &str) -> io::Result<Secreto> {
     if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &sin_eco) } != 0 {
         return Err(io::Error::last_os_error());
     }
-
     let mut linea = String::new();
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
     let leido = stdin.lock().read_line(&mut linea);
     // Siempre se restaura el eco, aunque la lectura falle.
     unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
     // El Enter no se vio en pantalla: se baja de línea a mano.
     eprintln!();
-    let leido = leido?;
-    if leido == 0 {
+    if leido? == 0 {
         return Err(io::Error::other("fin de la entrada"));
     }
-    Ok(Secreto::nuevo(linea.trim_end_matches(['\r', '\n'])))
+    Ok(linea.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Contraseña: eco apagado, nunca se muestra.
+fn leer_password(prompt: &str) -> io::Result<Secreto> {
+    Ok(Secreto::nuevo(leer_linea_eco(prompt, false)?))
+}
+
+/// Comandos de escalada que se le ofrecen al operador.
+///
+/// Sólo los que lanzan el binario tal cual: `sudo` sin banderas ya corre con
+/// `HOME=/root` y no re-parsea el comando. `sudo -i`, `sudo -s` y `sudo su` se
+/// comen las comillas del guion (ver `escalada::transparencia`), así que se
+/// avisa en vez de ofrecerlos.
+const ESCALADAS: [(&str, &str); 3] = [
+    (
+        "sudo -n",
+        "sin contraseña (el servidor debe tener NOPASSWD)",
+    ),
+    ("sudo", "con contraseña; entorno de root"),
+    ("sudo -u root", "lo mismo, usuario explícito"),
+];
+
+/// Ofrece escalar a root en cada zona remota cuyo usuario no lo sea.
+///
+/// Se llama antes de la TUI, como el prompt de contraseña: la conexión ya está
+/// probada, así que `id -u` sale barato. Si el operador dice que sí y no se
+/// consigue root, el arranque **termina** con ese motivo.
+fn escalar_a_root(app: &mut App, remotas: &conexion::Opciones) -> io::Result<()> {
+    let runner = SshRunner::new();
+    for index in 0..2 {
+        let Some(endpoint) = app.zonas[index].spec.endpoint().cloned() else {
+            continue;
+        };
+        if remotas.escaladas.de(&endpoint).is_some() {
+            continue;
+        }
+        let mut ssh = SshOptions::from_endpoint(&endpoint);
+        ssh.no_deploy = remotas.no_deploy;
+        ssh.password = remotas.credenciales.password(&endpoint);
+        let uid = match escalada::uid(&runner, &endpoint, &ssh) {
+            Ok(uid) => uid,
+            // Sin poder preguntar no se rompe el arranque: la zona ya reportó
+            // su propio problema.
+            Err(motivo) => {
+                eprintln!(
+                    "file_tunnel: aviso: no se pudo consultar el usuario remoto en {}: {motivo}",
+                    endpoint.host_port()
+                );
+                continue;
+            }
+        };
+        if uid == 0 {
+            continue;
+        }
+        let zona = index + 1;
+        if !confirmar(&format!(
+            "file_tunnel: Zona {zona} ({}) entra como usuario {uid}, no root.\n\
+             ¿Ejecutar el servidor remoto como root? [s/N]: ",
+            endpoint.host_port()
+        ))? {
+            continue;
+        }
+        let comando = elegir_escalada()?;
+        let eleccion = conseguir_root(&runner, &endpoint, &ssh, &comando, remotas)?;
+        remotas.escaladas.guardar(&endpoint, eleccion);
+        app.reconectar(index)?;
+        eprintln!("file_tunnel: Zona {zona}: el servidor remoto corre como root ({comando}).");
+    }
+    Ok(())
+}
+
+/// Menú de comandos. Los números van 1..=6 y el 7 es el comando propio.
+fn elegir_escalada() -> io::Result<String> {
+    eprintln!("file_tunnel: ¿con qué comando pedimos root?");
+    for (numero, (comando, ayuda)) in ESCALADAS.iter().enumerate() {
+        eprintln!("  {}) {comando:12} {ayuda}", numero + 1);
+    }
+    eprintln!(
+        "  {}) comando personalizado
+\
+         (sudo -i, sudo -s, sudo su, su - y doas no sirven como prefijo: re-ejecutan el\
+         comando con otro shell o piden /dev/tty)",
+        ESCALADAS.len() + 1
+    );
+    for _ in 0..3 {
+        let elegido = leer_linea(&format!("Elegí [1-{}] (Enter = 2): ", ESCALADAS.len() + 1))?;
+        let elegido = elegido.trim();
+        let comando = if elegido.is_empty() {
+            "sudo".to_string()
+        } else if let Ok(numero) = elegido.parse::<usize>() {
+            if (1..=ESCALADAS.len()).contains(&numero) {
+                ESCALADAS[numero - 1].0.to_string()
+            } else if numero == ESCALADAS.len() + 1 {
+                let propio = leer_linea("Comando (se antepone a lo que haya que ejecutar): ")?;
+                let propio = propio.trim().to_string();
+                if propio.is_empty() {
+                    return Err(io::Error::other("comando personalizado vacío"));
+                }
+                propio
+            } else {
+                eprintln!(
+                    "file_tunnel: «{elegido}» no es una opción (1-{})",
+                    ESCALADAS.len() + 1
+                );
+                continue;
+            }
+        } else {
+            eprintln!(
+                "file_tunnel: «{elegido}» no es una opción (1-{})",
+                ESCALADAS.len() + 1
+            );
+            continue;
+        };
+        match escalada::transparencia(&comando) {
+            Ok(()) => return Ok(comando),
+            Err(motivo) => eprintln!("file_tunnel: {motivo}"),
+        }
+    }
+    Err(io::Error::other(
+        "no se eligió un comando capaz de lanzar el servidor",
+    ))
+}
+
+/// Pide la contraseña de `sudo` (la de SSH primero) y verifica root.
+fn conseguir_root(
+    runner: &SshRunner,
+    endpoint: &EndpointId,
+    ssh: &SshOptions,
+    comando: &str,
+    remotas: &conexion::Opciones,
+) -> io::Result<Eleccion> {
+    // `sudo -n` no pide nada: el servidor ya está configurado para eso.
+    if comando.split_whitespace().any(|palabra| palabra == "-n") {
+        return probar_sin_password(runner, endpoint, ssh, comando);
+    }
+    if remotas.no_deploy {
+        return Err(io::Error::other(format!(
+            "«{comando}» necesita contraseña y con --no-deploy no hay binario remoto para el \
+             askpass de sudo: usá una opción sin contraseña (sudo -n) o dejá que se despliegue"
+        )));
+    }
+
+    // Primero la clave que ya se usó para SSH: casi siempre es la misma.
+    let mut intento = ssh.password.clone();
+    let mut ultimo = String::new();
+    for numero in 1..=INTENTOS_PASSWORD {
+        let clave = match intento.take() {
+            Some(clave) => clave,
+            None => leer_password("Contraseña de sudo: ")?,
+        };
+        if clave.esta_vacio() {
+            return Err(io::Error::other("contraseña de sudo vacía"));
+        }
+        match escalada::verificar(runner, endpoint, ssh, comando, &clave) {
+            Ok(true) => {
+                let archivo = escalada::archivo_secreto(endpoint, std::process::id());
+                let dir = escalada::dir_runtime(runner, endpoint, ssh).map_err(io::Error::other)?;
+                let ruta = format!("{dir}/{archivo}");
+                escalada::escribir_secreto(runner, endpoint, ssh, &ruta, &clave).map_err(
+                    |motivo| {
+                        io::Error::other(format!(
+                            "no se pudo guardar la clave en el remoto: {motivo}"
+                        ))
+                    },
+                )?;
+                return Ok(Eleccion {
+                    comando: comando.to_string(),
+                    password: Some(clave),
+                    archivo: Some(ruta),
+                });
+            }
+            Ok(false) => {
+                ultimo = "la contraseña no es la correcta".to_string();
+                eprintln!("file_tunnel: {ultimo} ({numero}/{INTENTOS_PASSWORD}).");
+            }
+            Err(motivo) => {
+                return Err(io::Error::other(format!(
+                    "no se pudo escalar con «{comando}»: {motivo}"
+                )))
+            }
+        }
+    }
+    Err(io::Error::other(format!(
+        "no se consiguió root con «{comando}» después de {INTENTOS_PASSWORD} intentos ({ultimo})"
+    )))
+}
+
+/// `sudo -n` o un comando que no pide nada: se verifica y listo.
+fn probar_sin_password(
+    runner: &SshRunner,
+    endpoint: &EndpointId,
+    ssh: &SshOptions,
+    comando: &str,
+) -> io::Result<Eleccion> {
+    let guion = format!("{comando} id -u");
+    let salida = runner
+        .run(endpoint, ssh, std::ffi::OsStr::new(&guion))
+        .map_err(|error| {
+            io::Error::other(format!("no se pudo escalar con «{comando}»: {error}"))
+        })?;
+    if !salida.ok() || salida.texto().trim() != "0" {
+        let detalle = if salida.stderr.trim().is_empty() {
+            format!("terminó con {}", salida.status)
+        } else {
+            salida.stderr.trim().to_string()
+        };
+        return Err(io::Error::other(format!(
+            "«{comando}» no dio root: {detalle}"
+        )));
+    }
+    Ok(Eleccion {
+        comando: comando.to_string(),
+        password: None,
+        archivo: None,
+    })
+}
+
+/// Pregunta sí/no; `Enter` responde que no.
+fn confirmar(pregunta: &str) -> io::Result<bool> {
+    let respuesta = leer_linea(pregunta)?;
+    Ok(matches!(
+        respuesta.trim().to_lowercase().as_str(),
+        "s" | "si" | "sí" | "y" | "yes"
+    ))
+}
+
+/// Línea con eco normal (menú, sí/no).
+fn leer_linea(prompt: &str) -> io::Result<String> {
+    leer_linea_eco(prompt, true)
 }
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {

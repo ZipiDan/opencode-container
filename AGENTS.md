@@ -342,7 +342,8 @@ paso— y viaja en `src/tools/`.
 - **Teclas**: flechas/`jk`, `Tab` sólo Zona1 ↔ Zona2, `o` lleva a la cola y con
   foco en ella alterna maximizada/restaurada (atajo `o` en rojo en el título),
   `z` maximiza/restaura la zona activa (panel o cola; maximizado el panel suma
-  permisos, dueño:grupo, fecha con segundos y destino del symlink), `Ctrl-Z`/`Ctrl-G`
+  permisos, dueño:grupo, fecha con segundos y destino del symlink), `e` expande
+  el histórico de estados (ver abajo), `Ctrl-Z`/`Ctrl-G`
   comprimen la cola pendiente en `.tar.zst`/`.tar.gz` (diálogo nombre + Zona 1/2),
   `s` busca/filtra la zona con foco (paneles por nombre, cola por ruta; sin
   mayúsculas y en cualquier parte), `S` hace búsqueda profunda en subcarpetas
@@ -398,6 +399,14 @@ paso— y viaja en `src/tools/`.
   `~` y rutas relativas a la zona), `Enter` aplica y enfoca esa zona, `Esc`
   descarta (con la lista abierta el primer `Esc` sólo la cierra). El diálogo se
   cuelga de la cabecera a todo el ancho, justo debajo de la línea de su zona.
+- **Histórico de estados `e`**: expande la barra `Estado` a todo el cuerpo con
+  los eventos que mostró (mensajes y el resumen de la última operación; la línea
+  de reposo `Inactivo · …` y el `modo:` de las zonas remotas **no** entran), del
+  más viejo al más nuevo; el cursor arranca en el más nuevo y navega con
+  `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`. Otra vez `e` (o
+  `Esc`) lo colapsa y el foco vuelve a la zona donde estaba (panel o cola). Con
+  el histórico abierto la lista queda congelada (el estado actual entra al
+  cerrarla) y no se registran las operaciones en curso.
 - **Salida `Q`**: igual que `q` pero escribe la carpeta de la zona con foco en
   `--cwd-file <ruta>` para que una función de shell haga `cd`; sin el flag sale
   como `q`. Un proceso no puede cambiar el cwd del shell padre.

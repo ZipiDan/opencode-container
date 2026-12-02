@@ -13,7 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
-use super::{title_style, zone_block};
+use super::{push_shortcut, title_style, zone_block};
 use crate::app::{App, Focus, JobState, QueueItem, QueueView};
 use crate::format::format_bytes;
 use crate::fs::time::format_mtime;
@@ -129,18 +129,6 @@ fn queue_title(app: &App) -> Line<'static> {
         push_shortcut(&mut spans, "Del", "quitar de la cola");
     }
     Line::from(spans)
-}
-
-fn push_shortcut(spans: &mut Vec<Span<'static>>, key: &str, action: &str) {
-    spans.push(Span::styled(" [", Style::default().fg(Color::DarkGray)));
-    spans.push(Span::styled(
-        key.to_string(),
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(
-        format!("] {action}"),
-        Style::default().fg(Color::DarkGray),
-    ));
 }
 
 fn state_cell(item: &QueueItem) -> Cell<'static> {

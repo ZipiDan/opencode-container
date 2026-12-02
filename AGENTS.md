@@ -359,7 +359,9 @@ paso— y viaja en `src/tools/`.
   `Insert` agrega/quita, `Del` quita, `F5`/`C` copian, `F6`/`M` mueven, `n`
   crea un archivo vacío y `N`/`F7` una carpeta (piden el nombre), `r` renombra
   la entrada bajo el cursor con el nombre actual precargado, `F8` borra
-  (confirmación), `Ctrl-H` ocultos, `h`/`F1` ayuda,
+  (confirmación), `Ctrl-H` ocultos, `h`/`F1` ayuda (se recorre con
+  `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` cuando no entra; al pie queda fija la
+  firma `By Calisto and BJ - Versión: <versión>` y `↑↓ Scroll` a la derecha),
   `Ctrl-S` entrega la terminal al shell del usuario (`$SHELL`) en la carpeta del
   panel y, al salir, recarga los paneles (una búsqueda profunda se conserva),
   `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
@@ -397,7 +399,10 @@ paso— y viaja en `src/tools/`.
   del hint se adapta a la columna de nombre.
 - **Rutas de zona `1`/`2`**: editor de la ruta de la Zona 1 o 2 con
   autocompletado por `Tab` (una coincidencia la escribe; varias muestran una
-  lista navegable con `↑`/`↓`), validación contra el disco (`is_dir`, admite
+  lista navegable con `↑`/`↓` que crece con las opciones hasta la mitad de la
+  pantalla y scrollea con la ventana en `PathCompletion::scroll`, como los
+  paneles; `Ctrl-H` esconde/muestra las carpetas con `.` inicial, mostradas por
+  defecto), validación contra el disco (`is_dir`, admite
   `~` y rutas relativas a la zona), `Enter` aplica y enfoca esa zona, `Esc`
   descarta (con la lista abierta el primer `Esc` sólo la cierra). El diálogo se
   cuelga de la cabecera a todo el ancho, justo debajo de la línea de su zona.

@@ -8,18 +8,24 @@
 //! nada, las teclas principales.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::{zone_block, zone_title};
-use crate::app::{App, CompressionRun, DecompressionRun, DeletionRun, TransferRun};
-use crate::format::{format_eta, format_rate, sanitize};
+use super::{push_shortcut, title_style, zone_block, zone_title};
+use crate::app::{App, CompressionRun, DecompressionRun, DeletionRun, StatusEntry, TransferRun};
+use crate::format::{format_eta, format_rate, sanitize, truncate_middle};
+use crate::fs::time::format_mtime_seconds;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.status_view.is_some() {
+        render_history(frame, area, app);
+        return;
+    }
+
     let block = zone_block(zone_title(" Estado ".to_string(), false), false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -86,6 +92,80 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(Color::DarkGray)
     };
     frame.render_widget(Paragraph::new(idle).style(style), inner);
+}
+
+/// `e`: histórico expandido. La ventana se calcula acá y se guarda en la vista
+/// (como en los paneles): el cursor no arrastra la lista en cada tecla.
+fn render_history(frame: &mut Frame, area: Rect, app: &mut App) {
+    let total = app.status_history.len();
+    let block = zone_block(history_title(total), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if total == 0 {
+        let paragraph = Paragraph::new("Sin estados todavía · e cierra")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(paragraph, inner);
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let Some(view) = app.status_view.as_mut() else {
+        return;
+    };
+    let cursor = view.cursor.min(total - 1);
+    let mut offset = view.scroll.min(total.saturating_sub(viewport));
+    if cursor < offset {
+        offset = cursor;
+    } else if viewport > 0 && cursor >= offset + viewport {
+        offset = cursor + 1 - viewport;
+    }
+    view.cursor = cursor;
+    view.scroll = offset;
+
+    let lines: Vec<Line> = app
+        .status_history
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(viewport)
+        .map(|(index, entry)| history_line(entry, index == cursor, inner.width))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn history_title(total: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!(" Estado · histórico · {total} "),
+        title_style(true),
+    )];
+    push_shortcut(&mut spans, "e", "cerrar");
+    spans.push(Span::styled(
+        " [↑↓] navegar",
+        Style::default().fg(Color::DarkGray),
+    ));
+    Line::from(spans)
+}
+
+fn history_line(entry: &StatusEntry, selected: bool, width: u16) -> Line<'static> {
+    let stamp = format_mtime_seconds(entry.at);
+    let text = truncate_middle(
+        &sanitize(&entry.text),
+        (width as usize).saturating_sub(stamp.len() + 3),
+    );
+    let line = Line::from(vec![
+        Span::styled(
+            format!("{} ", if selected { "▸" } else { " " }),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(format!("{stamp} "), Style::default().fg(Color::DarkGray)),
+        Span::styled(text, Style::default().fg(Color::Gray)),
+    ]);
+    if selected {
+        return line.style(Style::default().add_modifier(Modifier::REVERSED));
+    }
+    line
 }
 
 /// Barra de avance de borde a borde, con la etiqueta pegada a la izquierda y

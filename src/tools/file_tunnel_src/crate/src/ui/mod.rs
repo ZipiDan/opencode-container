@@ -19,7 +19,7 @@ pub mod status;
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
@@ -133,6 +133,21 @@ pub fn layout_zones(area: Rect, queue_items: usize, maximized: Option<Focus>) ->
     }
 }
 
+/// `e`: el histórico ocupa todo el cuerpo, debajo de la cabecera; paneles y
+/// cola se ocultan y el recuadro de estado crece desde abajo.
+pub fn layout_status_expanded(area: Rect) -> Zones {
+    let normal = layout_zones(area, 0, None);
+    let top = normal.header.bottom();
+    let hidden = Rect::new(area.x, top, 0, 0);
+    Zones {
+        header: normal.header,
+        left: hidden,
+        right: hidden,
+        queue: hidden,
+        status: Rect::new(area.x, top, area.width, area.bottom().saturating_sub(top)),
+    }
+}
+
 fn title_style(is_active: bool) -> Style {
     if is_active {
         Style::default()
@@ -163,6 +178,19 @@ pub fn zone_block(title: Line<'static>, is_active: bool) -> Block<'static> {
         .title(title)
 }
 
+/// Atajo en rojo dentro de un título: `[tecla] acción`.
+pub fn push_shortcut(spans: &mut Vec<Span<'static>>, key: &str, action: &str) {
+    spans.push(Span::styled(" [", Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled(
+        key.to_string(),
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        format!("] {action}"),
+        Style::default().fg(Color::DarkGray),
+    ));
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -170,39 +198,45 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let zones = layout_zones(area, app.visible_count(), app.maximized);
+    let zones = if app.status_view.is_some() {
+        layout_status_expanded(area)
+    } else {
+        layout_zones(area, app.visible_count(), app.maximized)
+    };
     // Un solo cálculo por panel y por cuadro: contadores y título (el filtro
     // se rehace sólo si cambió la consulta o el listado).
     let left = app.pane_stats(0);
     let right = app.pane_stats(1);
     let progress = app.search_progress([&left, &right]);
     header::render(frame, zones.header, app, progress);
-    let left_focus = app.focus == Focus::Left;
-    let left_max = app.is_maximized(Focus::Left);
-    let right_focus = app.focus == Focus::Right;
-    let right_max = app.is_maximized(Focus::Right);
-    if matches!(app.maximized, None | Some(Focus::Left)) {
-        pane::render(
-            frame,
-            zones.left,
-            &mut app.panes[0],
-            &left.label,
-            left_focus,
-            left_max,
-        );
-    }
-    if matches!(app.maximized, None | Some(Focus::Right)) {
-        pane::render(
-            frame,
-            zones.right,
-            &mut app.panes[1],
-            &right.label,
-            right_focus,
-            right_max,
-        );
-    }
-    if !matches!(app.maximized, Some(Focus::Left) | Some(Focus::Right)) {
-        queue::render(frame, zones.queue, app);
+    if app.status_view.is_none() {
+        let left_focus = app.focus == Focus::Left;
+        let left_max = app.is_maximized(Focus::Left);
+        let right_focus = app.focus == Focus::Right;
+        let right_max = app.is_maximized(Focus::Right);
+        if matches!(app.maximized, None | Some(Focus::Left)) {
+            pane::render(
+                frame,
+                zones.left,
+                &mut app.panes[0],
+                &left.label,
+                left_focus,
+                left_max,
+            );
+        }
+        if matches!(app.maximized, None | Some(Focus::Right)) {
+            pane::render(
+                frame,
+                zones.right,
+                &mut app.panes[1],
+                &right.label,
+                right_focus,
+                right_max,
+            );
+        }
+        if !matches!(app.maximized, Some(Focus::Left) | Some(Focus::Right)) {
+            queue::render(frame, zones.queue, app);
+        }
     }
     status::render(frame, zones.status, app);
     dialog::render(frame, area, app);

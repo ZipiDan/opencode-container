@@ -799,3 +799,97 @@ fn el_editor_de_ruta_cuelga_de_la_linea_de_su_zona() {
         "el editor de la Zona 2 va justo debajo de su línea:\n{screen}"
     );
 }
+
+/// Carga el histórico a mano: en la app lo llena `tick`, que acá no hace falta.
+fn cargar_historial(app: &mut App, entradas: usize) {
+    for index in 0..entradas {
+        app.status_history
+            .push_back(file_tunnel_core::app::StatusEntry {
+                at: std::time::SystemTime::now(),
+                text: format!("estado {index}"),
+            });
+    }
+}
+
+#[test]
+fn e_expande_el_historial_y_lo_colapsa_dejando_el_foco() {
+    let (_dir, mut app) = setup(2);
+    cargar_historial(&mut app, 3);
+
+    press(&mut app, KeyCode::Char('e'));
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("Estado · histórico · 3"), "{screen}");
+    assert!(screen.contains("estado 2"), "{screen}");
+    assert!(
+        !screen.contains("Cola · pendientes"),
+        "los paneles y la cola se ocultan:\n{screen}"
+    );
+    assert_eq!(app.focus, Focus::Left);
+
+    press(&mut app, KeyCode::Char('e'));
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("Cola · pendientes"), "{screen}");
+    assert!(!screen.contains("Estado · histórico"), "{screen}");
+    assert_eq!(app.focus, Focus::Left, "el foco vuelve donde estaba");
+}
+
+#[test]
+fn el_historial_no_lista_la_linea_de_reposo() {
+    let (_dir, mut app) = setup(1);
+    app.tick(); // un tick en reposo no agrega nada
+    press(&mut app, KeyCode::Char('n'));
+    for ch in "nuevo.txt".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+    app.tick();
+
+    press(&mut app, KeyCode::Char('e'));
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        screen.contains("Estado · histórico · 1"),
+        "sólo el evento, sin la línea de reposo:\n{screen}"
+    );
+    assert!(screen.contains("archivo creado: nuevo.txt"), "{screen}");
+    assert!(!screen.contains("pendientes · a agrega"), "{screen}");
+}
+
+#[test]
+fn el_historial_devuelve_el_foco_a_la_cola() {
+    let (_dir, mut app) = setup(1);
+    cargar_historial(&mut app, 2);
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.focus, Focus::Queue);
+
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.focus, Focus::Queue, "navegar el histórico no mueve el foco");
+    press(&mut app, KeyCode::Esc);
+
+    assert_eq!(app.focus, Focus::Queue, "al cerrar vuelve a la cola");
+    assert!(app.status_view.is_none());
+}
+
+#[test]
+fn el_historial_navega_con_flechas_y_se_queda_en_los_bordes() {
+    let (_dir, mut app) = setup(1);
+    cargar_historial(&mut app, 12);
+
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.status_view.unwrap().cursor, 11, "arranca en el más nuevo");
+
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(app.status_view.unwrap().cursor, 10);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.status_view.unwrap().cursor, 11);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.status_view.unwrap().cursor, 11, "no se pasa del final");
+
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.status_view.unwrap().cursor, 0);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.status_view.unwrap().cursor, 0, "no se pasa del principio");
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.status_view.unwrap().cursor, 11);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.status_view.unwrap().cursor, 1);
+}

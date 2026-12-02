@@ -753,6 +753,15 @@ pub struct StatusEntry {
 /// Tope del histórico de estados (para la TUI que vendrá).
 const MAX_STATUS_HISTORY: usize = 500;
 
+/// Vista expandida del histórico (`e`): cursor sobre las entradas, de la más
+/// vieja (0) a la más nueva. `scroll` es la primera fila de la ventana y la
+/// mantiene el dibujo, como en los paneles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StatusView {
+    pub cursor: usize,
+    pub scroll: usize,
+}
+
 pub struct App {
     pub panes: [Pane; 2],
     /// Backend de cada zona: local, enlace SSH o `exec`. El panel remoto usa el
@@ -789,6 +798,9 @@ pub struct App {
     /// `--part-ttl`: vida de los temporales huérfanos (`0` = sin GC).
     pub part_ttl: std::time::Duration,
     pub summary: Option<String>,
+    /// `modo:` de las zonas remotas: información de reposo, no un evento. No
+    /// entra al histórico de estados.
+    zonas_resumen: Option<String>,
     /// `resume: N%` de la transferencia en curso (H06/H08): desde qué
     /// porcentaje se reanuda el elemento actual. Se limpia al primer byte
     /// nuevo, así no queda un cartel viejo si el motor reinició.
@@ -811,6 +823,8 @@ pub struct App {
     session_filter: Option<String>,
     /// Histórico acotado de los estados que mostró la barra (para la TUI).
     pub status_history: VecDeque<StatusEntry>,
+    /// `e`: histórico expandido y navegable. `None` es la barra de una línea.
+    pub status_view: Option<StatusView>,
     /// Último estado registrado, para no duplicar entradas consecutivas.
     last_status: Option<String>,
 }
@@ -864,6 +878,7 @@ impl App {
             no_sparse: config.no_sparse,
             part_ttl: config.part_ttl,
             summary: None,
+            zonas_resumen: None,
             resume: None,
             message: None,
             should_quit: false,
@@ -875,6 +890,7 @@ impl App {
             session_wall: None,
             session_filter: None,
             status_history: VecDeque::new(),
+            status_view: None,
             last_status: None,
         };
         app.reload_pane(0);
@@ -936,7 +952,7 @@ impl App {
         if !errores.is_empty() {
             self.set_message(errores.join(" · "));
         }
-        self.summary = self.resumen_zonas();
+        self.zonas_resumen = self.resumen_zonas();
     }
 
     /// Línea del resumen inactivo con las zonas remotas. `None` si todas son
@@ -1778,16 +1794,29 @@ impl App {
         if let Some(summary) = &self.summary {
             return summary.clone();
         }
+        // El `modo:` de las zonas remotas es reposo, no un evento.
+        if let Some(resumen) = &self.zonas_resumen {
+            return resumen.clone();
+        }
         format!(
-            "Inactivo · {} pendientes · a agrega · F5 copia · F6 mueve · o cola · h ayuda",
+            "Inactivo · {} pendientes · a agrega · F5 copia · F6 mueve · o cola · e estados · h ayuda",
             self.pending_count()
         )
     }
 
     /// Registra en el histórico el estado idle cuando cambia. Las operaciones
-    /// en curso no se registran: serían cientos de ticks de progreso.
+    /// en curso no se registran: serían cientos de ticks de progreso. Con el
+    /// histórico abierto (`e`) tampoco: la lista que se está leyendo no se
+    /// mueve bajo el cursor; el estado actual entra al cerrarla.
     fn registrar_estado(&mut self) {
-        if self.is_busy() || self.deep_scan.is_some() {
+        if self.is_busy() || self.deep_scan.is_some() || self.status_view.is_some() {
+            return;
+        }
+        // La línea de reposo (`Inactivo · N pendientes · …`) no es un evento:
+        // no entra al histórico. Se olvida el último estado registrado para que
+        // un mensaje repetido tras un rato quieto vuelva a registrarse.
+        if self.message_text().is_none() && self.summary.is_none() {
+            self.last_status = None;
             return;
         }
         let actual = self.idle_status();
@@ -1813,11 +1842,8 @@ impl App {
             if at.elapsed() >= MESSAGE_LIFETIME {
                 self.message = None;
                 self.redraw = true;
-                // Sin resumen de la última operación, vuelve el `modo:` de las
-                // zonas remotas (es lo que se ve en reposo).
-                if self.summary.is_none() {
-                    self.summary = self.resumen_zonas();
-                }
+                // Al caer el mensaje, `idle_status` vuelve solo al resumen de
+                // la última operación o al `modo:` de las zonas remotas.
             }
         }
     }
@@ -1884,6 +1910,13 @@ impl App {
             return;
         }
 
+        // Con el histórico abierto (`e`) las teclas navegan esa lista; el foco
+        // no se toca, así al cerrarla se vuelve a la zona donde estaba.
+        if self.status_view.is_some() {
+            self.handle_status_key(key);
+            return;
+        }
+
         // Con la búsqueda activa, las letras van a la consulta; flechas, Tab,
         // Enter, Del y las teclas de función siguen su curso normal.
         if self.is_searching() {
@@ -1921,6 +1954,9 @@ impl App {
                 self.dialog = Some(Dialog::Help)
             }
             KeyCode::Char('o') => self.activate_queue(),
+            KeyCode::Char('e') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_status_view()
+            }
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.request_shell()
             }
@@ -1995,6 +2031,66 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// `e`: expande la barra de estado al histórico navegable y la colapsa.
+    /// El foco no cambia en ninguno de los dos sentidos: al cerrar se vuelve a
+    /// la zona (panel o cola) donde estaba antes.
+    fn toggle_status_view(&mut self) {
+        self.status_view = match self.status_view {
+            Some(_) => None,
+            // Arranca en el estado más reciente, que es el último de la lista.
+            None => Some(StatusView {
+                cursor: self.status_history.len().saturating_sub(1),
+                scroll: 0,
+            }),
+        };
+    }
+
+    /// Teclas del histórico expandido: flechas para navegar, `e` o `Esc` para
+    /// cerrarlo. Las de salir y la ayuda siguen funcionando.
+    fn handle_status_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('e') | KeyCode::Esc if !control => {
+                self.status_view = None;
+                return;
+            }
+            KeyCode::Char('q') | KeyCode::F(10) => {
+                self.request_quit();
+                return;
+            }
+            KeyCode::Char('Q') if !control => {
+                self.request_quit_with_dir();
+                return;
+            }
+            KeyCode::F(1) | KeyCode::Char('h') if !control => {
+                self.dialog = Some(Dialog::Help);
+                return;
+            }
+            _ => {}
+        }
+
+        let last = self.status_history.len().saturating_sub(1);
+        let Some(view) = self.status_view.as_mut() else {
+            return;
+        };
+        let delta = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::PageUp => -10,
+            KeyCode::PageDown => 10,
+            KeyCode::Home => {
+                view.cursor = 0;
+                return;
+            }
+            KeyCode::End => {
+                view.cursor = last;
+                return;
+            }
+            _ => return,
+        };
+        view.cursor = (view.cursor as isize + delta).clamp(0, last as isize) as usize;
     }
 
     /// `1`/`2`: editor de la ruta del panel (`zone` 0 = Zona 1, 1 = Zona 2).
@@ -4516,6 +4612,45 @@ mod tests {
             "el estado no quedó en el histórico"
         );
         assert!(!app.status_history.is_empty());
+    }
+
+    #[test]
+    fn el_texto_de_reposo_no_entra_al_historico() {
+        let (_dir, mut app) = setup();
+        app.tick();
+        assert!(
+            app.status_history.is_empty(),
+            "la línea `Inactivo · …` no es un evento"
+        );
+
+        app.set_message("archivo creado: uno.txt");
+        app.tick();
+        assert_eq!(app.status_history.len(), 1, "el mensaje sí se registra");
+    }
+
+    #[test]
+    fn el_historico_no_crece_mientras_esta_abierto() {
+        let (_dir, mut app) = setup();
+        app.tick();
+        press(&mut app, KeyCode::Char('e'));
+        let antes = app.status_history.len();
+
+        app.set_message("mientras miro el histórico");
+        app.tick();
+
+        assert_eq!(
+            app.status_history.len(),
+            antes,
+            "la lista abierta no se mueve bajo el cursor"
+        );
+        press(&mut app, KeyCode::Char('e'));
+        app.tick();
+        assert!(
+            app.status_history
+                .iter()
+                .any(|entrada| entrada.text.contains("mientras miro el histórico")),
+            "al cerrar entra el estado que quedó pendiente"
+        );
     }
 
     #[test]

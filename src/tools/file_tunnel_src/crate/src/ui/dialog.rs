@@ -171,6 +171,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("F8", "eliminar archivos (panel o cola pendiente)"),
         ("Ctrl-h", "mostrar u ocultar archivos ocultos"),
         ("o", "ir a la cola · maximizar / restaurar"),
+        ("e", "histórico de estados · ↑↓ navega · e cierra"),
         ("s", "buscar/filtrar · ./ + Esc cancela"),
         ("S", "búsqueda profunda · cuenta de a 5000 · Esc cancela"),
         ("z", "maximizar / restaurar (atributos extra en paneles)"),

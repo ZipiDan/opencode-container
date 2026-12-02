@@ -44,7 +44,7 @@ file_tunnel /datos yo@host:/srv/datos --jump bastion,segundo   # multihop con ss
 | Cabecera | Una línea por panel con su carpeta actual (recortada al medio si no entra) |
 | Paneles | Zona 1 y Zona 2, con `../` arriba, carpetas primero y archivos con tamaño y fecha. Maximizados (`z`) agregan permisos, dueño:grupo, fecha con segundos y destino de los symlinks |
 | Cola | Vista de **pendientes** o **procesados** (`p`): origen, destino congelado, tamaño, operación y hora de fin. Vacía ocupa una línea; crece con los elementos hasta el 20% del alto, y con `o` se maximiza |
-| Estado | Una línea: porcentaje, velocidad en MB/s y Mb/s, archivos y ETA pegados a la izquierda, sobre una barra que ocupa todo el ancho (el texto no se mueve aunque cambie de largo y contrasta sobre la parte llena) |
+| Estado | Una línea: porcentaje, velocidad en MB/s y Mb/s, archivos y ETA pegados a la izquierda, sobre una barra que ocupa todo el ancho (el texto no se mueve aunque cambie de largo y contrasta sobre la parte llena). Con `e` se expande al histórico navegable |
 
 El panel con foco se marca con borde cian y `▸` en la cabecera.
 
@@ -60,6 +60,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Tab` / `Shift-Tab` | Zona 1 ↔ Zona 2 |
 | `o` | Ir a la cola; de nuevo maximiza y restaura |
 | `z` | Maximizar / restaurar la zona activa (panel o cola) |
+| `e` | Expandir el histórico de la barra `Estado` y navegarlo con `↑ ↓` / `PgUp` / `PgDn` / `Home` / `End`; de nuevo `e` (o `Esc`) lo colapsa y el foco vuelve a la zona donde estaba |
 | `p` | Cola: alternar entre pendientes y procesados (con foco en la cola) |
 | `s` | Buscar/filtrar en la zona con foco (Zona 1, Zona 2 o Cola) |
 | `S` | Búsqueda profunda en subcarpetas (solo paneles): cuenta en segundo plano y `Esc` cancela |
@@ -263,6 +264,21 @@ el ancho, así que no hay que buscarlo en el centro de la pantalla.
   (o `Tab`) y `Enter` inserta la elegida para seguir editando.
 - **`Esc`** cierra la lista si está abierta; de nuevo `Esc` descarta todo y deja
   la ruta anterior.
+
+## Histórico de estados (`e`)
+
+La barra `Estado` guarda los eventos que fue mostrando: mensajes y el resumen de
+la última operación. La línea de reposo (`Inactivo · N pendientes · …`) y el
+`modo:` de las zonas remotas **no** entran al histórico. `e` la expande a todo
+el cuerpo con la lista completa, la más vieja arriba y la más nueva abajo:
+
+- el cursor arranca en el estado más nuevo y se mueve con `↑ ↓` / `j k`,
+  `PgUp` / `PgDn` y `Home` / `End`;
+- `e` o `Esc` la colapsa y el foco vuelve a la zona donde estaba (panel o cola);
+- mientras está abierta la lista no se mueve: los estados que ocurran entran al
+  cerrarla. Las operaciones en curso no se registran (serían cientos de ticks).
+
+El histórico vive en memoria y se corta en 500 entradas.
 
 ## Shell en la carpeta (`Ctrl-S`)
 

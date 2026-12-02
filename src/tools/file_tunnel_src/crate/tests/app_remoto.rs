@@ -175,6 +175,7 @@ fn zona_remota(raiz: &Path) -> Zona {
         bulk_modo: None,
         modo: "enlace SSH".to_string(),
         error: None,
+        pide_password: false,
         cwd: Location::remote(endpoint(), RemotePath::new(raiz).unwrap()),
     }
 }
@@ -187,6 +188,7 @@ fn zona_local(raiz: &Path) -> Zona {
         bulk_modo: None,
         modo: "local".to_string(),
         error: None,
+        pide_password: false,
         cwd: Location::local(raiz),
     }
 }
@@ -358,6 +360,7 @@ fn q_en_directo_usa_su_esquema_y_en_local_la_ruta_plana() {
         bulk_modo: None,
         modo: "directo".to_string(),
         error: Some("el enlace directo llega en H08".to_string()),
+        pide_password: false,
         cwd: Location::remote(
             EndpointId::parse("yo@h:4096").unwrap(),
             RemotePath::new("/srv/x").unwrap(),
@@ -405,6 +408,7 @@ fn una_zona_sin_enlace_avisa_y_la_otra_sigue() {
                 bulk_modo: None,
                 modo: "sin conexión".to_string(),
                 error: Some("timeout al conectar".to_string()),
+                pide_password: false,
                 cwd: caida,
             },
             zona_local(local.path()),

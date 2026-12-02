@@ -295,6 +295,7 @@ fn opciones(ip: IpAddr, part_ttl: Duration) -> Opciones {
         direct_timeout: Duration::from_secs(10),
         idle_timeout: Duration::from_secs(300),
         session_lifetime: Some(Duration::from_secs(600)),
+        credenciales: Default::default(),
         binario: Some(binario_estatico()),
     }
 }

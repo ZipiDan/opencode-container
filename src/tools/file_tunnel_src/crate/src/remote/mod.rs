@@ -16,6 +16,7 @@ pub mod backend;
 pub mod canal;
 pub mod child;
 pub mod conexion;
+pub mod credencial;
 pub mod deploy;
 #[cfg(feature = "direct")]
 pub mod direct;
@@ -44,6 +45,7 @@ pub use backend::{
 pub use canal::Canal;
 pub use child::ChildTransport;
 pub use conexion::{por_directo, por_ssh, Conexion, Opciones};
+pub use credencial::{Credenciales, Secreto};
 pub use deploy::{
     BinarioRemoto, BootEvent, BootOutcome, Bootstrap, Failure, ProbeInfo, SkipReason,
 };

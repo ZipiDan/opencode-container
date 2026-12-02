@@ -14,6 +14,8 @@ use std::time::Duration;
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config, ZoneSpec};
 use file_tunnel_core::remote::conexion;
+use file_tunnel_core::remote::ssh::{ASKPASS_MARCA, ASKPASS_SECRETO};
+use file_tunnel_core::remote::Secreto;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
 use ratatui::backend::TestBackend;
@@ -24,7 +26,19 @@ use ratatui::crossterm::style::{Attribute, ResetColor, SetAttribute};
 use ratatui::crossterm::terminal::{Clear, ClearType};
 use ratatui::Terminal;
 
+/// Intentos de contraseña por zona antes de dejarla sin enlace.
+const INTENTOS_PASSWORD: usize = 3;
+
 fn main() {
+    // Modo askpass: lo invoca el propio `ssh` (SSH_ASKPASS) para obtener la
+    // contraseña sin terminal. Tiene que salir antes que todo lo demás: no hay
+    // TUI, ni argumentos válidos, ni stdout que compartir.
+    if std::env::var(ASKPASS_MARCA).is_ok_and(|marca| marca == "1") {
+        let secreto = std::env::var(ASKPASS_SECRETO).unwrap_or_default();
+        println!("{secreto}");
+        std::process::exit(0);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match cli::parse(&args) {
         Ok(action) => action,
@@ -251,6 +265,8 @@ fn start_tui(run: cli::RunConfig) -> i32 {
         direct_timeout: run.remote.direct_timeout,
         idle_timeout: run.remote.idle_timeout,
         session_lifetime: run.remote.session_lifetime,
+        // Contraseñas que se pidan en el arranque: viven en RAM, por endpoint.
+        credenciales: file_tunnel_core::remote::Credenciales::nuevas(),
         // El binario que corre ahora es el que se despliega.
         binario: None,
     };
@@ -266,6 +282,9 @@ fn start_tui(run: cli::RunConfig) -> i32 {
 fn run_tui(config: Config, zones: [ZoneSpec; 2], remotas: &conexion::Opciones) -> io::Result<()> {
     let cwd_file = config.cwd_file.clone();
     let mut app = App::con_zones(config, zones, remotas)?;
+    // El servidor sólo contesta «pide contraseña» después de rechazar la llave,
+    // así que el prompt va acá: terminal normal, antes del alternate screen.
+    pedir_passwords(&mut app)?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore().and_then(|()| show_cursor());
@@ -282,6 +301,74 @@ fn run_tui(config: Config, zones: [ZoneSpec; 2], remotas: &conexion::Opciones) -
         }
     }
     result.and(restore)
+}
+
+/// Pide en la terminal la contraseña de cada zona que la necesite.
+///
+/// Se llama **antes** de `try_init`: la pantalla todavía es la normal, así que
+/// el prompt no compite con la TUI. Una contraseña vacía (o `Ctrl-C`) cancela
+/// esa zona y la deja con su motivo en la barra, como cualquier falla de
+/// conexión. Se reintenta hasta [`INTENTOS_PASSWORD`] veces porque el servidor
+/// sólo puede decir «incorrecta» después de probarla.
+fn pedir_passwords(app: &mut App) -> io::Result<()> {
+    for (index, destino) in app.zonas_que_piden_password() {
+        let zona = index + 1;
+        for intento in 1..=INTENTOS_PASSWORD {
+            eprintln!("file_tunnel: Zona {zona} ({destino}) pide contraseña.");
+            if intento > 1 {
+                eprintln!("file_tunnel: contraseña rechazada, probá de nuevo ({intento}/{INTENTOS_PASSWORD}).");
+            }
+            let secreto = match leer_password("Contraseña: ") {
+                Ok(secreto) if !secreto.esta_vacio() => secreto,
+                // Vacío o sin terminal: se deja la zona como está y no se insiste.
+                Ok(_) => break,
+                Err(err) => {
+                    eprintln!("file_tunnel: no se pudo leer la contraseña: {err}");
+                    break;
+                }
+            };
+            app.reconectar_con_password(index, secreto)?;
+            if app.zonas_que_piden_password().is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lee una línea con el eco apagado (la contraseña no queda en pantalla).
+fn leer_password(prompt: &str) -> io::Result<Secreto> {
+    use std::io::{BufRead, IsTerminal};
+
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return Err(io::Error::other("no hay una terminal para pedirla"));
+    }
+    let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // Sin `tcgetattr` no se puede apagar el eco: mejor no pedirla que mostrarla.
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let original = unsafe { original.assume_init() };
+    let mut sin_eco = original;
+    sin_eco.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &sin_eco) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut linea = String::new();
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let leido = stdin.lock().read_line(&mut linea);
+    // Siempre se restaura el eco, aunque la lectura falle.
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
+    // El Enter no se vio en pantalla: se baja de línea a mano.
+    eprintln!();
+    let leido = leido?;
+    if leido == 0 {
+        return Err(io::Error::other("fin de la entrada"));
+    }
+    Ok(Secreto::nuevo(linea.trim_end_matches(['\r', '\n'])))
 }
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {

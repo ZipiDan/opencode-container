@@ -29,6 +29,7 @@ use crate::format::{format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
 use crate::remote::backend::{Capability, FsBackend, FsError, LocalBackend};
 use crate::remote::conexion::{self, Opciones};
+use crate::remote::credencial::Secreto;
 use crate::remote::location::{Location, RemotePath};
 use crate::remote::ssh::SshOptions;
 use crate::shell::ShellTarget;
@@ -685,6 +686,9 @@ pub struct Zona {
     pub modo: String,
     /// `None` si el backend responde; si no, por qué no hay enlace.
     pub error: Option<String>,
+    /// El servidor pide contraseña y no había ninguna: el arranque la pide en
+    /// la terminal y vuelve a resolver la zona.
+    pub pide_password: bool,
     /// Carpeta con la que abre el panel: el `$HOME` remoto si la zona se
     /// escribió sin ruta.
     pub cwd: Location,
@@ -697,39 +701,42 @@ impl Zona {
     /// motivo en `error` y sin entradas, y la otra sigue usable. Sólo una ruta
     /// local inválida sigue siendo fatal (como antes de H03).
     fn resolver(mut spec: ZoneSpec, remotas: &Opciones) -> io::Result<Zona> {
-        let (backend, bulk, modo, bulk_modo, error, home) = match spec.location.clone() {
-            Location::Local(path) => {
-                // El local valida al arrancar y **canonicaliza** la carpeta: así
-                // `file_tunnel .` muestra la ruta absoluta en la cabecera (no un
-                // `.` suelto) y `..` desde ahí resuelve bien.
-                spec.location = absolute_dir(&path)?;
-                (
-                    Arc::new(LocalBackend::new()) as Arc<dyn FsBackend>,
-                    None,
-                    "local".to_string(),
-                    None,
-                    None,
-                    None,
-                )
-            }
-            Location::Remote { endpoint, .. } => {
-                // `file-tunnel://` es el listener directo (token por `stdin`,
-                // sin SSH); `ssh://` y `exec://` hacen el bootstrap y, si el
-                // servidor anuncia listener, negocian el canal paralelo.
-                let conexion = match spec.transport {
-                    TransportHint::Direct => conexion::por_directo(&endpoint, remotas),
-                    _ => conexion::por_ssh(&endpoint, remotas),
-                };
-                (
-                    conexion.backend,
-                    conexion.bulk,
-                    conexion.modo,
-                    conexion.bulk_modo,
-                    conexion.error,
-                    conexion.home,
-                )
-            }
-        };
+        let (backend, bulk, modo, bulk_modo, error, home, pide_password) =
+            match spec.location.clone() {
+                Location::Local(path) => {
+                    // El local valida al arrancar y **canonicaliza** la carpeta: así
+                    // `file_tunnel .` muestra la ruta absoluta en la cabecera (no un
+                    // `.` suelto) y `..` desde ahí resuelve bien.
+                    spec.location = absolute_dir(&path)?;
+                    (
+                        Arc::new(LocalBackend::new()) as Arc<dyn FsBackend>,
+                        None,
+                        "local".to_string(),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                }
+                Location::Remote { endpoint, .. } => {
+                    // `file-tunnel://` es el listener directo (token por `stdin`,
+                    // sin SSH); `ssh://` y `exec://` hacen el bootstrap y, si el
+                    // servidor anuncia listener, negocian el canal paralelo.
+                    let conexion = match spec.transport {
+                        TransportHint::Direct => conexion::por_directo(&endpoint, remotas),
+                        _ => conexion::por_ssh(&endpoint, remotas),
+                    };
+                    (
+                        conexion.backend,
+                        conexion.bulk,
+                        conexion.modo,
+                        conexion.bulk_modo,
+                        conexion.error,
+                        conexion.home,
+                        conexion.pide_password,
+                    )
+                }
+            };
         let cwd = carpeta_inicial(&spec, home);
         Ok(Zona {
             spec,
@@ -738,6 +745,7 @@ impl Zona {
             bulk_modo,
             modo,
             error,
+            pide_password,
             cwd,
         })
     }
@@ -854,6 +862,9 @@ pub struct App {
     quit_after_cancel: Option<(bool, Instant)>,
     /// Último estado registrado, para no duplicar entradas consecutivas.
     last_status: Option<String>,
+    /// Opciones de las zonas remotas: se guardan para poder reconectar (el
+    /// arranque lo hace cuando el servidor pide contraseña).
+    remotas: Opciones,
 }
 
 impl App {
@@ -870,7 +881,50 @@ impl App {
     pub fn con_zones(config: Config, zonas: [ZoneSpec; 2], remotas: &Opciones) -> io::Result<Self> {
         let izquierda = Zona::resolver(zonas[0].clone(), remotas)?;
         let derecha = Zona::resolver(zonas[1].clone(), remotas)?;
-        App::con_zonas(config, [izquierda, derecha])
+        let mut app = App::con_zonas(config, [izquierda, derecha])?;
+        // Se guardan para poder reconectar sin volver a armar la TUI.
+        app.remotas = remotas.clone();
+        Ok(app)
+    }
+
+    /// Zonas que piden contraseña: `(índice, destino)` para el prompt.
+    ///
+    /// El arranque lo consulta antes de entrar a la pantalla alternativa y, si
+    /// hay alguna, pide la contraseña en la terminal y llama a [`App::reconectar`].
+    pub fn zonas_que_piden_password(&self) -> Vec<(usize, String)> {
+        self.zonas
+            .iter()
+            .enumerate()
+            .filter(|(_, zona)| zona.pide_password)
+            .map(|(index, zona)| {
+                let destino = match &zona.spec.location {
+                    Location::Remote { endpoint, .. } => endpoint.host_port(),
+                    Location::Local(path) => path.display().to_string(),
+                };
+                (index, destino)
+            })
+            .collect()
+    }
+
+    /// Guarda la contraseña del endpoint de la zona `index` y la reconecta.
+    ///
+    /// Lo llama el arranque después del prompt: la zona se reemplaza entera
+    /// (backend, modo, listado) con las credenciales ya en la sesión.
+    pub fn reconectar_con_password(&mut self, index: usize, secreto: Secreto) -> io::Result<()> {
+        if let Some(endpoint) = self.zonas[index].spec.endpoint() {
+            self.remotas.credenciales.guardar(endpoint, secreto);
+        }
+        let spec = self.zonas[index].spec.clone();
+        let zona = Zona::resolver(spec, &self.remotas)?;
+        let cwd = zona.cwd.clone();
+        self.zonas[index] = zona;
+        self.panes[index] = Pane::empty(self.panes[index].zone, cwd);
+        // Una zona reconectada no arrastra el mensaje viejo de «sin enlace».
+        self.message = None;
+        self.status_history.clear();
+        self.reload_pane(index);
+        self.avisar_zonas();
+        Ok(())
     }
 
     /// Con las zonas ya resueltas: es el punto de entrada de los tests (un
@@ -920,6 +974,7 @@ impl App {
             status_view: None,
             quit_after_cancel: None,
             last_status: None,
+            remotas: Opciones::default(),
         };
         app.reload_pane(0);
         app.reload_pane(1);
@@ -4662,6 +4717,7 @@ mod tests {
             bulk_modo: Some("directo (Noise) h:1".to_string()),
             modo: "enlace SSH".to_string(),
             error: None,
+            pide_password: false,
             cwd: raiz.clone(),
         };
         let dir = tempfile::tempdir().unwrap();
@@ -4672,6 +4728,7 @@ mod tests {
             bulk_modo: None,
             modo: "local".to_string(),
             error: None,
+            pide_password: false,
             cwd: Location::local(dir.path()),
         };
         let mut app =

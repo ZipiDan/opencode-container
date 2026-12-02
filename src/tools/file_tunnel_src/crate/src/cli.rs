@@ -102,7 +102,7 @@ impl ZoneSpec {
     }
 
     /// URI con la que `Q` entrega la zona: una ruta plana si es local y una URI
-    /// con esquema, puerto explícito y ruta percent-encoded si es remota.
+    /// con esquema, puerto (implícito 22 en `ssh://`) y ruta percent-encoded.
     ///
     /// El parser la vuelve a leer a la **misma** `Location` (ida y vuelta con
     /// `%20` y UTF-8 incluidos). Los saltos van al final como `//via=a,b`.
@@ -484,18 +484,22 @@ fn parse_uri(
     }
     let mut spec = EndpointSpec::parse(autoridad)
         .map_err(|error| format!("{esquema}://{autoridad}: {error}"))?;
-    let Some(puerto) = spec.target.port else {
-        return Err(format!(
-            "la URI necesita puerto explícito (ej. {esquema}://host:2222/ruta)"
-        ));
-    };
-    // El 22 es el puerto de SSH: un listener directo ahí no tiene sentido y
-    // suele ser un `ssh://` mal escrito.
-    if transport == TransportHint::Direct && puerto == endpoint::PORT_DEFAULT {
-        return Err(
-            "file-tunnel:// apunta al listener del par (no al 22, que es SSH): usá ssh:// o el puerto real"
-                .to_string(),
-        );
+    // `ssh://` sin puerto es el 22 de siempre, como en `ssh host`. El
+    // listener directo es otra cosa: ahí el número es obligatorio (y el 22 es
+    // error, porque ese puerto es SSH).
+    if transport == TransportHint::Direct {
+        if spec.target.port.is_none() {
+            return Err(
+                "file-tunnel:// necesita el puerto del listener (ej. file-tunnel://host:4096/ruta)"
+                    .to_string(),
+            );
+        }
+        if spec.target.port == Some(endpoint::PORT_DEFAULT) {
+            return Err(
+                "file-tunnel:// apunta al listener del par (no al 22, que es SSH): usá ssh:// o el puerto real"
+                    .to_string(),
+            );
+        }
     }
     if !spec.jump.is_empty() {
         return Err("los saltos de una URI van con «//via=» o --jump".to_string());
@@ -790,7 +794,7 @@ pub fn help_text() -> String {
     out.push_str("ZONAS:\n");
     out.push_str("  /ruta/local                      ruta del disco local\n");
     out.push_str("  [usuario@]host[:puerto][:/ruta]  endpoint por SSH (puerto 22 si se omite)\n");
-    out.push_str("  ssh://usuario@host:puerto/ruta   URI por SSH (la ruta va %-encoded)\n");
+    out.push_str("  ssh://usuario@host[:puerto]/ruta   URI por SSH (puerto 22 si se omite; la ruta va %-encoded)\n");
     out.push_str(
         "  file-tunnel://usuario@host:p/ruta enlace directo por Noise (token por stdin)\n",
     );
@@ -1077,9 +1081,15 @@ mod tests {
     }
 
     #[test]
-    fn uri_sin_puerto_es_error() {
-        let error = zona("ssh://h/srv").unwrap_err();
-        assert!(error.contains("puerto explícito"), "{error}");
+    fn ssh_sin_puerto_es_el_22_y_el_listener_lo_exige() {
+        // `ssh host` tampoco pide puerto: la URI sigue la misma idea.
+        let ssh = zona("ssh://calisto@h/srv").unwrap();
+        assert_eq!(ssh.transport, TransportHint::Ssh);
+        assert_eq!(ssh.endpoint().unwrap().port, 22);
+        assert_eq!(zona("ssh://calisto@h").unwrap().endpoint().unwrap().port, 22);
+        // El listener directo no tiene puerto por defecto.
+        let error = zona("file-tunnel://h/srv").unwrap_err();
+        assert!(error.contains("puerto del listener"), "{error}");
     }
 
     #[test]

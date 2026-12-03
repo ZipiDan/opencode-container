@@ -142,7 +142,7 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
         binario_estatico().display()
     );
 
-    let conexion = conexion::por_ssh(&env.endpoint, &opciones());
+    let conexion = conexion::por_ssh(&env.endpoint, None, &opciones());
     assert_eq!(conexion.error, None, "{:?}", conexion.modo);
     eprintln!(
         "e2e_compresion: modo {} · bulk {:?}",

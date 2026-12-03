@@ -295,6 +295,24 @@ paso— y viaja en `src/tools/`.
   desde una línea (vacía) hasta el 20% del alto según sus elementos, y barra de
   estado de una línea (porcentaje, MB/s y Mb/s, ETA). Todos los recuadros
   redondeados; el panel activo se marca con borde cian y `▸`.
+- **Alias de `~/.ssh/config`** (ADR-0019): el destino puede ser un alias y las
+  dos formas sirven (`alias:/ruta`, `ssh://alias/ruta`). `ssh` recibe el alias
+  tal cual (hereda `HostName`/`User`/`Port`/`ProxyJump`/`Include`/`Match`), y
+  para lo que no pasa por `ssh` —dirección del canal directo, usuario de la
+  bóveda, cabecera— `cli::resolver_zonas` consulta `ssh -G` una vez por zona
+  (`remote::ssh_config`, tope 2 s, sin parsear el config a mano). La identidad
+  no cambia (ADR-0003): el `Resuelto` viaja en `ZoneSpec` como metadata. Con
+  `ProxyJump`/`ProxyCommand` el directo se desactiva con aviso (no hay relay) y
+  la cabecera muestra `alias → user@host:puerto` cuando difiere. Escribir una IP
+  no adopta el config de su alias (es lo que hace `ssh`).
+- **Autocompletado**: `file_tunnel --completions bash|zsh` imprime el script
+  (`eval`/`source`) y `file_tunnel --complete-hosts` los nombres del config
+  (`remote::ssh_hosts`, sigue los `Include`, descarta patrones; lee el config
+  del home de **`passwd`**, como `ssh`, no `$HOME`). Completa opciones, archivos
+  locales y alias: el host suelto se ofrece como `host:` (sin `:` el parser lo
+  leería como ruta local) y después de `ssh://`/`file-tunnel://` se conserva el
+  esquema (y el `usuario@`). Las rutas remotas no (cada `Tab` sería un login:
+  para eso está el editor `1`/`2`, que completa contra el backend).
 - **Zonas remotas**: `[user@]host[:puerto][:/ruta]`, `ssh://…` (puerto SSH) y
   `file-tunnel://host:puerto/ruta` (puerto del **listener**; 22 es error). El
   transporte se elige solo y es invisible para la UI: **enlace SSH** (`ssh host
@@ -321,15 +339,33 @@ paso— y viaja en `src/tools/`.
   de Argon2id y salt) que viaja como **AAD** —bajar el costo rompe el tag—, nonce
   de 12 B nuevo en cada guardado y ChaCha20-Poly1305. Argon2id 64 MiB/t=3
   (~165 ms) se deriva una vez por invocación; el salt no rota, la frescura la da
-  el nonce. JSON: `version`/`next_id`/`entradas`, `id` i32 sin reutilizar,
-  `servidor` (clave de búsqueda: host, IPv4 o IPv6), `credenciales`
-  `[{usuario, clave}]`, `root {comando, clave?}` (clave ausente = la del usuario;
-  `sudo -n` no guarda) y `descripcion` ≤150 caracteres. Guardado: `.tmp 0600` +
+  el nonce. JSON (esquema **2**, ADR-0020): `version`/`next_id`/`entradas`,
+  `id` i32 sin reutilizar, `servidores` (**lista** de identificadores del mismo
+  servidor: alias, `HostName` e IPs; el primero es el que se muestra),
+  `credenciales` `[{usuario, clave}]`, `root {comando, clave?}` (clave ausente =
+  la del usuario; `sudo -n` no guarda), `descripcion` ≤150 caracteres y
+  `resolucion {host, ips}` (caché de lo **derivado**, la refresca el cliente).
+  Un archivo del esquema 1 (`"servidor": "h"`) se lee igual y se reescribe como
+  lista en el primer guardado; un esquema más nuevo se rechaza (no se pierden
+  campos). Unicidad por intersección: un identificador pertenece a una sola
+  entrada. **Último gana al unificar** (se absorbe en la de id más alto: listas
+  y usuarios se unen, por usuario vale la clave de la más nueva, `root` y
+  `resolucion` como unidad, descripción la última no vacía). **Refresco**: en
+  cada arranque, y sólo con la conexión ya probada (sin error ni contraseña
+  pendiente), `main::refrescar_boveda` reemplaza `HostName` + IPs como bloque
+  con lo que digan hoy `ssh -G` y el DNS; el nombre declarado nunca se borra
+  solo, un derivado que ya pertenece a otra entrada no se agrega (se informa) y
+  hay como mucho **una escritura cifrada por sesión**. La búsqueda usa el
+  conjunto resuelto en la sesión, no la lista guardada a ciegas (una IP
+  reciclada no matchea; la host key es la barrera real). Guardado: `.tmp 0600` +
   `fsync` + `link` del actual a `.bkp` + `rename` + `fsync` del directorio, y
   relectura con descifrado **antes** de borrar el `.bkp`; aviso si el FS es
   NFS/FUSE/CIFS/9p (sin journal local). Verbos `--vault-list[-pass]`,
-  `--vault-ins`, `--vault-upd <id>` (Enter conserva; `-` como usuario borra un
-  par) y `--vault-del <id>` (confirmación), con el archivo opcional al final; en
+  `--vault-ins` (completa solo lo derivado: config + DNS), `--vault-upd
+  <id|nombre>` (Enter conserva; `-` como usuario borra un par), `--vault-del
+  <id|nombre>` (confirmación), `--vault-merge <a> <b>` y `--vault-migrate
+  [--dry-run]` (resuelve todo y unifica colisiones), con el archivo opcional al
+  final; en
   la TUI `--vault` (default) o `--vault=<archivo>`, porque lo que sigue puede ser
   una zona, y **la crea si no existe** (maestra nueva dos veces). La maestra (>10
   caracteres, eco apagado, `zeroize`) se pide **una vez** y sólo si hay zona
@@ -497,7 +533,7 @@ paso— y viaja en `src/tools/`.
   cambiar la consulta o el listado (mover el cursor no re-filtra); los
   contadores salen de `pane_stats`. Con 200 000 resultados: 0 % de CPU en
   reposo y 300 flechas en 11 cuadros.
-- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (574: unitarios,
+- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (694: unitarios,
   integración con `ssh` falso/`sshd` y buffers, humo de UI con `TestBackend`),
   `cargo clippy --all-targets -- -D warnings`, `cargo build
   --no-default-features` (SSH-only, sin `snow`) y `file_tunnel --dump-ui 100x30`

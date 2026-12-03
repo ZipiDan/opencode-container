@@ -37,6 +37,8 @@ pub mod rate;
 pub mod relay;
 pub mod server;
 pub mod ssh;
+pub mod ssh_config;
+pub mod ssh_hosts;
 pub mod token;
 
 pub use backend::{
@@ -68,6 +70,7 @@ pub use server::{
     DEFAULT_MAX_STREAMS,
 };
 pub use ssh::{Salida, SshError, SshOptions, SshRunner};
+pub use ssh_config::Resuelto;
 pub use token::TokenRam;
 
 #[cfg(test)]

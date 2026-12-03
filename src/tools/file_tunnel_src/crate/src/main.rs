@@ -18,7 +18,9 @@ use file_tunnel_core::consola;
 use file_tunnel_core::remote::conexion;
 use file_tunnel_core::remote::escalada::{self, Eleccion};
 use file_tunnel_core::remote::ssh::{SshOptions, SshRunner, ASKPASS_MARCA, ASKPASS_SECRETO};
+use file_tunnel_core::remote::ssh_config;
 use file_tunnel_core::remote::EndpointId;
+use file_tunnel_core::remote::Resuelto;
 use file_tunnel_core::remote::Secreto;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
@@ -88,6 +90,17 @@ fn main() {
                 2
             }
         },
+        // Un host por línea: es lo que `compgen -W` / `compadd` esperan.
+        Action::CompleteHosts(ruta) => {
+            for host in file_tunnel_core::remote::ssh_hosts::hosts_desde(ruta.as_deref()) {
+                println!("{host}");
+            }
+            0
+        }
+        Action::Completions(shell) => {
+            print!("{}", file_tunnel_core::completions::script(shell));
+            0
+        }
     };
     std::process::exit(code);
 }
@@ -268,6 +281,10 @@ fn start_tui(run: cli::RunConfig) -> i32 {
     for aviso in &run.warnings {
         eprintln!("file_tunnel: aviso: {aviso}");
     }
+    // Lo que el config de `ssh` dice de cada destino se consulta **una vez**,
+    // antes de conectar: el alias no dice a dónde va ni con qué usuario.
+    let mut zones = run.zones;
+    cli::resolver_zonas(&mut zones, &SshRunner::new());
     let remotas = conexion::Opciones {
         no_deploy: run.remote.no_deploy,
         compress_max_level: run.remote.compress_max_level,
@@ -285,7 +302,7 @@ fn start_tui(run: cli::RunConfig) -> i32 {
         // El binario que corre ahora es el que se despliega.
         binario: None,
     };
-    match run_tui(run.app, run.zones, &remotas, run.vault) {
+    match run_tui(run.app, zones, &remotas, run.vault) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("file_tunnel: {err}");
@@ -310,6 +327,12 @@ fn run_tui(
     pedir_passwords(&mut app, boveda.as_mut())?;
     // Y si el usuario remoto no es root, se ofrece escalar (misma terminal).
     escalar_a_root(&mut app, remotas, boveda.as_mut())?;
+    // Con las conexiones ya probadas, la bóveda se pone al día con lo que el
+    // config de ssh y el DNS digan hoy: si el alias cambió de IP, se entera
+    // ahora y no en la próxima sesión.
+    if let Some(boveda) = boveda.as_mut() {
+        refrescar_boveda(boveda, &app);
+    }
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore().and_then(|()| show_cursor());
@@ -327,6 +350,50 @@ fn run_tui(
         }
     }
     result.and(restore)
+}
+
+/// Pone al día los identificadores derivados de las entradas que se usaron.
+///
+/// **Sólo con la conexión probada** (sin error y sin contraseña pendiente): un
+/// alias reapuntado a otra máquina no puede reescribir la bóveda mientras la
+/// host key no cierre, que es justo lo que exige el operador. Como mucho hay
+/// una escritura cifrada por sesión, y sólo si algo cambió de verdad.
+fn refrescar_boveda(boveda: &mut Vault, app: &App) {
+    let mut cambios = 0;
+    for zona in &app.zonas {
+        if zona.error.is_some() || zona.pide_password {
+            continue;
+        }
+        let Some(resuelto) = zona.spec.resuelto.as_ref() else {
+            continue;
+        };
+        // Sin `hostname` en el config no hay nada derivado que refrescar.
+        let Some(host) = resuelto.host.as_deref() else {
+            continue;
+        };
+        let ids = identificadores_de(&zona.spec);
+        let ips = ssh_config::direcciones(host);
+        match boveda.refrescar(&ids, Some(host), &ips) {
+            Ok(Some((id, descartados))) => {
+                cambios += 1;
+                eprintln!("file_tunnel: bóveda: entrada {id} al día con el destino actual.");
+                for valor in descartados {
+                    eprintln!(
+                        "file_tunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("file_tunnel: aviso: no se pudo refrescar la bóveda: {error}")
+            }
+        }
+    }
+    if cambios > 0 {
+        if let Err(error) = boveda.guardar() {
+            eprintln!("file_tunnel: aviso: no se pudo guardar la bóveda: {error}");
+        }
+    }
 }
 
 /// Borra del remoto los archivos con la clave de `sudo` al salir.
@@ -494,21 +561,37 @@ fn contar_entradas(cantidad: usize) -> String {
 /// Clave de la bóveda para la zona `index`, si la hay.
 fn clave_de_boveda(boveda: &Vault, app: &App, index: usize) -> Option<String> {
     let endpoint = app.zonas[index].spec.endpoint()?;
-    let usuario = usuario_efectivo(endpoint);
+    let usuario = usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref());
+    let ids = identificadores_de(&app.zonas[index].spec);
     boveda
-        .credencial(&endpoint.host, usuario.as_deref())
+        .credencial(&ids, usuario.as_deref())
         .map(|credencial| credencial.clave.clone())
 }
 
-/// Usuario con el que `ssh` entra: el escrito en la zona o el local.
-fn usuario_efectivo(endpoint: &EndpointId) -> Option<String> {
-    endpoint.user.clone().or_else(|| {
-        ["USER", "LOGNAME"].iter().find_map(|variable| {
-            std::env::var(variable)
-                .ok()
-                .filter(|usuario| !usuario.is_empty())
+/// Identificadores de la zona para la bóveda: lo escrito, el hostname del
+/// config de `ssh` y sus IPs. Es lo que permite encontrar la misma entrada por
+/// `origen-read`, por su nombre real o por la IP.
+fn identificadores_de(spec: &ZoneSpec) -> Vec<String> {
+    match spec.endpoint() {
+        Some(endpoint) => ssh_config::identificadores(endpoint, spec.resuelto.as_ref()),
+        None => Vec::new(),
+    }
+}
+
+/// Usuario con el que `ssh` entra: el escrito en la zona, el del config
+/// (`ssh -G`, que es el que usa ssh cuando no se escribe ninguno) o el local.
+fn usuario_efectivo(endpoint: &EndpointId, resuelto: Option<&Resuelto>) -> Option<String> {
+    endpoint
+        .user
+        .clone()
+        .or_else(|| resuelto.and_then(|resuelto| resuelto.usuario().map(str::to_string)))
+        .or_else(|| {
+            ["USER", "LOGNAME"].iter().find_map(|variable| {
+                std::env::var(variable)
+                    .ok()
+                    .filter(|usuario| !usuario.is_empty())
+            })
         })
-    })
 }
 
 /// Guarda la clave que el servidor aceptó. Sin usuario efectivo no se inventa
@@ -517,15 +600,16 @@ fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) 
     let Some(endpoint) = app.zonas[index].spec.endpoint() else {
         return;
     };
-    let Some(usuario) = usuario_efectivo(endpoint) else {
+    let Some(usuario) = usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref()) else {
         eprintln!(
             "file_tunnel: aviso: no sé con qué usuario entró {}; no se guarda en la bóveda",
             endpoint.host_port()
         );
         return;
     };
-    let servidor = endpoint.host.clone();
-    match boveda.guardar_credencial(&servidor, &usuario, clave.as_str()) {
+    let ids = identificadores_de(&app.zonas[index].spec);
+    let servidor = ids.first().cloned().unwrap_or_default();
+    match boveda.guardar_credencial(&ids, &usuario, clave.as_str()) {
         Ok(()) => eprintln!("file_tunnel: clave de {servidor} guardada en la bóveda."),
         Err(error) => eprintln!(
             "file_tunnel: aviso: no se pudo guardar la clave en la bóveda: {error}"
@@ -604,9 +688,10 @@ fn escalar_a_root(
         // Lo que la bóveda ya sabe de root para este servidor: si está, se usa
         // sin preguntar. El menú queda para cuando no hay dato o cuando lo que
         // había no funcionó.
+        let ids = identificadores_de(&app.zonas[index].spec);
         let conocido = boveda
             .as_deref()
-            .and_then(|boveda| boveda.entrada(&endpoint.host))
+            .and_then(|boveda| boveda.entrada_por(&ids))
             .and_then(|entrada| entrada.root.clone());
         let (comando, clave_sudo) = match &conocido {
             Some(root) => {
@@ -635,7 +720,7 @@ fn escalar_a_root(
                 Err(error) => return Err(error),
             };
         if let Some(boveda) = boveda.as_deref_mut() {
-            recordar_root(boveda, &endpoint, &eleccion, &ssh);
+            recordar_root(boveda, &ids, &eleccion, &ssh);
         }
         remotas.escaladas.guardar(&endpoint, eleccion);
         app.reconectar(index)?;
@@ -646,7 +731,7 @@ fn escalar_a_root(
 
 /// Guarda en la bóveda el comando de root y su clave, si es distinta de la de
 /// SSH (si es la misma, `clave: None` y se reutiliza la del usuario).
-fn recordar_root(boveda: &mut Vault, endpoint: &EndpointId, eleccion: &Eleccion, ssh: &SshOptions) {
+fn recordar_root(boveda: &mut Vault, ids: &[String], eleccion: &Eleccion, ssh: &SshOptions) {
     let Some(clave) = eleccion.password.as_ref() else {
         // `sudo -n`: root sin clave, no hay nada que anotar más que el comando.
         return;
@@ -655,11 +740,11 @@ fn recordar_root(boveda: &mut Vault, endpoint: &EndpointId, eleccion: &Eleccion,
         .password
         .as_ref()
         .is_some_and(|password| password.as_str() == clave.as_str());
-    let servidor = endpoint.host.clone();
+    let servidor = ids.first().cloned().unwrap_or_default();
     let guardado = {
         // Sin entrada no se inventa una: una bóveda no guarda servidores sin
         // credenciales, y la de SSH se recolecciona en `pedir_passwords`.
-        match boveda.entrada_mut(&servidor) {
+        match boveda.entrada_por_mut(ids) {
             Some(entrada) => {
                 entrada.root = Some(vault::Root {
                     comando: eleccion.comando.clone(),

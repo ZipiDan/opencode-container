@@ -3,13 +3,21 @@
 
 //! Bóveda local de credenciales: un JSON cifrado con una clave maestra.
 //!
-//! Una entrada = un servidor (`servidor` es la clave de búsqueda: un nombre,
-//! una IPv4 o una IPv6), con una o más credenciales `<usuario, clave>` y,
+//! Una entrada = un servidor, con una o más credenciales `<usuario, clave>` y,
 //! opcionalmente, el comando con el que se entra como root y una descripción.
 //!
-//! - **Un servidor, una entrada.** Los usuarios viven en la lista de
-//!   credenciales, así cambiar el puerto SSH no duplica nada y la búsqueda es
-//!   directa por `servidor`.
+//! - **Un servidor, una entrada, varios nombres.** `servidores` es la lista de
+//!   identificadores que llevan a la misma entrada: el alias del config de ssh,
+//!   el `HostName` que resuelve y sus IPs. Así `origen-read`,
+//!   `origen.ejemplo` y `203.0.113.44` encuentran la misma clave, sin
+//!   duplicarla. Los usuarios viven en la lista de credenciales.
+//! - **Último gana al unificar.** Dos entradas que comparten un identificador se
+//!   absorben en la de id más alto (el id es la edad): sus listas se unen y, por
+//!   usuario, la clave que queda es la de la entrada más nueva.
+//! - **Lo declarado no se borra solo; lo derivado sí se refresca.** El hostname
+//!   del config y las IPs del DNS viven también en `resolucion`, y se
+//!   reemplazan cuando cambian (nunca antes de una conexión exitosa). El nombre
+//!   con el que se dio de alta la entrada no se toca.
 //! - **Los id no se reutilizan.** Al borrar queda un hueco: preferible a que un
 //!   id reciclado apunte mañana a otra máquina.
 //! - **Nada de esto viaja al remoto.** El archivo se abre, descifra y consulta
@@ -20,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroize;
 
 pub mod comandos;
@@ -30,7 +38,10 @@ pub mod guardado;
 /// Largo máximo de la descripción, en caracteres Unicode.
 pub const DESCRIPCION_MAX: usize = 150;
 /// Versión del esquema JSON (independiente de la versión del archivo).
-pub const ESQUEMA: u32 = 1;
+///
+/// 2 = `servidores` (lista) + `resolucion`. Un archivo 1 (`servidor` como
+/// string) se lee igual y se reescribe como 2 en el primer guardado.
+pub const ESQUEMA: u32 = 2;
 /// Carpetas del proyecto: `~/.config/filetunnel/vault.db`.
 pub const CARPETA: &str = "filetunnel";
 pub const NOMBRE: &str = "vault.db";
@@ -131,19 +142,70 @@ impl std::fmt::Debug for Root {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entrada {
     pub id: i32,
-    pub servidor: String,
+    /// Identificadores del **mismo** servidor: alias, hostname e IPs. El primero
+    /// es con el que se dio de alta (lo que se muestra).
+    ///
+    /// El `alias` de serde acepta el `"servidor": "h"` del esquema 1 y lo lee
+    /// como lista de uno: la migración es transparente y no hay pase manual.
+    #[serde(alias = "servidor", deserialize_with = "uno_o_varios")]
+    pub servidores: Vec<String>,
     pub credenciales: Vec<Credencial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<Root>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descripcion: Option<String>,
+    /// Caché de lo **derivado** (hostname del config e IPs del DNS) en el último
+    /// refresco. La bóveda lo usa para saber qué identificadores puede
+    /// reemplazar sin tocar los que escribió el operador.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolucion: Option<Resolucion>,
+}
+
+/// Identificadores que puso la resolución, no el operador.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolucion {
+    /// `HostName` efectivo del alias en el último refresco.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// IPs del DNS del hostname en el último refresco.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+}
+
+impl Resolucion {
+    /// Todos los valores derivados, normalizados.
+    fn valores(&self) -> Vec<String> {
+        let mut valores: Vec<String> = Vec::new();
+        if let Some(host) = &self.host {
+            valores.push(normalizar_servidor(host));
+        }
+        valores.extend(self.ips.iter().map(|ip| normalizar_servidor(ip)));
+        valores
+    }
+}
+
+/// `"servidor": "h"` (esquema 1) o `"servidores": ["h", "10.0.0.1"]` (2).
+fn uno_o_varios<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Forma {
+        Uno(String),
+        Varios(Vec<String>),
+    }
+    Ok(match Forma::deserialize(deserializer)? {
+        Forma::Uno(uno) => vec![uno],
+        Forma::Varios(varios) => varios,
+    })
 }
 
 impl std::fmt::Debug for Entrada {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Entrada")
             .field("id", &self.id)
-            .field("servidor", &self.servidor)
+            .field("servidores", &self.servidores)
             .field("credenciales", &self.credenciales)
             .field("root", &self.root)
             .field("descripcion", &self.descripcion)
@@ -173,27 +235,100 @@ impl Entrada {
         self.root.as_ref().and_then(|root| root.clave.as_deref())
     }
 
-    fn validar(&self) -> Result<(), VaultError> {
-        if self.servidor.trim().is_empty() {
-            return Err(VaultError::Dato("el servidor no puede estar vacío".to_string()));
+    /// El identificador con el que se dio de alta: es el que se muestra.
+    pub fn nombre(&self) -> &str {
+        self.servidores
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    /// Identificador de esta entrada que aparece en `ids` (el que hizo match),
+    /// para poder avisar «encontrado por la IP».
+    pub fn identificador_en<'a>(&'a self, ids: &'a [String]) -> Option<&'a str> {
+        self.servidores.iter().find_map(|servidor| {
+            let buscado = normalizar_servidor(servidor);
+            ids.iter()
+                .find(|id| normalizar_servidor(id) == buscado)
+                .map(String::as_str)
+        })
+    }
+
+    /// Absorbe `otra` (id menor) en `self` (id mayor): **el último gana**.
+    ///
+    /// - `servidores`: unión de las dos listas;
+    /// - `credenciales`: por usuario gana la de esta entrada; los usuarios que
+    ///   sólo estaban en la vieja se suman;
+    /// - `root` y `resolucion`: se toman como unidad (mezclar el comando de una
+    ///   con la clave de la otra sería peor que quedarse con la última);
+    /// - `descripcion`: la última no vacía (una edición sin descripción no borra
+    ///   la anterior).
+    fn absorber(&mut self, otra: Entrada) {
+        for servidor in otra.servidores {
+            if !self
+                .servidores
+                .iter()
+                .any(|tiene| normalizar_servidor(tiene) == normalizar_servidor(&servidor))
+            {
+                self.servidores.push(servidor);
+            }
         }
-        if self.servidor.chars().any(char::is_whitespace) {
-            return Err(VaultError::Dato(format!(
-                "«{}» tiene espacios: el servidor es un nombre, una IPv4 o una IPv6",
-                self.servidor
-            )));
+        for credencial in otra.credenciales {
+            if !self
+                .credenciales
+                .iter()
+                .any(|tiene| tiene.usuario == credencial.usuario)
+            {
+                self.credenciales.push(credencial);
+            }
+        }
+        if self.root.is_none() {
+            self.root = otra.root;
+        }
+        if self.descripcion.is_none() {
+            self.descripcion = otra.descripcion;
+        }
+        if self.resolucion.is_none() {
+            self.resolucion = otra.resolucion;
+        }
+    }
+
+    fn validar(&self) -> Result<(), VaultError> {
+        if self.servidores.is_empty() {
+            return Err(VaultError::Dato(
+                "la entrada no tiene ningún servidor".to_string(),
+            ));
+        }
+        let mut vistos: Vec<String> = Vec::with_capacity(self.servidores.len());
+        for servidor in &self.servidores {
+            if servidor.trim().is_empty() {
+                return Err(VaultError::Dato("el servidor no puede estar vacío".to_string()));
+            }
+            if servidor.chars().any(char::is_whitespace) {
+                return Err(VaultError::Dato(format!(
+                    "«{servidor}» tiene espacios: el servidor es un nombre, una IPv4 o una IPv6"
+                )));
+            }
+            let normalizado = normalizar_servidor(servidor);
+            if vistos.contains(&normalizado) {
+                return Err(VaultError::Dato(format!(
+                    "«{servidor}» está repetido en la entrada {}",
+                    self.nombre()
+                )));
+            }
+            vistos.push(normalizado);
         }
         if self.credenciales.is_empty() {
             return Err(VaultError::Dato(format!(
                 "«{}» no tiene ninguna credencial",
-                self.servidor
+                self.nombre()
             )));
         }
         for credencial in &self.credenciales {
             if credencial.usuario.trim().is_empty() {
                 return Err(VaultError::Dato(format!(
                     "«{}» tiene una credencial sin usuario",
-                    self.servidor
+                    self.nombre()
                 )));
             }
         }
@@ -208,7 +343,7 @@ impl Entrada {
             if root.comando.trim().is_empty() {
                 return Err(VaultError::Dato(format!(
                     "«{}» tiene un comando de root vacío",
-                    self.servidor
+                    self.nombre()
                 )));
             }
         }
@@ -219,10 +354,30 @@ impl Entrada {
 /// Lo que se pide para dar de alta una entrada (todavía sin id).
 #[derive(Debug, Clone)]
 pub struct NuevaEntrada {
-    pub servidor: String,
+    /// Uno o más identificadores del mismo servidor; el primero es el nombre.
+    pub servidores: Vec<String>,
     pub credenciales: Vec<Credencial>,
     pub root: Option<Root>,
     pub descripcion: Option<String>,
+    /// Lo derivado que ya se sepa (config de ssh + DNS), si el verbo lo resolvió.
+    pub resolucion: Option<Resolucion>,
+}
+
+/// Resultado de un alta: nueva, o unificada con las que ya estaban.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Alta {
+    Nueva(i32),
+    /// La entrada absorbida (id más alto) y las viejas que quedaron dentro.
+    Unificada { id: i32, absorbidas: Vec<i32> },
+}
+
+impl Alta {
+    pub fn id(&self) -> i32 {
+        match self {
+            Alta::Nueva(id) => *id,
+            Alta::Unificada { id, .. } => *id,
+        }
+    }
 }
 
 /// Contenido del JSON. `next_id` evita recalcular el máximo y sobrevive a los
@@ -246,7 +401,7 @@ impl Default for Contenido {
 
 impl Contenido {
     fn validar(&self) -> Result<(), VaultError> {
-        let mut servidores: Vec<String> = Vec::with_capacity(self.entradas.len());
+        let mut servidores: Vec<String> = Vec::new();
         let mut ids: Vec<i32> = Vec::with_capacity(self.entradas.len());
         for entrada in &self.entradas {
             entrada.validar()?;
@@ -254,23 +409,40 @@ impl Contenido {
                 return Err(VaultError::Dato(format!("id repetido: {}", entrada.id)));
             }
             ids.push(entrada.id);
-            let servidor = normalizar_servidor(&entrada.servidor);
-            if servidores.contains(&servidor) {
-                return Err(VaultError::Dato(format!(
-                    "servidor repetido: {}",
-                    entrada.servidor
-                )));
+            // Un identificador pertenece a una sola entrada: si dos entradas lo
+            // comparten, hay que unificarlas (no se guarda la ambigüedad).
+            for servidor in &entrada.servidores {
+                let normalizado = normalizar_servidor(servidor);
+                if servidores.contains(&normalizado) {
+                    return Err(VaultError::Dato(format!(
+                        "servidor repetido: {servidor}"
+                    )));
+                }
+                servidores.push(normalizado);
             }
-            servidores.push(servidor);
         }
         Ok(())
     }
 }
 
 /// `host` de comparación: sin punto final y sin distinguir mayúsculas (mismo
-/// criterio que `EndpointId`). El texto original se conserva para mostrar.
+/// criterio que `EndpointId`), y con la IPv6 en su forma canónica (si no,
+/// `::1` y `0:0:0:0:0:0:0:1` serían dos servidores). El texto original se
+/// conserva para mostrar.
 fn normalizar_servidor(texto: &str) -> String {
-    texto.trim().trim_end_matches('.').to_lowercase()
+    let texto = texto.trim().trim_end_matches('.');
+    if let Ok(ip) = texto.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    texto.to_lowercase()
+}
+
+/// ¿Alguno de `ids` identifica a esta entrada?
+fn intersecta(servidores: &[String], ids: &[String]) -> bool {
+    let normalizados: Vec<String> = ids.iter().map(|id| normalizar_servidor(id)).collect();
+    servidores
+        .iter()
+        .any(|servidor| normalizados.contains(&normalizar_servidor(servidor)))
 }
 
 pub struct Vault {
@@ -368,21 +540,37 @@ impl Vault {
         &self.contenido.entradas
     }
 
-    /// Busca por servidor (sin mayúsculas ni punto final).
-    pub fn entrada(&self, servidor: &str) -> Option<&Entrada> {
-        let buscado = normalizar_servidor(servidor);
+    /// Entrada que contiene alguno de `ids` (alias, hostname o IP).
+    pub fn entrada_por(&self, ids: &[String]) -> Option<&Entrada> {
         self.contenido
             .entradas
             .iter()
-            .find(|entrada| normalizar_servidor(&entrada.servidor) == buscado)
+            .find(|entrada| intersecta(&entrada.servidores, ids))
+    }
+
+    /// Igual que [`Vault::entrada_por`] pero informando **qué** identificador
+    /// coincidió: sirve para decir «encontrado por la IP».
+    pub fn buscar(&self, ids: &[String]) -> Option<(&Entrada, String)> {
+        let entrada = self.entrada_por(ids)?;
+        let identificador = entrada.identificador_en(ids)?.to_string();
+        Some((entrada, identificador))
+    }
+
+    /// Atajo por nombre suelto: una lista de un identificador.
+    pub fn entrada(&self, servidor: &str) -> Option<&Entrada> {
+        self.entrada_por(&[servidor.to_string()])
     }
 
     pub fn entrada_mut(&mut self, servidor: &str) -> Option<&mut Entrada> {
-        let buscado = normalizar_servidor(servidor);
+        self.entrada_por_mut(&[servidor.to_string()])
+    }
+
+    /// Entrada mutable por cualquiera de sus identificadores.
+    pub fn entrada_por_mut(&mut self, ids: &[String]) -> Option<&mut Entrada> {
         self.contenido
             .entradas
             .iter_mut()
-            .find(|entrada| normalizar_servidor(&entrada.servidor) == buscado)
+            .find(|entrada| intersecta(&entrada.servidores, ids))
     }
 
     pub fn por_id(&self, id: i32) -> Option<&Entrada> {
@@ -396,37 +584,193 @@ impl Vault {
             .find(|entrada| entrada.id == id)
     }
 
-    /// Atajo para la búsqueda de la conexión: servidor + usuario.
-    pub fn credencial(&self, servidor: &str, usuario: Option<&str>) -> Option<&Credencial> {
-        self.entrada(servidor)?.credencial(usuario)
+    /// Atajo para la búsqueda de la conexión: identificadores + usuario.
+    pub fn credencial(&self, ids: &[String], usuario: Option<&str>) -> Option<&Credencial> {
+        self.entrada_por(ids)?.credencial(usuario)
     }
 
-    /// Alta. Devuelve el id asignado; el archivo no se escribe hasta [`guardar`].
+    /// Alta. Devuelve el id y si unificó con las que ya estaban. El archivo no
+    /// se escribe hasta [`guardar`].
+    ///
+    /// Si algún identificador ya pertenece a otra entrada, **no se duplica**: se
+    /// absorben (el id nuevo es el más alto, así que gana por campo). Es la
+    /// misma regla que `--vault-merge`, aplicada sin preguntar.
     ///
     /// [`guardar`]: Vault::guardar
-    pub fn insertar(&mut self, nueva: NuevaEntrada) -> Result<i32, VaultError> {
+    pub fn insertar(&mut self, nueva: NuevaEntrada) -> Result<Alta, VaultError> {
         let id = self.contenido.next_id;
         let siguiente = id
             .checked_add(1)
             .filter(|siguiente| *siguiente > 0)
             .ok_or_else(|| VaultError::Dato("se agotaron los id de la bóveda".to_string()))?;
-        let entrada = Entrada {
+        let mut entrada = Entrada {
             id,
-            servidor: nueva.servidor,
+            servidores: nueva.servidores,
             credenciales: nueva.credenciales,
             root: nueva.root,
             descripcion: nueva.descripcion,
+            resolucion: nueva.resolucion,
         };
-        entrada.validar()?;
-        if self.entrada(&entrada.servidor).is_some() {
-            return Err(VaultError::Dato(format!(
-                "«{}» ya está en la bóveda",
-                entrada.servidor
-            )));
+        // Lo derivado que ya se conozca entra en la lista desde el alta: la
+        // entrada nace con las tres formas (alias, hostname, IP).
+        if let Some(resolucion) = &entrada.resolucion {
+            for derivado in resolucion.valores() {
+                if !entrada
+                    .servidores
+                    .iter()
+                    .any(|tiene| normalizar_servidor(tiene) == derivado)
+                {
+                    entrada.servidores.push(derivado);
+                }
+            }
         }
+        entrada.validar()?;
+
+        let absorbidas: Vec<i32> = self
+            .contenido
+            .entradas
+            .iter()
+            .filter(|existente| intersecta(&existente.servidores, &entrada.servidores))
+            .map(|existente| existente.id)
+            .collect();
+        if absorbidas.is_empty() {
+            self.contenido.next_id = siguiente;
+            self.contenido.entradas.push(entrada);
+            return Ok(Alta::Nueva(id));
+        }
+
+        // El nuevo es el último (id más alto): absorbe a las viejas.
+        let mut unificada = entrada;
+        for vieja_id in &absorbidas {
+            let vieja = self.borrar(*vieja_id)?;
+            unificada.absorber(vieja);
+        }
+        unificada.validar()?;
         self.contenido.next_id = siguiente;
-        self.contenido.entradas.push(entrada);
-        Ok(id)
+        self.contenido.entradas.push(unificada);
+        Ok(Alta::Unificada {
+            id,
+            absorbidas,
+        })
+    }
+
+    /// Unifica dos entradas por id o por identificador (verbo `--vault-merge`).
+    ///
+    /// Devuelve el id que sobrevive (el más alto) y el que se fue.
+    pub fn unificar(&mut self, uno: &str, otro: &str) -> Result<(i32, i32), VaultError> {
+        let a = self.resolver(uno)?.id;
+        let b = self.resolver(otro)?.id;
+        if a == b {
+            return Err(VaultError::Dato(
+                "son la misma entrada: no hay nada que unificar".to_string(),
+            ));
+        }
+        let (sobrevive, se_va) = if a > b { (a, b) } else { (b, a) };
+        let vieja = self.borrar(se_va)?;
+        let entrada = self
+            .por_id_mut(sobrevive)
+            .expect("la entrada se leyó recién de esta misma bóveda");
+        entrada.absorber(vieja);
+        entrada.validar()?;
+        Ok((sobrevive, se_va))
+    }
+
+    /// Entrada por id o por cualquiera de sus identificadores.
+    ///
+    /// Es la forma que usan los verbos: el operador recuerda `origen-read`, no
+    /// el número que le tocó.
+    pub fn resolver(&self, texto: &str) -> Result<&Entrada, VaultError> {
+        if let Ok(id) = texto.parse::<i32>() {
+            if let Some(entrada) = self.por_id(id) {
+                return Ok(entrada);
+            }
+        }
+        self.entrada(texto)
+            .ok_or_else(|| VaultError::Dato(format!("no hay ninguna entrada «{texto}»")))
+    }
+
+    /// Reemplaza los identificadores **derivados** de la entrada que contiene
+    /// `ids` (hostname del config e IPs del DNS) por los de `host` + `ips`.
+    ///
+    /// Lo que escribió el operador no se toca. Devuelve el id si hubo cambios
+    /// reales (y entonces hay que guardar) o `None` si estaba al día.
+    ///
+    /// Un derivado nuevo que ya pertenece a **otra** entrada no se agrega: se
+    /// deja afuera (la unificación es explícita o al dar de alta) y se informa.
+    pub fn refrescar(
+        &mut self,
+        ids: &[String],
+        host: Option<&str>,
+        ips: &[String],
+    ) -> Result<Option<(i32, Vec<String>)>, VaultError> {
+        let Some(entrada) = self.entrada_por_mut(ids) else {
+            return Ok(None);
+        };
+        let id = entrada.id;
+        let nombre = entrada.nombre().to_string();
+        let viejos = entrada
+            .resolucion
+            .as_ref()
+            .map(Resolucion::valores)
+            .unwrap_or_default();
+        let mut nuevos: Vec<String> = Vec::new();
+        if let Some(host) = host {
+            nuevos.push(host.to_string());
+        }
+        nuevos.extend(ips.iter().cloned());
+        let normalizados: Vec<String> = nuevos.iter().map(|valor| normalizar_servidor(valor)).collect();
+        if normalizados == viejos {
+            return Ok(None);
+        }
+
+        // Un derivado que ya está en otra entrada no se puede agregar acá.
+        let ajenos: Vec<String> = self
+            .contenido
+            .entradas
+            .iter()
+            .filter(|otra| otra.id != id)
+            .flat_map(|otra| otra.servidores.iter().map(|s| normalizar_servidor(s)))
+            .collect();
+        let mut descartados: Vec<String> = Vec::new();
+        let mut aceptados: Vec<String> = Vec::new();
+        for valor in nuevos {
+            let normalizado = normalizar_servidor(&valor);
+            if ajenos.contains(&normalizado) {
+                descartados.push(valor);
+                continue;
+            }
+            aceptados.push(valor);
+        }
+        let aceptados_normalizados: Vec<String> =
+            aceptados.iter().map(|valor| normalizar_servidor(valor)).collect();
+
+        let entrada = self
+            .por_id_mut(id)
+            .expect("la entrada se buscó recién en esta misma bóveda");
+        // Fuera los derivados viejos que ya no aplican, salvo el nombre con el
+        // que se dio de alta: eso lo puso el operador.
+        entrada.servidores.retain(|servidor| {
+            let normalizado = normalizar_servidor(servidor);
+            if normalizado == normalizar_servidor(&nombre) {
+                return true;
+            }
+            !viejos.contains(&normalizado) || aceptados_normalizados.contains(&normalizado)
+        });
+        for valor in &aceptados {
+            let normalizado = normalizar_servidor(valor);
+            if !entrada
+                .servidores
+                .iter()
+                .any(|tiene| normalizar_servidor(tiene) == normalizado)
+            {
+                entrada.servidores.push(valor.clone());
+            }
+        }
+        entrada.resolucion = Some(Resolucion {
+            host: host.map(str::to_string),
+            ips: ips.to_vec(),
+        });
+        Ok(Some((id, descartados)))
     }
 
     /// Baja. El id no se reutiliza y el `next_id` no retrocede.
@@ -447,11 +791,11 @@ impl Vault {
     /// entrada (otros usuarios, root, descripción) queda como estaba.
     pub fn guardar_credencial(
         &mut self,
-        servidor: &str,
+        ids: &[String],
         usuario: &str,
         clave: &str,
     ) -> Result<(), VaultError> {
-        match self.entrada_mut(servidor) {
+        match self.entrada_por_mut(ids) {
             Some(entrada) => match entrada
                 .credenciales
                 .iter_mut()
@@ -464,10 +808,11 @@ impl Vault {
             },
             None => {
                 self.insertar(NuevaEntrada {
-                    servidor: servidor.to_string(),
+                    servidores: ids.to_vec(),
                     credenciales: vec![Credencial::nueva(usuario, clave)],
                     root: None,
                     descripcion: None,
+                    resolucion: None,
                 })?;
             }
         }
@@ -527,10 +872,11 @@ mod tests {
 
     fn nueva(servidor: &str, usuario: &str, clave: &str) -> NuevaEntrada {
         NuevaEntrada {
-            servidor: servidor.to_string(),
+            servidores: vec![servidor.to_string()],
             credenciales: vec![Credencial::nueva(usuario, clave)],
             root: None,
             descripcion: None,
+            resolucion: None,
         }
     }
 
@@ -539,15 +885,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ruta = dir.path().join("vault.db");
         let mut vault = crear_rapida(&ruta, "clave maestra larga");
-        let id = vault.insertar(nueva("192.168.1.10", "calisto", "secreta")).unwrap();
-        assert_eq!(id, 1);
-        assert_eq!(vault.insertar(nueva("nas.local", "root", "otra")).unwrap(), 2);
+        let alta = vault.insertar(nueva("192.168.1.10", "calisto", "secreta")).unwrap();
+        assert_eq!(alta, Alta::Nueva(1));
+        assert_eq!(vault.insertar(nueva("nas.local", "root", "otra")).unwrap().id(), 2);
         vault.guardar().unwrap();
 
         let mut reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
         assert_eq!(reabierta.entradas().len(), 2);
         assert_eq!(
-            reabierta.credencial("NAS.local.", Some("root")).unwrap().clave,
+            reabierta
+                .credencial(&["NAS.local.".to_string()], Some("root"))
+                .unwrap()
+                .clave,
             "otra"
         );
         reabierta.borrar(1).unwrap();
@@ -564,7 +913,7 @@ mod tests {
         vault.insertar(nueva("a", "u", "k")).unwrap();
         vault.insertar(nueva("b", "u", "k")).unwrap();
         vault.borrar(2).unwrap();
-        assert_eq!(vault.insertar(nueva("c", "u", "k")).unwrap(), 3);
+        assert_eq!(vault.insertar(nueva("c", "u", "k")).unwrap().id(), 3);
     }
 
     #[test]
@@ -572,18 +921,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
         vault.insertar(nueva("host", "u", "k")).unwrap();
-        let error = vault.insertar(nueva("HOST.", "u", "k")).unwrap_err();
-        assert!(format!("{error}").contains("ya está"), "{error}");
+        // El mismo servidor con otra forma ya no es error: se unifica.
+        let alta = vault.insertar(nueva("HOST.", "u", "k")).unwrap();
+        assert_eq!(alta, Alta::Unificada { id: 2, absorbidas: vec![1] });
         let error = vault.insertar(nueva("", "u", "k")).unwrap_err();
         assert!(format!("{error}").contains("vacío"), "{error}");
         let error = vault.insertar(nueva("con espacio", "u", "k")).unwrap_err();
         assert!(format!("{error}").contains("espacios"), "{error}");
         let error = vault
             .insertar(NuevaEntrada {
-                servidor: "x".to_string(),
+                servidores: vec!["x".to_string()],
                 credenciales: Vec::new(),
                 root: None,
                 descripcion: None,
+                resolucion: None,
             })
             .unwrap_err();
         assert!(format!("{error}").contains("ninguna credencial"), "{error}");
@@ -595,7 +946,7 @@ mod tests {
         let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
         vault
             .insertar(NuevaEntrada {
-                servidor: "host".to_string(),
+                servidores: vec!["host".to_string()],
                 credenciales: vec![
                     Credencial::nueva("calisto", "uno"),
                     Credencial::nueva("root", "dos"),
@@ -605,6 +956,7 @@ mod tests {
                     clave: Some("tres".to_string()),
                 }),
                 descripcion: Some("varios usuarios".to_string()),
+                resolucion: None,
             })
             .unwrap();
         let entrada = vault.entrada("host").unwrap();
@@ -671,17 +1023,19 @@ mod tests {
             entradas: vec![
                 Entrada {
                     id: 1,
-                    servidor: "host".to_string(),
+                    servidores: vec!["host".to_string()],
                     credenciales: vec![Credencial::nueva("u", "k")],
                     root: None,
                     descripcion: None,
+                    resolucion: None,
                 },
                 Entrada {
                     id: 2,
-                    servidor: "HOST".to_string(),
+                    servidores: vec!["HOST".to_string()],
                     credenciales: vec![Credencial::nueva("u", "k")],
                     root: None,
                     descripcion: None,
+                    resolucion: None,
                 },
             ],
         })
@@ -700,7 +1054,7 @@ mod tests {
         let mut vault = crear_rapida(&ruta, "clave maestra larga");
         vault
             .insertar(NuevaEntrada {
-                servidor: "host".to_string(),
+                servidores: vec!["host".to_string()],
                 credenciales: vec![
                     Credencial::nueva("calisto", "vieja"),
                     Credencial::nueva("root", "de-root"),
@@ -710,9 +1064,12 @@ mod tests {
                     clave: None,
                 }),
                 descripcion: Some("nota".to_string()),
+                resolucion: None,
             })
             .unwrap();
-        vault.guardar_credencial("HOST.", "calisto", "nueva").unwrap();
+        vault
+            .guardar_credencial(&["HOST.".to_string()], "calisto", "nueva")
+            .unwrap();
         let reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
         let entrada = reabierta.entrada("host").unwrap();
         assert_eq!(entrada.credencial(Some("calisto")).unwrap().clave, "nueva");
@@ -722,11 +1079,11 @@ mod tests {
 
         // Un servidor nuevo entra como entrada completa, ya persistida.
         vault
-            .guardar_credencial("otro", "ana", "clave9")
+            .guardar_credencial(&["otro".to_string()], "ana", "clave9")
             .unwrap();
         let reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
         assert_eq!(
-            reabierta.credencial("otro", Some("ana")).unwrap().clave,
+            reabierta.credencial(&["otro".to_string()], Some("ana")).unwrap().clave,
             "clave9"
         );
     }
@@ -759,6 +1116,165 @@ mod tests {
         crear_rapida(&ruta, "clave maestra larga");
         let error = Vault::crear(&ruta, "otra clave larga").unwrap_err();
         assert!(format!("{error}").contains("ya existe"), "{error}");
+    }
+
+    /// Escribe un contenido JSON crudo (para simular otra versión del esquema).
+    fn escribir_json(vault: &Vault, ruta: &Path, json: &str) {
+        let mut plano = json.as_bytes().to_vec();
+        let sobre = formato::cifrar(&plano, &vault.clave, &vault.cabecera).unwrap();
+        plano.zeroize();
+        guardado::guardar(ruta, &sobre).unwrap();
+    }
+
+    fn leer_json(vault: &Vault, ruta: &Path) -> String {
+        let sobre = guardado::leer(ruta).unwrap();
+        let mut plano = formato::descifrar(&sobre, &vault.clave).unwrap();
+        let texto = String::from_utf8(plano.clone()).unwrap();
+        plano.zeroize();
+        texto
+    }
+
+    #[test]
+    fn un_archivo_del_esquema_1_se_lee_y_se_reescribe_como_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("vault.db");
+        let vault = crear_rapida(&ruta, "clave maestra larga");
+        // Un archivo como los de la 1.6: `servidor` como string.
+        escribir_json(
+            &vault,
+            &ruta,
+            r#"{"version":1,"next_id":2,"entradas":[{"id":1,"servidor":"nas.local",
+               "credenciales":[{"usuario":"root","clave":"k"}]}]}"#,
+        );
+        let mut abierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
+        let entrada = abierta.entrada("NAS.local.").expect("se encuentra");
+        assert_eq!(entrada.servidores, vec!["nas.local".to_string()]);
+        assert_eq!(entrada.credencial(Some("root")).unwrap().clave, "k");
+
+        // Al guardar, el archivo queda en el esquema 2 con la lista.
+        abierta.guardar().unwrap();
+        let json = leer_json(&vault, &ruta);
+        assert!(json.contains("\"servidores\""), "{json}");
+        assert!(!json.contains("\"servidor\":"), "{json}");
+        assert!(json.contains("\"version\": 2"), "{json}");
+    }
+
+    #[test]
+    fn al_unificar_gana_la_entrada_mas_nueva_dato_por_dato() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
+        // Dos entradas del mismo servidor escritas por separado.
+        vault.insertar(nueva("alias-viejo", "calisto", "clave-vieja")).unwrap();
+        let mut segunda = nueva("192.0.2.9", "calisto", "clave-nueva");
+        segunda.credenciales.push(Credencial::nueva("ana", "de-ana"));
+        segunda.root = Some(Root {
+            comando: "sudo".to_string(),
+            clave: None,
+        });
+        segunda.descripcion = Some("la nueva".to_string());
+        let alta = vault.insertar(segunda).unwrap();
+        assert_eq!(alta.id(), 2);
+
+        let (sobrevive, se_va) = vault.unificar("alias-viejo", "2").unwrap();
+        assert_eq!((sobrevive, se_va), (2, 1));
+        let entrada = vault.por_id(2).unwrap();
+        // Las listas se unen y la clave del usuario repetido es la del id 2.
+        assert_eq!(
+            entrada.servidores,
+            vec!["192.0.2.9".to_string(), "alias-viejo".to_string()]
+        );
+        assert_eq!(entrada.credencial(Some("calisto")).unwrap().clave, "clave-nueva");
+        // El usuario que sólo estaba en la vieja se suma.
+        assert_eq!(entrada.credencial(Some("ana")).unwrap().clave, "de-ana");
+        assert_eq!(entrada.root.as_ref().unwrap().comando, "sudo");
+        assert_eq!(entrada.descripcion.as_deref(), Some("la nueva"));
+    }
+
+    #[test]
+    fn el_refresco_reemplaza_lo_derivado_y_respeta_lo_escrito() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
+        vault.insertar(nueva("origen-read", "git", "k")).unwrap();
+        let ids = vec!["origen-read".to_string()];
+
+        // Primera puesta al día: aparece el hostname y la IP de hoy.
+        let cambio = vault
+            .refrescar(&ids, Some("origen.ejemplo"), &["10.0.0.1".to_string()])
+            .unwrap();
+        assert!(cambio.is_some(), "tenía que sumar los derivados");
+        let entrada = vault.entrada("origen-read").unwrap();
+        assert_eq!(
+            entrada.servidores,
+            vec![
+                "origen-read".to_string(),
+                "origen.ejemplo".to_string(),
+                "10.0.0.1".to_string()
+            ]
+        );
+
+        // Sin cambios reales no hay nada que guardar.
+        assert_eq!(
+            vault
+                .refrescar(&ids, Some("origen.ejemplo"), &["10.0.0.1".to_string()])
+                .unwrap(),
+            None
+        );
+
+        // El config cambia de nombre: lo derivado se reemplaza, el alias queda.
+        let (_, descartados) = vault
+            .refrescar(&ids, Some("nuevo.ejemplo"), &["10.0.0.2".to_string()])
+            .unwrap()
+            .expect("cambió");
+        assert!(descartados.is_empty(), "{descartados:?}");
+        let entrada = vault.entrada("origen-read").unwrap();
+        assert_eq!(
+            entrada.servidores,
+            vec![
+                "origen-read".to_string(),
+                "nuevo.ejemplo".to_string(),
+                "10.0.0.2".to_string()
+            ],
+            "el hostname y la IP viejos no se acumulan"
+        );
+        let resolucion = entrada.resolucion.as_ref().unwrap();
+        assert_eq!(resolucion.host.as_deref(), Some("nuevo.ejemplo"));
+        assert_eq!(resolucion.ips, vec!["10.0.0.2".to_string()]);
+    }
+
+    #[test]
+    fn el_refresco_no_le_roba_identificadores_a_otra_entrada() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
+        vault.insertar(nueva("otro", "u", "k")).unwrap();
+        vault.insertar(nueva("alias", "u", "k")).unwrap();
+        let (_, descartados) = vault
+            .refrescar(
+                &["alias".to_string()],
+                Some("otro"),
+                &["10.0.0.1".to_string()],
+            )
+            .unwrap()
+            .expect("algo cambió");
+        assert_eq!(descartados, vec!["otro".to_string()]);
+        let entrada = vault.entrada("alias").unwrap();
+        assert!(!entrada.servidores.contains(&"otro".to_string()));
+        // La IP sí entró: no pertenecía a nadie.
+        assert!(entrada.servidores.contains(&"10.0.0.1".to_string()));
+    }
+
+    #[test]
+    fn la_ipv6_se_compara_en_su_forma_canonica() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = crear_rapida(&dir.path().join("vault.db"), "clave maestra larga");
+        vault.insertar(nueva("::1", "u", "k")).unwrap();
+        assert_eq!(
+            vault.insertar(nueva("0:0:0:0:0:0:0:1", "u", "k")).unwrap(),
+            Alta::Unificada {
+                id: 2,
+                absorbidas: vec![1]
+            }
+        );
+        assert_eq!(vault.entradas().len(), 1);
     }
 
     #[test]

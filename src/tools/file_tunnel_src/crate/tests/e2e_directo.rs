@@ -330,7 +330,7 @@ fn el_enlace_directo_completo_con_bootstrap_ssh() {
     let id = endpoint_de(&sshd);
 
     // 1) Bootstrap real: probe + deploy + `serve --both --listen ip:0`.
-    let conexion = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
+    let conexion = conexion::por_ssh(&id, None, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(conexion.error, None, "{:?}", conexion.modo);
     let bulk_modo = conexion.bulk_modo.as_deref().unwrap_or("");
     assert!(
@@ -403,7 +403,7 @@ fn corte_y_reanudacion_sobre_el_directo() {
 
     // 2) Primera sesión: se copia y se corta a la mitad (cancelación = matar el
     //    cliente a mitad de camino).
-    let primera = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
+    let primera = conexion::por_ssh(&id, None, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(primera.error, None, "{:?}", primera.modo);
     assert!(
         primera
@@ -447,7 +447,7 @@ fn corte_y_reanudacion_sobre_el_directo() {
     //    sesión Noise nuevos, como al reiniciar).
     let modo_primera = primera.bulk_modo.clone();
     drop(primera);
-    let segunda = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
+    let segunda = conexion::por_ssh(&id, None, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(segunda.error, None, "{:?}", segunda.modo);
     assert!(
         segunda
@@ -512,7 +512,7 @@ fn gc_de_temporales_por_el_directo() {
         .expect("touch");
     assert!(estado.success());
 
-    let sesion = conexion::por_ssh(&id, &opciones(env.ip, Duration::from_secs(3600)));
+    let sesion = conexion::por_ssh(&id, None, &opciones(env.ip, Duration::from_secs(3600)));
     assert_eq!(sesion.error, None, "{:?}", sesion.modo);
     let gc = directo(&sesion)
         .gc_parts(&raiz, Duration::from_secs(7 * 24 * 3600))

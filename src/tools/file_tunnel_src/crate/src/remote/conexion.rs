@@ -223,6 +223,11 @@ pub fn por_ssh(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones) ->
                 }
 
                 let modo = format!("enlace SSH v{}", binario.version);
+                crate::traza!(
+                    "{id}: enlace SSH v{} · bulk={:?} · avisos={avisos:?}",
+                    binario.version,
+                    bulk_modo
+                );
                 return Conexion {
                     backend: Arc::new(control),
                     bulk,
@@ -257,6 +262,12 @@ pub fn por_ssh(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones) ->
         .error
         .as_deref()
         .is_some_and(super::ssh::admite_password);
+    crate::traza!(
+        "{id}: modo={} error={:?} pide_password={}",
+        conexion.modo,
+        conexion.error,
+        conexion.pide_password
+    );
     conexion
 }
 
@@ -470,6 +481,7 @@ pub fn por_directo(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones
         let motivo = format!(
             "el config de ssh usa {proxy}: el listener directo no es alcanzable sin SSH"
         );
+        crate::traza!("{id}: directo descartado, {motivo}");
         return Conexion {
             backend: Arc::new(SinEnlace {
                 motivo: "sin conexión directa",
@@ -493,6 +505,7 @@ pub fn por_directo(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones
         },
         opts,
     );
+    crate::traza!("{id}: directo (Noise) a {destino}");
     match directo_manual(&destino, id, opts) {
         Ok((backend, home)) => Conexion {
             backend,

@@ -818,6 +818,28 @@ bash ../tests/e2e_dos_contenedores.sh
 Sin variables, los E2E se saltean; con variables incompletas **fallan** (un
 salteo silencioso sería un falso verde).
 
+## Diagnóstico
+
+Cuando algo no arranca o «no funciona», la traza cuenta la cadena completa sin
+adivinar:
+
+```bash
+DEBUG=True file_tunnel origen-read:/srv          # o FILE_TUNNEL_DEBUG=1
+```
+
+```
+file_tunnel[debug]: args: ["origen-read:/srv"]
+file_tunnel[debug]: entorno: SHELL=/usr/bin/zsh HOME=/home/yo XDG_DATA_HOME=∅ …
+file_tunnel[debug]: ssh -G: ssh [] -G -- origen-read
+file_tunnel[debug]: ssh -G origen-read: host=Some("origen.ejemplo") user=Some("git") port=887 proxy=None (31ms)
+file_tunnel[debug]: zona 1: escrito origen-read → Some(Resuelto { … })
+file_tunnel[debug]: origen-read: modo=sin conexión error=Some("…") pide_password=false
+```
+
+La traza va **sólo a `stderr`** (stdout es contrato del completado) y nunca
+imprime claves, contraseñas ni el valor de `ProxyCommand`. `DEBUG=False` la
+apaga. Para el autocompletado hay además `file_tunnel --completions-check`.
+
 ## Límites conocidos de la v1
 
 - **Un binario por arquitectura**: sólo Linux x86_64 (musl). El resto usa

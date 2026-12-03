@@ -86,8 +86,18 @@ impl Resuelto {
 /// `None` = no se pudo consultar (sin `ssh`, timeout, config inválido): la zona
 /// sigue como si no hubiera config, que es el comportamiento de siempre.
 pub fn resolver(runner: &SshRunner, destino: &EndpointId) -> Option<Resuelto> {
+    let comienzo = Instant::now();
     let salida = consultar(runner, destino)?;
-    parsear(&salida)
+    let resuelto = parsear(&salida)?;
+    crate::traza!(
+        "ssh -G {destino}: host={:?} user={:?} port={} proxy={:?} ({:?})",
+        resuelto.host,
+        resuelto.user,
+        resuelto.puerto(),
+        resuelto.proxy,
+        comienzo.elapsed()
+    );
+    Some(resuelto)
 }
 
 /// `ssh [-F …] -G -- [user@]host`, sin terminal y sin stderr.
@@ -95,6 +105,12 @@ fn consultar(runner: &SshRunner, destino: &EndpointId) -> Option<String> {
     let mut cmd = Command::new(&runner.ssh_path);
     cmd.args(&runner.base_args);
     cmd.arg("-G");
+    crate::traza!(
+        "ssh -G: {} {:?} -G -- {}",
+        runner.ssh_path.display(),
+        runner.base_args,
+        destino.ssh_destination()
+    );
     // Igual que en el argv de conexión: `--` corta las opciones.
     cmd.arg("--");
     cmd.arg(destino.ssh_destination());
@@ -111,6 +127,7 @@ fn consultar(runner: &SshRunner, destino: &EndpointId) -> Option<String> {
         match hijo.try_wait() {
             Ok(Some(estado)) => break estado,
             Ok(None) if Instant::now() >= limite => {
+                crate::traza!("ssh -G {destino}: venció el tope de {:?}", TIMEOUT);
                 let _ = hijo.kill();
                 let _ = hijo.wait();
                 return None;
@@ -120,6 +137,7 @@ fn consultar(runner: &SshRunner, destino: &EndpointId) -> Option<String> {
         }
     };
     if !estado.success() {
+        crate::traza!("ssh -G {destino}: salió con {estado}");
         return None;
     }
     // La salida de `-G` son unas decenas de líneas: se lee después de esperar

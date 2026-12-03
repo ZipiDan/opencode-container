@@ -689,7 +689,7 @@ fn armar_zona(
 /// sus tests no dependen de la máquina ni del `~/.ssh/config`). Una consulta
 /// que falla o vence no es error de arranque: la zona se queda con lo escrito.
 pub fn resolver_zonas(zonas: &mut [ZoneSpec; 2], runner: &SshRunner) {
-    for zona in zonas.iter_mut() {
+    for (indice, zona) in zonas.iter_mut().enumerate() {
         if zona.transport != TransportHint::Ssh {
             continue;
         }
@@ -697,6 +697,11 @@ pub fn resolver_zonas(zonas: &mut [ZoneSpec; 2], runner: &SshRunner) {
             continue;
         };
         zona.resuelto = ssh_config::resolver(runner, &endpoint);
+        crate::traza!(
+            "zona {}: escrito {endpoint} → {:?}",
+            indice + 1,
+            zona.resuelto
+        );
     }
 }
 
@@ -985,6 +990,10 @@ pub fn help_text() -> String {
     out.push_str("  file_tunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
     out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n");
     out.push_str("  file_tunnel --completions-check  Diagnóstico: shell, archivos y qué falta\n\n");
+    out.push_str("DIAGNÓSTICO:\n");
+    out.push_str("  FILE_TUNNEL_DEBUG=1 (o DEBUG=True) escribe una traza en stderr:\n");
+    out.push_str("  ssh -G, resolución de cada zona, transporte elegido y por qué falló.\n");
+    out.push_str("  Nunca imprime claves ni contraseñas.\n\n");
     out.push_str("OPCIONES:\n");
     out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");

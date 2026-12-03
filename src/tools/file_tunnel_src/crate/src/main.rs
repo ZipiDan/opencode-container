@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use file_tunnel_core::app::App;
+use file_tunnel_core::traza;
 use file_tunnel_core::cli::{self, Action, Config, ZoneSpec};
 use file_tunnel_core::consola;
 use file_tunnel_core::remote::conexion;
@@ -48,6 +49,9 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    traza!("args: {args:?}");
+    traza!("entorno: {}", file_tunnel_core::debug::resumen_del_entorno());
+    traza!("cwd: {:?}", std::env::current_dir());
     let action = match cli::parse(&args) {
         Ok(action) => action,
         Err(message) => {
@@ -377,6 +381,7 @@ fn refrescar_boveda(boveda: &mut Vault, app: &App) {
         };
         let ids = identificadores_de(&zona.spec);
         let ips = ssh_config::direcciones(host);
+        traza!("bóveda: refresco {ids:?} con host={host} ips={ips:?}");
         match boveda.refrescar(&ids, Some(host), &ips) {
             Ok(Some((id, descartados))) => {
                 cambios += 1;
@@ -567,6 +572,14 @@ fn clave_de_boveda(boveda: &Vault, app: &App, index: usize) -> Option<String> {
     let endpoint = app.zonas[index].spec.endpoint()?;
     let usuario = usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref());
     let ids = identificadores_de(&app.zonas[index].spec);
+    let encontrada = boveda
+        .buscar(&ids)
+        .map(|(entrada, identificador)| format!("{} (por «{identificador}»)", entrada.id));
+    traza!(
+        "bóveda: zona {} busca {ids:?} (usuario {usuario:?}) → {:?}",
+        index + 1,
+        encontrada
+    );
     boveda
         .credencial(&ids, usuario.as_deref())
         .map(|credencial| credencial.clave.clone())
@@ -613,6 +626,7 @@ fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) 
     };
     let ids = identificadores_de(&app.zonas[index].spec);
     let servidor = ids.first().cloned().unwrap_or_default();
+    traza!("bóveda: guardo la clave aceptada de {usuario} para {ids:?}");
     match boveda.guardar_credencial(&ids, &usuario, clave.as_str()) {
         Ok(()) => eprintln!("file_tunnel: clave de {servidor} guardada en la bóveda."),
         Err(error) => eprintln!(

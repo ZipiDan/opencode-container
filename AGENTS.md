@@ -305,6 +305,10 @@ paso— y viaja en `src/tools/`.
   `ProxyJump`/`ProxyCommand` el directo se desactiva con aviso (no hay relay) y
   la cabecera muestra `alias → user@host:puerto` cuando difiere. Escribir una IP
   no adopta el config de su alias (es lo que hace `ssh`).
+- **Diagnóstico**: `FILE_TUNNEL_DEBUG=1` (o `DEBUG=True`) prende `src/debug.rs`
+  (`traza!`): args, entorno, la línea de `ssh -G` con su resultado y tiempo,
+  la resolución de cada zona, el transporte elegido y el motivo del fallo. Va
+  sólo a `stderr` y no imprime claves, contraseñas ni `ProxyCommand`.
 - **Autocompletado**: `file_tunnel --completions bash|zsh` imprime el script
   (`eval`/`source`) y `file_tunnel --complete-hosts` los nombres del config
   (`remote::ssh_hosts`: alias del config + hosts de `known_hosts`, igual que

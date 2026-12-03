@@ -32,12 +32,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)
             app.focus == Focus::Left,
             inner.width,
             app.zonas[0].usuario_remoto.as_deref(),
+            app.zonas[0].spec.destino_efectivo().as_deref(),
         ),
         zone_line(
             &app.panes[1],
             app.focus == Focus::Right,
             inner.width,
             app.zonas[1].usuario_remoto.as_deref(),
+            app.zonas[1].spec.destino_efectivo().as_deref(),
         ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -102,10 +104,29 @@ fn render_search(
 
 /// Línea de una zona. `usuario` es el que **atiende** el servidor remoto
 /// (`root` tras una escalada); la ruta sigue siendo la del login.
-fn zone_line(pane: &Pane, is_active: bool, width: u16, usuario: Option<&str>) -> Line<'static> {
+///
+/// `destino` es el `alias → user@host:puerto` que resuelve el config de `ssh`:
+/// se muestra sólo cuando cambia algo respecto de lo escrito, porque un alias
+/// que apunta a otro nombre es información que la ruta sola esconde.
+fn zone_line(
+    pane: &Pane,
+    is_active: bool,
+    width: u16,
+    usuario: Option<&str>,
+    destino: Option<&str>,
+) -> Line<'static> {
     let marker = if is_active { "▸" } else { " " };
     let label = format!("{marker} {}  ", pane.zone.title());
-    let path_width = (width as usize).saturating_sub(label.len());
+    // ` → destino` se reserva antes de recortar la ruta: si no entra, se
+    // recorta el sufijo (es lo complementario, la ruta es lo principal).
+    let sufijo = destino.map(|destino| format!(" → {destino}"));
+    let reservado = sufijo
+        .as_ref()
+        .map(|sufijo| sufijo.chars().count())
+        .unwrap_or(0);
+    let path_width = (width as usize)
+        .saturating_sub(label.len())
+        .saturating_sub(reservado);
     let path = truncate_middle(&sanitize(&pane.cwd.display_como(usuario)), path_width);
 
     let label_style = if is_active {
@@ -121,8 +142,12 @@ fn zone_line(pane: &Pane, is_active: bool, width: u16, usuario: Option<&str>) ->
         Style::default().fg(Color::Gray)
     };
 
-    Line::from(vec![
+    let mut line = Line::from(vec![
         Span::styled(label, label_style),
         Span::styled(path, path_style),
-    ])
+    ]);
+    if let Some(sufijo) = sufijo {
+        line.push_span(Span::styled(sufijo, Style::default().fg(Color::DarkGray)));
+    }
+    line
 }

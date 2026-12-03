@@ -726,9 +726,10 @@ impl Zona {
                     // `file-tunnel://` es el listener directo (token por `stdin`,
                     // sin SSH); `ssh://` y `exec://` hacen el bootstrap y, si el
                     // servidor anuncia listener, negocian el canal paralelo.
+                    let resuelto = spec.resuelto.as_ref();
                     let conexion = match spec.transport {
-                        TransportHint::Direct => conexion::por_directo(&endpoint, remotas),
-                        _ => conexion::por_ssh(&endpoint, remotas),
+                        TransportHint::Direct => conexion::por_directo(&endpoint, resuelto, remotas),
+                        _ => conexion::por_ssh(&endpoint, resuelto, remotas),
                     };
                     (
                         conexion.backend,
@@ -2556,6 +2557,9 @@ impl App {
                 transport: self.zonas[self.zona_de(location)].spec.transport,
                 // Ya hay una carpeta concreta: la URI la lleva siempre.
                 home: false,
+                // `Q` entrega la URI para volver a tipearla: el alias es lo que
+                // el parser tiene que releer, no el destino resuelto.
+                resuelto: None,
             },
         };
         Some(spec.to_uri())
@@ -4724,6 +4728,7 @@ mod tests {
                 location: raiz.clone(),
                 transport: TransportHint::Ssh,
                 home: false,
+                resuelto: None,
             },
             backend: control,
             bulk: Some(bulk),

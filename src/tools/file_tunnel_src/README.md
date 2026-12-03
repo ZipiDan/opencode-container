@@ -362,6 +362,52 @@ Una zona es remota cuando su ruta lleva endpoint: `[usuario@]host[:puerto][:/rut
 **listener** (22 es error: ese es SSH). Los saltos se agregan al final con
 `//via=bastion,segundo` o con `--jump bastion,segundo`.
 
+### Alias de `~/.ssh/config`
+
+El destino puede ser un alias del config de `ssh`, y las dos formas sirven:
+`origen-read:/srv` y `ssh://origen-read/srv`. `ssh` recibe el alias tal cual, así
+que hereda `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump`, `Include` y
+`Match` sin que haya nada que configurar.
+
+Para lo que no pasa por `ssh` —la dirección del canal directo, el usuario de la
+bóveda y el nombre que muestra la cabecera— el cliente pregunta con `ssh -G`
+(una vez por zona, con tope de 2 s, sin parsear el config a mano). Por eso la
+cabecera puede mostrar `origen-read → git@origen.ejemplo:887`, y por eso con
+`ProxyJump`/`ProxyCommand` el canal paralelo va por SSH (el listener del remoto
+no es alcanzable sin relay) con el aviso en la barra.
+
+La **identidad no cambia**: dos alias del mismo host siguen siendo dos endpoints,
+y escribir la IP a mano no adopta el config de su alias (así se comporta `ssh`).
+
+### Autocompletado de la shell
+
+```bash
+# bash
+eval "$(file_tunnel --completions bash)"
+# zsh
+source <(file_tunnel --completions zsh)
+```
+
+Completa opciones, archivos locales y los **nombres del config de `ssh`**
+(`file_tunnel --complete-hosts` los lee siguiendo los `Include` y descartando
+patrones como `Host *`). El config es el mismo que lee `ssh`: `~/.ssh/config`
+con `~` del home de `passwd` (no `$HOME`), y con `--complete-hosts <archivo>` se
+puede apuntar a otro.
+
+Cómo sugiere:
+
+| Escribís | Sugiere |
+|---|---|
+| `file_tunnel we<TAB>` | `wekan:` (con `:`: un host suelto se leería como ruta local) |
+| `file_tunnel ssh://we<TAB>` | `ssh://wekan` (conserva el esquema y el `usuario@`) |
+| `file_tunnel file-tunnel://we<TAB>` | `file-tunnel://wekan` |
+| `file_tunnel wekan:/sr<TAB>` | nada: ya es una ruta remota |
+
+Las rutas **remotas** no se completan desde la shell: cada `Tab` sería un login.
+Para eso está el editor de ruta de la TUI (`1`/`2`), que completa contra el
+backend ya conectado.
+
+
 ### Transportes
 
 | Transporte | Cuándo | Qué hace |
@@ -431,31 +477,54 @@ archivo es opcional y, si falta, se usa el de siempre):
 
 | Comando | Qué hace |
 |---|---|
-| `--vault-list [archivo]` | Lista id, servidor, usuario, root y descripción (claves enmascaradas) |
+| `--vault-list [archivo]` | Lista id, servidores, usuario, root y descripción (claves enmascaradas) |
 | `--vault-list-pass [archivo]` | Igual, mostrando las claves (avisa: quedan en stdout) |
 | `--vault-ins [archivo]` | Agrega una entrada; crea la bóveda si no existe |
-| `--vault-upd <id> [archivo]` | Modifica una entrada (Enter conserva; `-` como usuario borra uno) |
-| `--vault-del <id> [archivo]` | Borra una entrada, con confirmación |
+| `--vault-upd <id\|nombre> [archivo]` | Modifica una entrada (Enter conserva; `-` como usuario borra uno) |
+| `--vault-del <id\|nombre> [archivo]` | Borra una entrada, con confirmación |
+| `--vault-merge <a> <b> [archivo]` | Unifica dos entradas (gana la de id más alto, dato por dato) |
+| `--vault-migrate [--dry-run] [archivo]` | Resuelve alias/hostname/IP y unifica las que colisionan |
+
+#### Tres nombres, una entrada
+
+El mismo servidor tiene tres identificadores: el alias del config (`origen-read`),
+el `HostName` que resuelve (`origen.ejemplo`) y la IP. La entrada guarda los
+tres en `servidores`, así la clave se encuentra escribiendo cualquiera de ellos
+(o entrando por la IP). Al dar de alta, lo que falte se completa solo con el
+config y el DNS.
+
+- **Último gana al unificar**: si dos entradas comparten un identificador, se
+  absorben en la de id más alto; por usuario queda la clave de la más nueva.
+- **Lo derivado se refresca, lo declarado no se borra**: el `HostName` y las IPs
+  se reemplazan cuando cambian **sólo después de una conexión exitosa** (la host
+  key es lo que impide que un identificador reciclado entregue una credencial).
+- Como mucho hay **una escritura cifrada por sesión**, y sólo si algo cambió.
 
 El JSON que se cifra (la maestra no está adentro: es la clave del sobre):
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "next_id": 2,
   "entradas": [
     {
       "id": 1,
-      "servidor": "192.168.1.10",
-      "credenciales": [ { "usuario": "calisto", "clave": "…" } ],
+      "servidores": [ "origen-read", "origen.ejemplo", "203.0.113.44" ],
+      "credenciales": [ { "usuario": "git", "clave": "…" } ],
       "root": { "comando": "sudo", "clave": "…" },
-      "descripcion": "NAS de casa"
+      "descripcion": "repo de origen",
+      "resolucion": { "host": "origen.ejemplo", "ips": [ "203.0.113.44" ] }
     }
   ]
 }
 ```
 
 - `id` (`i32`) no se reutiliza y `next_id` no retrocede.
+- `servidores` es la lista de identificadores; el primero es el nombre que se
+  muestra. Un archivo del esquema 1 (`"servidor": "h"`) se lee igual y se
+  reescribe con la lista.
+- `resolucion` es la caché de lo derivado (config + DNS): no la edita el
+  operador y es lo que se reemplaza en cada refresco.
 - `root` es opcional; `root.clave` ausente = la misma del usuario conectado
   (el caso habitual) y `sudo -n` nunca guarda una.
 - `descripcion` es opcional, máximo 150 caracteres.
@@ -672,6 +741,10 @@ src/
     manifest     estado de reanudación del cliente
     exec         backend `exec` (un `ssh` por operación)
     deploy       probe + deploy verificado del binario
+    ssh_config   `ssh -G`: destino efectivo del alias (ADR-0019)
+    ssh_hosts    hosts del config para el autocompletado
+  completions.rs scripts de bash/zsh
+  vault/         bóveda cifrada: formato, guardado y verbos
   ui/            cabecera, paneles, cola, estado y diálogos
 ```
 

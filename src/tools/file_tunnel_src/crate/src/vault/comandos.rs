@@ -16,7 +16,13 @@ use std::path::{Path, PathBuf};
 use crate::consola;
 use zeroize::Zeroize;
 
-use super::{Credencial, Entrada, NuevaEntrada, Root, Vault, VaultError, DESCRIPCION_MAX};
+use crate::remote::endpoint::EndpointId;
+use crate::remote::ssh::SshRunner;
+use crate::remote::ssh_config;
+
+use super::{
+    Alta, Credencial, Entrada, NuevaEntrada, Resolucion, Root, Vault, VaultError, DESCRIPCION_MAX,
+};
 
 /// Intentos de la clave maestra antes de rendirse.
 const INTENTOS: usize = 3;
@@ -29,8 +35,24 @@ const MASCARA: &str = "********";
 pub enum Accion {
     List { archivo: PathBuf, con_claves: bool },
     Alta { archivo: PathBuf },
-    Cambio { id: i32, archivo: PathBuf },
-    Baja { id: i32, archivo: PathBuf },
+    /// `referencia` = id o cualquiera de los identificadores de la entrada.
+    Cambio {
+        referencia: String,
+        archivo: PathBuf,
+    },
+    Baja {
+        referencia: String,
+        archivo: PathBuf,
+    },
+    /// Unifica dos entradas (por id o por identificador) con «último gana».
+    Merge {
+        uno: String,
+        otro: String,
+        archivo: PathBuf,
+    },
+    /// Resuelve identificadores (config de ssh + DNS) y unifica las que
+    /// colisionan. `seco` = `--dry-run`: muestra el plan y no escribe.
+    Migrar { archivo: PathBuf, seco: bool },
 }
 
 /// Ejecuta el verbo y devuelve el error ya listo para imprimir.
@@ -45,8 +67,14 @@ pub fn ejecutar(accion: Accion) -> Result<(), VaultError> {
             Ok(())
         }
         Accion::Alta { archivo } => alta_en_boveda(&archivo),
-        Accion::Cambio { id, archivo } => cambiar_en_boveda(&archivo, id),
-        Accion::Baja { id, archivo } => borrar_de_boveda(&archivo, id),
+        Accion::Cambio { referencia, archivo } => cambiar_en_boveda(&archivo, &referencia),
+        Accion::Baja { referencia, archivo } => borrar_de_boveda(&archivo, &referencia),
+        Accion::Merge {
+            uno,
+            otro,
+            archivo,
+        } => unir_en_boveda(&archivo, &uno, &otro),
+        Accion::Migrar { archivo, seco } => migrar_en_boveda(&archivo, seco),
     }
 }
 
@@ -125,28 +153,41 @@ fn alta_en_boveda(ruta: &Path) -> Result<(), VaultError> {
         crear_boveda(ruta)?
     };
     let nueva = preguntar_entrada(None)?;
-    let id = boveda.insertar(nueva)?;
+    let alta = boveda.insertar(nueva)?;
     boveda.guardar()?;
-    println!("file_tunnel: entrada {id} guardada en {}", ruta.display());
+    match &alta {
+        Alta::Nueva(id) => {
+            println!("file_tunnel: entrada {id} guardada en {}", ruta.display());
+        }
+        Alta::Unificada { id, absorbidas } => {
+            let lista: Vec<String> = absorbidas.iter().map(i32::to_string).collect();
+            println!(
+                "file_tunnel: entrada {id} guardada en {} (unificada con {})",
+                ruta.display(),
+                lista.join(", ")
+            );
+        }
+    }
     Ok(())
 }
 
-fn cambiar_en_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
+fn cambiar_en_boveda(ruta: &Path, referencia: &str) -> Result<(), VaultError> {
     let mut boveda = abrir_boveda(ruta)?;
-    let actual = boveda
-        .por_id(id)
-        .cloned()
-        .ok_or_else(|| VaultError::Dato(format!("no hay ninguna entrada con id {id}")))?;
+    let actual = boveda.resolver(referencia)?.clone();
     mostrar_entrada(&actual);
+    let id = actual.id;
     let nueva = preguntar_entrada(Some(&actual))?;
     {
         let entrada = boveda
             .por_id_mut(id)
             .expect("la entrada se leyó recién de esta misma bóveda");
-        entrada.servidor = nueva.servidor;
+        entrada.servidores = nueva.servidores;
         entrada.credenciales = nueva.credenciales;
         entrada.root = nueva.root;
         entrada.descripcion = nueva.descripcion;
+        if nueva.resolucion.is_some() {
+            entrada.resolucion = nueva.resolucion;
+        }
     }
     boveda.guardar()?;
     println!(
@@ -156,14 +197,15 @@ fn cambiar_en_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn borrar_de_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
+fn borrar_de_boveda(ruta: &Path, referencia: &str) -> Result<(), VaultError> {
     let mut boveda = abrir_boveda(ruta)?;
-    let entrada = boveda
-        .por_id(id)
-        .cloned()
-        .ok_or_else(|| VaultError::Dato(format!("no hay ninguna entrada con id {id}")))?;
+    let entrada = boveda.resolver(referencia)?.clone();
     mostrar_entrada(&entrada);
-    let pregunta = format!("¿Borrar la entrada {id} «{}»? [s/N]: ", entrada.servidor);
+    let id = entrada.id;
+    let pregunta = format!(
+        "¿Borrar la entrada {id} «{}»? [s/N]: ",
+        entrada.nombre()
+    );
     if !consola::confirmar(&pregunta)? {
         println!("file_tunnel: sin cambios");
         return Ok(());
@@ -174,9 +216,143 @@ fn borrar_de_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// `--vault-merge`: unifica dos entradas con la regla «último gana».
+fn unir_en_boveda(ruta: &Path, uno: &str, otro: &str) -> Result<(), VaultError> {
+    let mut boveda = abrir_boveda(ruta)?;
+    let (sobrevive, se_va) = boveda.unificar(uno, otro)?;
+    let entrada = boveda
+        .por_id(sobrevive)
+        .cloned()
+        .ok_or_else(|| VaultError::Dato("la entrada unificada desapareció".to_string()))?;
+    boveda.guardar()?;
+    println!(
+        "file_tunnel: entrada {se_va} absorbida por la {sobrevive} en {}",
+        ruta.display()
+    );
+    mostrar_entrada(&entrada);
+    Ok(())
+}
+
+/// `--vault-migrate`: completa lo derivado y unifica lo que haya colisionado.
+///
+/// El orden importa: primero se resuelve (cada entrada suma el hostname del
+/// config y las IPs del DNS) y recién después se buscan colisiones, porque una
+/// IP compartida sólo aparece al resolver.
+fn migrar_en_boveda(ruta: &Path, seco: bool) -> Result<(), VaultError> {
+    let mut boveda = abrir_boveda(ruta)?;
+    let mut cambios = 0;
+    let ids: Vec<i32> = boveda.entradas().iter().map(|entrada| entrada.id).collect();
+    for id in ids {
+        let Some(servidores) = boveda
+            .por_id(id)
+            .map(|entrada| entrada.servidores.clone())
+        else {
+            continue;
+        };
+        let (host, ips) = resolver_identificadores(&servidores);
+        if host.is_none() && ips.is_empty() {
+            continue;
+        }
+        let Some((id, descartados)) = boveda.refrescar(&servidores, host.as_deref(), &ips)? else {
+            continue;
+        };
+        cambios += 1;
+        let nombre = boveda
+            .por_id(id)
+            .map(|entrada| entrada.nombre().to_string())
+            .unwrap_or_default();
+        println!("file_tunnel: entrada {id} «{nombre}» resuelta por el config y el DNS");
+        for valor in descartados {
+            eprintln!("file_tunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó");
+        }
+    }
+    // Colisiones: dos entradas que ahora comparten un identificador.
+    while let Some((uno, otro, identificador)) = primera_colision(&boveda) {
+        let (sobrevive, se_va) = boveda.unificar(&uno.to_string(), &otro.to_string())?;
+        cambios += 1;
+        println!(
+            "file_tunnel: entradas {se_va} y {sobrevive} unificadas por «{identificador}» → {sobrevive}"
+        );
+    }
+    if cambios == 0 {
+        println!("file_tunnel: nada que migrar");
+        return Ok(());
+    }
+    if seco {
+        println!("file_tunnel: --dry-run: no se escribió nada");
+        return Ok(());
+    }
+    boveda.guardar()?;
+    println!(
+        "file_tunnel: bóveda migrada ({} cambio(s)) en {}",
+        cambios,
+        ruta.display()
+    );
+    Ok(())
+}
+
+/// Par de ids que comparten un identificador, con el identificador repetido.
+fn primera_colision(boveda: &Vault) -> Option<(i32, i32, String)> {
+    let entradas = boveda.entradas();
+    for (indice, entrada) in entradas.iter().enumerate() {
+        for otra in &entradas[indice + 1..] {
+            for identificador in &entrada.servidores {
+                let normalizado = super::normalizar_servidor(identificador);
+                let comparte = otra
+                    .servidores
+                    .iter()
+                    .any(|ajeno| super::normalizar_servidor(ajeno) == normalizado);
+                if comparte {
+                    return Some((entrada.id, otra.id, identificador.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Lo que el config de `ssh` y el DNS saben de estos identificadores.
+///
+/// Un alias es el que `ssh -G` manda a **otro** nombre; si el nombre se
+/// resuelve a sí mismo, es un hostname (o una IP) y sólo aporta sus IPs.
+fn resolver_identificadores(servidores: &[String]) -> (Option<String>, Vec<String>) {
+    let runner = SshRunner::new();
+    let mut host: Option<String> = None;
+    let mut ips: Vec<String> = Vec::new();
+    for servidor in servidores {
+        let Ok(endpoint) = EndpointId::parse(servidor) else {
+            continue;
+        };
+        match ssh_config::resolver(&runner, &endpoint) {
+            Some(resuelto) => match &resuelto.host {
+                Some(nombre)
+                    if super::normalizar_servidor(nombre)
+                        != super::normalizar_servidor(servidor) =>
+                {
+                    if host.is_none() {
+                        host = Some(nombre.clone());
+                    }
+                    ips.extend(ssh_config::direcciones(nombre));
+                }
+                _ => ips.extend(ssh_config::direcciones(servidor)),
+            },
+            // Sin config: el nombre se resuelve por DNS como cualquier otro.
+            None => ips.extend(ssh_config::direcciones(servidor)),
+        }
+    }
+    // Sin IPs repetidas entre identificadores distintos.
+    let mut unicas: Vec<String> = Vec::with_capacity(ips.len());
+    for ip in ips {
+        if !unicas.contains(&ip) {
+            unicas.push(ip);
+        }
+    }
+    (host, unicas)
+}
+
 fn mostrar_entrada(entrada: &Entrada) {
     println!("  id:          {}", entrada.id);
-    println!("  servidor:    {}", entrada.servidor);
+    println!("  servidores:  {}", entrada.servidores.join(", "));
     for credencial in &entrada.credenciales {
         println!("  usuario:     {}", credencial.usuario);
     }
@@ -197,7 +373,7 @@ fn listar_boveda(boveda: &Vault, con_claves: bool) {
         );
         return;
     }
-    const ANCHOS: [usize; 6] = [6, 28, 16, 20, 10, 40];
+    const ANCHOS: [usize; 6] = [6, 34, 16, 20, 10, 40];
     let mut filas: Vec<[String; 6]> = Vec::new();
     for entrada in boveda.entradas() {
         let root = entrada
@@ -214,7 +390,7 @@ fn listar_boveda(boveda: &Vault, con_claves: bool) {
             };
             filas.push([
                 entrada.id.to_string(),
-                entrada.servidor.clone(),
+                entrada.servidores.join(", "),
                 credencial.usuario.clone(),
                 clave,
                 root.to_string(),
@@ -257,36 +433,67 @@ fn recortar(texto: &str, ancho: usize) -> String {
 
 /// Pregunta todos los campos. Con `actual` cada `Enter` conserva el valor.
 fn preguntar_entrada(actual: Option<&Entrada>) -> Result<NuevaEntrada, VaultError> {
+    let servidores = preguntar_servidores(actual)?;
     Ok(NuevaEntrada {
-        servidor: preguntar_servidor(actual)?,
+        resolucion: resolucion_de(&servidores),
+        servidores,
         credenciales: preguntar_credenciales(actual)?,
         root: preguntar_root(actual)?,
         descripcion: preguntar_descripcion(actual)?,
     })
 }
 
-fn preguntar_servidor(actual: Option<&Entrada>) -> Result<String, VaultError> {
-    let sugerido = actual.map(|entrada| entrada.servidor.clone());
+/// Lo derivado que corresponda a los identificadores escritos (config + DNS).
+/// Si no hay nada que resolver, `None`: no se inventa una caché vacía.
+fn resolucion_de(servidores: &[String]) -> Option<Resolucion> {
+    let (host, ips) = resolver_identificadores(servidores);
+    if host.is_none() && ips.is_empty() {
+        return None;
+    }
+    Some(Resolucion { host, ips })
+}
+
+/// Identificadores del servidor, separados por coma.
+///
+/// Acepta uno (nombre, IPv4 o IPv6) o varios: `origen-read,origen.ejemplo`.
+/// El primero es el nombre con el que se muestra la entrada.
+fn preguntar_servidores(actual: Option<&Entrada>) -> Result<Vec<String>, VaultError> {
+    let sugerido = actual.map(|entrada| entrada.servidores.join(", "));
     loop {
         let prompt = match &sugerido {
-            Some(valor) => format!("Servidor [{valor}]: "),
-            None => "Servidor (nombre, IPv4 o IPv6): ".to_string(),
+            Some(valor) => format!("Servidores [{valor}]: "),
+            None => "Servidores (alias, hostname o IP; varios con coma): ".to_string(),
         };
         let texto = consola::leer_linea(&prompt)?;
         let texto = texto.trim();
         if texto.is_empty() {
             if let Some(valor) = &sugerido {
-                return Ok(valor.clone());
+                return Ok(separar_identificadores(valor));
             }
             eprintln!("file_tunnel: el servidor no puede quedar vacío.");
             continue;
         }
-        if texto.chars().any(char::is_whitespace) {
+        let servidores = separar_identificadores(texto);
+        if servidores.iter().any(|servidor| servidor.is_empty()) {
+            eprintln!("file_tunnel: hay una coma de más en la lista.");
+            continue;
+        }
+        if servidores
+            .iter()
+            .any(|servidor| servidor.chars().any(char::is_whitespace))
+        {
             eprintln!("file_tunnel: sin espacios: es un nombre, una IPv4 o una IPv6.");
             continue;
         }
-        return Ok(texto.to_string());
+        return Ok(servidores);
     }
+}
+
+fn separar_identificadores(texto: &str) -> Vec<String> {
+    texto
+        .split(',')
+        .map(|parte| parte.trim().to_string())
+        .collect()
 }
 
 /// Conserva las credenciales actuales (Enter = misma clave), permite agregar y

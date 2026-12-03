@@ -28,6 +28,9 @@ use crate::remote::endpoint::{self, EndpointId, EndpointSpec, Hop};
 use crate::remote::location::{Location, RemotePath};
 use crate::remote::rate::{self, Rate};
 use crate::remote::server::LogLevel;
+use crate::completions;
+use crate::remote::ssh::SshRunner;
+use crate::remote::ssh_config::{self, Resuelto};
 use crate::vault;
 use crate::vault::comandos;
 
@@ -80,6 +83,13 @@ pub struct ZoneSpec {
     /// `true` si no se escribió ruta: el cwd es el `$HOME` remoto y lo informa
     /// el `HELLO`. `location` lleva `/` como marcador.
     pub home: bool,
+    /// Lo que resuelve el config de `ssh` para el destino **escrito**: a dónde
+    /// apunta el alias, con qué usuario y puerto y si hay proxy (`ssh -G`).
+    ///
+    /// No es la identidad (ADR-0003): el alias sigue siendo el destino que
+    /// recibe `ssh`. `None` = no hay nada que resolver (local, `file-tunnel://`
+    /// o la consulta falló) y se usa lo escrito, como siempre.
+    pub resuelto: Option<Resuelto>,
 }
 
 impl ZoneSpec {
@@ -88,6 +98,7 @@ impl ZoneSpec {
             location: Location::local(path),
             transport: TransportHint::Local,
             home: false,
+            resuelto: None,
         }
     }
 
@@ -103,6 +114,12 @@ impl ZoneSpec {
         self.location.endpoint()
     }
 
+    /// `alias → user@host:puerto` cuando el config cambia el destino escrito.
+    /// La cabecera lo agrega atrás de la ruta.
+    pub fn destino_efectivo(&self) -> Option<String> {
+        self.resuelto.as_ref()?.etiqueta(self.endpoint()?)
+    }
+
     /// URI con la que `Q` entrega la zona: una ruta plana si es local y una URI
     /// con esquema, puerto (implícito 22 en `ssh://`) y ruta percent-encoded.
     ///
@@ -116,7 +133,14 @@ impl ZoneSpec {
                     TransportHint::Direct => "file-tunnel",
                     _ => "ssh",
                 };
-                let mut out = format!("{esquema}://{}", endpoint.authority());
+                // `ssh://` admite el puerto implícito (22): se omite para que
+                // el pegado de vuelta quede igual a lo que se escribe a mano.
+                // El listener directo sí lo necesita siempre.
+                let autoridad = match self.transport {
+                    TransportHint::Direct => endpoint.authority(),
+                    _ => endpoint.host_port(),
+                };
+                let mut out = format!("{esquema}://{autoridad}");
                 if !self.home {
                     out.push_str(&percent_encode(path.as_path()));
                 }
@@ -221,6 +245,11 @@ pub enum Action {
     Exec { args: Vec<String> },
     /// Verbos de la bóveda: se ejecutan y salen, sin abrir la TUI.
     Vault(vault::comandos::Accion),
+    /// Nombres de servidor del config de `ssh`, uno por línea. Lo consume el
+    /// script de autocompletado; con ruta, lee ese archivo.
+    CompleteHosts(Option<PathBuf>),
+    /// Script de autocompletado de la shell pedida, por `stdout`.
+    Completions(completions::Shell),
 }
 
 /// Un `serve`/`probe`/`exec` como **primer** argumento es subcomando; un
@@ -233,51 +262,89 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
         // Los verbos de la bóveda no son subcomandos posicionales: la TUI usa
         // las dos posiciones para las zonas, así que van con prefijo propio.
         Some(verbo) if verbo.starts_with("--vault-") => parse_vault(args),
+        // Igual los dos del autocompletado: `--completions bash`.
+        Some("--complete-hosts") => {
+            if args.len() > 2 {
+                return Err(format!("--complete-hosts: sobra «{}»", args[2]));
+            }
+            Ok(Action::CompleteHosts(args.get(1).map(PathBuf::from)))
+        }
+        Some("--completions") => {
+            let shell = args
+                .get(1)
+                .ok_or_else(|| "--completions necesita la shell: bash o zsh".to_string())?;
+            let shell = completions::Shell::parse(shell)
+                .ok_or_else(|| format!("shell desconocida: {shell} (usá bash o zsh)"))?;
+            if args.len() > 2 {
+                return Err(format!("--completions: sobra «{}»", args[2]));
+            }
+            Ok(Action::Completions(shell))
+        }
         _ => parse_tui(args),
     }
 }
 
-/// `--vault-list|--vault-list-pass|--vault-ins|--vault-upd|--vault-del`.
+/// `--vault-list|--vault-list-pass|--vault-ins|--vault-upd|--vault-del|
+/// --vault-merge|--vault-migrate`.
 ///
 /// El archivo es opcional y va al final: en esta invocación no hay zonas, así
 /// que no compite con nada. Sin archivo se usa el de siempre.
+///
+/// `--vault-upd`, `--vault-del` y `--vault-merge` aceptan el **id** o cualquier
+/// identificador de la entrada (`origen-read`, `10.0.0.5`), que es lo que el
+/// operador recuerda; `--vault-migrate` acepta `--dry-run` antes del archivo.
 fn parse_vault(args: &[String]) -> Result<Action, String> {
     let verbo = args.first().map(String::as_str).unwrap_or_default();
-    let (id, resto) = match verbo {
-        "--vault-upd" | "--vault-del" => {
-            let texto = args
-                .get(1)
-                .ok_or_else(|| format!("{verbo} necesita un <id>"))?;
-            let id: i32 = texto
-                .parse()
-                .map_err(|_| format!("«{texto}» no es un id: se espera un entero"))?;
-            if id < 1 {
-                return Err(format!("id inválido: {id} (arrancan en 1)"));
-            }
-            (Some(id), &args[2..])
-        }
-        _ => (None, &args[1..]),
+    let mut resto = &args[1..];
+    let posicionales = match verbo {
+        "--vault-upd" | "--vault-del" => 1,
+        "--vault-merge" => 2,
+        "--vault-migrate" | "--vault-list" | "--vault-list-pass" | "--vault-ins" => 0,
+        otro => return Err(format!("opción desconocida: {otro}")),
     };
-    if resto.len() > 1 {
-        return Err(format!("sobran argumentos: «{}»", resto[1]));
+    let mut seco = false;
+    if verbo == "--vault-migrate" && resto.first().map(String::as_str) == Some("--dry-run") {
+        seco = true;
+        resto = &resto[1..];
+    }
+    if resto.len() < posicionales {
+        return Err(format!(
+            "{verbo} necesita {} argumento(s) antes del archivo",
+            posicionales
+        ));
+    }
+    if resto.len() > posicionales + 1 {
+        return Err(format!("sobran argumentos: «{}»", resto[posicionales + 1]));
     }
     let archivo = resto
-        .first()
+        .get(posicionales)
         .map(PathBuf::from)
         .unwrap_or_else(vault::ruta_por_defecto);
-    let accion = match (verbo, id) {
-        ("--vault-list", _) => comandos::Accion::List {
+    let referencia = |indice: usize| resto[indice].clone();
+    let accion = match verbo {
+        "--vault-list" => comandos::Accion::List {
             archivo,
             con_claves: false,
         },
-        ("--vault-list-pass", _) => comandos::Accion::List {
+        "--vault-list-pass" => comandos::Accion::List {
             archivo,
             con_claves: true,
         },
-        ("--vault-ins", _) => comandos::Accion::Alta { archivo },
-        ("--vault-upd", Some(id)) => comandos::Accion::Cambio { id, archivo },
-        ("--vault-del", Some(id)) => comandos::Accion::Baja { id, archivo },
-        _ => return Err(format!("opción desconocida: {verbo}")),
+        "--vault-ins" => comandos::Accion::Alta { archivo },
+        "--vault-upd" => comandos::Accion::Cambio {
+            referencia: referencia(0),
+            archivo,
+        },
+        "--vault-del" => comandos::Accion::Baja {
+            referencia: referencia(0),
+            archivo,
+        },
+        "--vault-merge" => comandos::Accion::Merge {
+            uno: referencia(0),
+            otro: referencia(1),
+            archivo,
+        },
+        _ => comandos::Accion::Migrar { archivo, seco },
     };
     Ok(Action::Vault(accion))
 }
@@ -604,7 +671,25 @@ fn armar_zona(
         ),
         transport,
         home,
+        resuelto: None,
     })
+}
+
+/// Completa el [`ZoneSpec::resuelto`] de cada zona remota por SSH.
+///
+/// Va **después** del parseo y **antes** de conectar: el parser queda puro (y
+/// sus tests no dependen de la máquina ni del `~/.ssh/config`). Una consulta
+/// que falla o vence no es error de arranque: la zona se queda con lo escrito.
+pub fn resolver_zonas(zonas: &mut [ZoneSpec; 2], runner: &SshRunner) {
+    for zona in zonas.iter_mut() {
+        if zona.transport != TransportHint::Ssh {
+            continue;
+        }
+        let Some(endpoint) = zona.endpoint().cloned() else {
+            continue;
+        };
+        zona.resuelto = ssh_config::resolver(runner, &endpoint);
+    }
 }
 
 /// Percent-encoding de una ruta: se conservan los caracteres no reservados y
@@ -879,8 +964,18 @@ pub fn help_text() -> String {
     out.push_str("  --vault-list [archivo]   Lista las entradas sin mostrar las claves\n");
     out.push_str("  --vault-list-pass [archivo]  Igual, mostrando las claves\n");
     out.push_str("  --vault-ins [archivo]    Agrega una entrada (crea la bóveda si no existe)\n");
-    out.push_str("  --vault-upd <id> [archivo]   Modifica una entrada\n");
-    out.push_str("  --vault-del <id> [archivo]   Borra una entrada (pide confirmación)\n\n");
+    out.push_str("  --vault-upd <id|nombre> [archivo]  Modifica una entrada\n");
+    out.push_str("  --vault-del <id|nombre> [archivo]  Borra una entrada (pide confirmación)\n");
+    out.push_str(
+        "  --vault-merge <a> <b> [archivo]   Unifica dos entradas (gana la de id más alto)\n",
+    );
+    out.push_str(
+        "  --vault-migrate [--dry-run] [archivo]  Resuelve alias/hostname/IP y unifica\n\n",
+    );
+    out.push_str("AUTOCOMPLETADO:\n");
+    out.push_str("  file_tunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
+    out.push_str("  file_tunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
+    out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n\n");
     out.push_str("OPCIONES:\n");
     out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");
@@ -963,6 +1058,58 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    /// `ssh` falso: imprime lo que imprimiría `ssh -G`.
+    fn ssh_falso(dir: &Path, cuerpo: &str) -> crate::remote::ssh::SshRunner {
+        use std::os::unix::fs::PermissionsExt;
+        let ruta = dir.join("ssh");
+        std::fs::write(&ruta, format!("#!/bin/sh\n{cuerpo}\n")).unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::remote::ssh::SshRunner::with_program(ruta)
+    }
+
+    #[test]
+    fn resolver_zonas_completa_solo_las_remotas_por_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ssh_falso(
+            dir.path(),
+            "printf 'hostname origen.invalid\\nuser git\\nport 887\\n'",
+        );
+        let mut zonas = [
+            parse_zone_con("origen-read:/srv", &|_| false, &[]).unwrap(),
+            ZoneSpec::local("/tmp"),
+        ];
+        // `ETXTBSY`: el script se acaba de escribir y otro test puede forkear
+        // en esa ventana; se reintenta como en `ssh_config`.
+        for _ in 0..50 {
+            resolver_zonas(&mut zonas, &runner);
+            if zonas[0].destino_efectivo().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            zonas[0].destino_efectivo().as_deref(),
+            Some("git@origen.invalid:887")
+        );
+        // Una zona local no consulta nada.
+        assert_eq!(zonas[1].resuelto, None);
+        assert_eq!(zonas[1].destino_efectivo(), None);
+    }
+
+    #[test]
+    fn sin_config_el_destino_efectivo_es_lo_escrito() {
+        let dir = tempfile::tempdir().unwrap();
+        // Un host que no está en el config: `ssh -G` devuelve lo mismo.
+        let runner = ssh_falso(dir.path(), "exit 1");
+        let mut zonas = [
+            parse_zone_con("yo@h:2222:/x", &|_| false, &[]).unwrap(),
+            ZoneSpec::local("/tmp"),
+        ];
+        resolver_zonas(&mut zonas, &runner);
+        assert_eq!(zonas[0].resuelto, None);
+        assert_eq!(zonas[0].destino_efectivo(), None);
+    }
+
     fn arranque(argv: &[&str]) -> RunConfig {
         match parse(&args(argv)) {
             Ok(Action::Run(run)) => run,
@@ -999,7 +1146,16 @@ mod tests {
             otro => panic!("{otro:?}"),
         }
         match parse(&args(&["--vault-upd", "7"])).unwrap() {
-            Action::Vault(comandos::Accion::Cambio { id, .. }) => assert_eq!(id, 7),
+            Action::Vault(comandos::Accion::Cambio { referencia, .. }) => {
+                assert_eq!(referencia, "7")
+            }
+            otro => panic!("{otro:?}"),
+        }
+        // También por identificador: es lo que el operador recuerda.
+        match parse(&args(&["--vault-upd", "origen-read"])).unwrap() {
+            Action::Vault(comandos::Accion::Cambio { referencia, .. }) => {
+                assert_eq!(referencia, "origen-read")
+            }
             otro => panic!("{otro:?}"),
         }
     }
@@ -1008,16 +1164,33 @@ mod tests {
     fn los_verbos_de_la_boveda_validan_el_id_y_los_sobrantes() {
         for malo in [
             vec!["--vault-del"],
-            vec!["--vault-del", "x"],
-            vec!["--vault-del", "0"],
+            vec!["--vault-merge", "1"],
             vec!["--vault-list", "/a", "/b"],
             vec!["--vault-nada"],
         ] {
             assert!(parse(&args(&malo)).is_err(), "tenía que fallar: {malo:?}");
         }
         match parse(&args(&["--vault-del", "3", "/tmp/v.db"])).unwrap() {
-            Action::Vault(comandos::Accion::Baja { id, archivo }) => {
-                assert_eq!(id, 3);
+            Action::Vault(comandos::Accion::Baja {
+                referencia,
+                archivo,
+            }) => {
+                assert_eq!(referencia, "3");
+                assert_eq!(archivo, PathBuf::from("/tmp/v.db"));
+            }
+            otro => panic!("{otro:?}"),
+        }
+        match parse(&args(&["--vault-merge", "1", "origen-read"])).unwrap() {
+            Action::Vault(comandos::Accion::Merge { uno, otro, archivo }) => {
+                assert_eq!(uno, "1");
+                assert_eq!(otro, "origen-read");
+                assert_eq!(archivo, vault::ruta_por_defecto());
+            }
+            otro => panic!("{otro:?}"),
+        }
+        match parse(&args(&["--vault-migrate", "--dry-run", "/tmp/v.db"])).unwrap() {
+            Action::Vault(comandos::Accion::Migrar { seco, archivo }) => {
+                assert!(seco);
                 assert_eq!(archivo, PathBuf::from("/tmp/v.db"));
             }
             otro => panic!("{otro:?}"),

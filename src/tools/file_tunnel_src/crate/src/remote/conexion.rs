@@ -38,6 +38,7 @@ use super::limit::{Limitadores, TokenBucket};
 use super::location::Location;
 use super::protocol::{EntryMeta, Extent};
 use super::ssh::{argv_guion, sanear, SshOptions, SshRunner};
+use super::ssh_config::Resuelto;
 #[cfg(feature = "direct")]
 use super::token;
 use crate::fs::Entry;
@@ -115,7 +116,12 @@ pub struct Conexion {
 }
 
 /// Enlace `FT/1` sobre SSH, con `exec` como red de seguridad.
-pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
+///
+/// `resuelto` es lo que dice el config de `ssh` del destino escrito: sirve para
+/// la dirección del canal directo. El alias, el usuario y el puerto escritos
+/// siguen siendo los que recibe `ssh` (ADR-0003).
+#[cfg_attr(not(feature = "direct"), allow(unused_variables))]
+pub fn por_ssh(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones) -> Conexion {
     let mut ssh = SshOptions::from_endpoint(id);
     ssh.no_deploy = opts.no_deploy;
     // Si el arranque ya pidió la contraseña, viaja en todos los canales del
@@ -163,22 +169,33 @@ pub fn por_ssh(id: &EndpointId, opts: &Opciones) -> Conexion {
 
                 // 1) Canal paralelo nativo: Noise/TCP contra el listener.
                 #[cfg(feature = "direct")]
-                if let Some(destino) = control
-                    .listener()
-                    .and_then(|anunciado| destino_directo(id, anunciado))
-                {
-                    match desde_canal(id, &control, opts, &destino) {
-                        Ok((directo, aviso)) => {
-                            bulk_modo = Some(match &aviso {
-                                Some(nota) => format!("directo (Noise) {destino} · {nota}"),
-                                None => format!("directo (Noise) {destino}"),
-                            });
-                            if let Some(aviso) = aviso {
-                                avisos.push(aviso);
+                match proxy_del_config(resuelto) {
+                    // Con `ProxyJump`/`ProxyCommand` el listener del remoto no
+                    // es alcanzable desde acá (no hay relay propio, ADR-0010):
+                    // el canal paralelo va por SSH y se avisa por qué.
+                    Some(proxy) => {
+                        avisos.push(format!("directo desactivado: el config de ssh usa {proxy}"))
+                    }
+                    None => {
+                        if let Some(destino) = control.listener().and_then(|anunciado| {
+                            destino_directo(id, resuelto, anunciado)
+                        }) {
+                            match desde_canal(id, &control, opts, &destino) {
+                                Ok((directo, aviso)) => {
+                                    bulk_modo = Some(match &aviso {
+                                        Some(nota) => {
+                                            format!("directo (Noise) {destino} · {nota}")
+                                        }
+                                        None => format!("directo (Noise) {destino}"),
+                                    });
+                                    if let Some(aviso) = aviso {
+                                        avisos.push(aviso);
+                                    }
+                                    bulk = Some(Arc::new(directo));
+                                }
+                                Err(motivo) => avisos.push(format!("directo: {motivo}")),
                             }
-                            bulk = Some(Arc::new(directo));
                         }
-                        Err(motivo) => avisos.push(format!("directo: {motivo}")),
                     }
                 }
 
@@ -394,16 +411,44 @@ fn techo(opts: &Opciones) -> i32 {
 /// - `0.0.0.0:puerto` (escucha en todas): el host del endpoint + ese puerto;
 /// - `127.0.0.1:puerto`: es el loopback del **remoto**, no se llega por SSH;
 /// - una IP concreta: tal cual.
+///
+/// El host es el **efectivo** (`ssh -G`, cuando el destino es un alias): con el
+/// alias escrito no hay a dónde conectar el TCP.
 #[cfg(feature = "direct")]
-fn destino_directo(endpoint: &EndpointId, anunciado: &str) -> Option<String> {
+fn destino_directo(
+    endpoint: &EndpointId,
+    resuelto: Option<&Resuelto>,
+    anunciado: &str,
+) -> Option<String> {
     let addr: std::net::SocketAddr = anunciado.parse().ok()?;
     if addr.ip().is_unspecified() {
-        return Some(format!("{}:{}", endpoint.host, addr.port()));
+        let host = match resuelto {
+            Some(resuelto) => resuelto.host_o(endpoint),
+            None => endpoint.host.clone(),
+        };
+        return Some(format!("{}:{}", host_con_corchetes(&host), addr.port()));
     }
     if addr.ip().is_loopback() {
         return None;
     }
     Some(addr.to_string())
+}
+
+/// Proxy del config de `ssh`, si lo hay: con él el listener del remoto no es
+/// alcanzable directamente y el canal paralelo tiene que ir por SSH.
+#[cfg(feature = "direct")]
+fn proxy_del_config(resuelto: Option<&Resuelto>) -> Option<&str> {
+    resuelto?.proxy.as_deref()
+}
+
+/// Un host IPv6 va entre corchetes para poder pegarlo a `:puerto`.
+#[cfg(feature = "direct")]
+fn host_con_corchetes(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
 }
 
 /// Motivo cuando el binario se compiló sin la feature `direct`.
@@ -412,19 +457,43 @@ pub const SIN_DIRECTO: &str = "este binario no trae enlace directo (feature `dir
 /// Zona `file-tunnel://…` **sin** bootstrap SSH: el token se pide por `stdin`
 /// (lo imprime el servidor en su terminal) y se conecta por Noise.
 #[cfg(feature = "direct")]
-pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
+pub fn por_directo(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones) -> Conexion {
     // Mismo aviso que en el camino con bootstrap: si el listener no es
     // loopback, la zona lo dice en la barra (G3-05).
-    let direccion = format!("{}:{}", id.host, id.port).parse().ok();
+    let host = match resuelto {
+        Some(resuelto) => resuelto.host_o(id),
+        None => id.host.clone(),
+    };
+    // Un `ProxyJump`/`ProxyCommand` deja el listener fuera de alcance: el modo
+    // directo no tiene SSH del que colgarse, así que se dice y no se cuelga.
+    if let Some(proxy) = resuelto.and_then(|resuelto| resuelto.proxy.as_deref()) {
+        let motivo = format!(
+            "el config de ssh usa {proxy}: el listener directo no es alcanzable sin SSH"
+        );
+        return Conexion {
+            backend: Arc::new(SinEnlace {
+                motivo: "sin conexión directa",
+            }),
+            bulk: None,
+            home: None,
+            modo: "sin conexión".to_string(),
+            bulk_modo: None,
+            error: Some(sanear(&motivo)),
+            pide_password: false,
+            como_root: false,
+        };
+    }
+    let destino = format!("{}:{}", host_con_corchetes(&host), id.port);
+    let direccion = destino.parse().ok();
     let aviso = aviso_expuesto(direccion);
     let modo = con_limite(
         match &aviso {
-            Some(nota) => format!("directo (Noise) {}:{} · {nota}", id.host, id.port),
-            None => format!("directo (Noise) {}:{}", id.host, id.port),
+            Some(nota) => format!("directo (Noise) {destino} · {nota}"),
+            None => format!("directo (Noise) {destino}"),
         },
         opts,
     );
-    match directo_manual(id, opts) {
+    match directo_manual(&destino, id, opts) {
         Ok((backend, home)) => Conexion {
             backend,
             bulk: None,
@@ -460,7 +529,7 @@ pub fn por_directo(id: &EndpointId, opts: &Opciones) -> Conexion {
 
 /// Sin la feature `direct` la zona avisa y queda sin enchufe (SSH-only).
 #[cfg(not(feature = "direct"))]
-pub fn por_directo(_id: &EndpointId, _opts: &Opciones) -> Conexion {
+pub fn por_directo(_id: &EndpointId, _resuelto: Option<&Resuelto>, _opts: &Opciones) -> Conexion {
     Conexion {
         backend: Arc::new(SinEnlace {
             motivo: "sin enlace directo",
@@ -477,12 +546,12 @@ pub fn por_directo(_id: &EndpointId, _opts: &Opciones) -> Conexion {
 
 #[cfg(feature = "direct")]
 fn directo_manual(
+    destino: &str,
     id: &EndpointId,
     opts: &Opciones,
 ) -> Result<(Arc<dyn FsBackend>, Option<PathBuf>), String> {
     let token = token::pedir_por_stdin()?;
-    let destino = format!("{}:{}", id.host, id.port);
-    let canal = direct::conectar(&destino, &token, opts.direct_timeout, techo(opts))
+    let canal = direct::conectar(destino, &token, opts.direct_timeout, techo(opts))
         .map_err(|error| error.to_string())?;
     let enlace =
         EnlaceBackend::new(canal, id.clone(), OPERACION).map_err(|error| error.to_string())?;
@@ -682,7 +751,7 @@ mod tests {
             direct_timeout: Duration::from_millis(200),
             ..Opciones::default()
         };
-        let conexion = por_directo(&id, &opts);
+        let conexion = por_directo(&id, None, &opts);
         let visible = formato_de_la_zona(&conexion);
         assert!(visible.contains("fuera de loopback"), "{visible}");
     }
@@ -691,7 +760,7 @@ mod tests {
     fn una_zona_sin_conexion_directa_avisa_sin_romper_el_arranque() {
         // Sin listener alcanzable la zona queda con el motivo en `error` y el
         // backend no rompe la TUI: toda operación devuelve el aviso.
-        let conexion = por_directo(&endpoint(), &Opciones::default());
+        let conexion = por_directo(&endpoint(), None, &Opciones::default());
         assert!(conexion.error.is_some(), "{:?}", conexion.modo);
         let destino = Location::remote(
             endpoint(),

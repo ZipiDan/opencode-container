@@ -11,6 +11,7 @@
 pub mod app;
 pub mod archive;
 pub mod cli;
+pub mod completions;
 pub mod consola;
 pub mod deep_scan;
 pub mod delete;

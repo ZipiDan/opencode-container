@@ -28,6 +28,8 @@ use crate::remote::endpoint::{self, EndpointId, EndpointSpec, Hop};
 use crate::remote::location::{Location, RemotePath};
 use crate::remote::rate::{self, Rate};
 use crate::remote::server::LogLevel;
+use crate::vault;
+use crate::vault::comandos;
 
 pub const DEFAULT_DUMP_SIZE: (u16, u16) = (100, 30);
 pub const DEFAULT_DEEP_LIMIT: usize = 200_000;
@@ -174,6 +176,8 @@ pub struct RunConfig {
     pub app: Config,
     pub zones: [ZoneSpec; 2],
     pub remote: RemoteConfig,
+    /// `--vault[=<archivo>]`: bóveda de credenciales. `None` = sin bóveda.
+    pub vault: Option<PathBuf>,
     /// Avisos a imprimir en `stderr` antes de inicializar la TUI.
     pub warnings: Vec<String>,
 }
@@ -215,6 +219,8 @@ pub enum Action {
     Serve(ServeConfig),
     Probe { json: bool },
     Exec { args: Vec<String> },
+    /// Verbos de la bóveda: se ejecutan y salen, sin abrir la TUI.
+    Vault(vault::comandos::Accion),
 }
 
 /// Un `serve`/`probe`/`exec` como **primer** argumento es subcomando; un
@@ -224,8 +230,56 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
         Some("serve") => parse_serve(&args[1..]),
         Some("probe") => parse_probe(&args[1..]),
         Some("exec") => parse_exec(&args[1..]),
+        // Los verbos de la bóveda no son subcomandos posicionales: la TUI usa
+        // las dos posiciones para las zonas, así que van con prefijo propio.
+        Some(verbo) if verbo.starts_with("--vault-") => parse_vault(args),
         _ => parse_tui(args),
     }
+}
+
+/// `--vault-list|--vault-list-pass|--vault-ins|--vault-upd|--vault-del`.
+///
+/// El archivo es opcional y va al final: en esta invocación no hay zonas, así
+/// que no compite con nada. Sin archivo se usa el de siempre.
+fn parse_vault(args: &[String]) -> Result<Action, String> {
+    let verbo = args.first().map(String::as_str).unwrap_or_default();
+    let (id, resto) = match verbo {
+        "--vault-upd" | "--vault-del" => {
+            let texto = args
+                .get(1)
+                .ok_or_else(|| format!("{verbo} necesita un <id>"))?;
+            let id: i32 = texto
+                .parse()
+                .map_err(|_| format!("«{texto}» no es un id: se espera un entero"))?;
+            if id < 1 {
+                return Err(format!("id inválido: {id} (arrancan en 1)"));
+            }
+            (Some(id), &args[2..])
+        }
+        _ => (None, &args[1..]),
+    };
+    if resto.len() > 1 {
+        return Err(format!("sobran argumentos: «{}»", resto[1]));
+    }
+    let archivo = resto
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(vault::ruta_por_defecto);
+    let accion = match (verbo, id) {
+        ("--vault-list", _) => comandos::Accion::List {
+            archivo,
+            con_claves: false,
+        },
+        ("--vault-list-pass", _) => comandos::Accion::List {
+            archivo,
+            con_claves: true,
+        },
+        ("--vault-ins", _) => comandos::Accion::Alta { archivo },
+        ("--vault-upd", Some(id)) => comandos::Accion::Cambio { id, archivo },
+        ("--vault-del", Some(id)) => comandos::Accion::Baja { id, archivo },
+        _ => return Err(format!("opción desconocida: {verbo}")),
+    };
+    Ok(Action::Vault(accion))
 }
 
 // --- TUI -----------------------------------------------------------------
@@ -250,6 +304,8 @@ struct Pendientes {
     compress_max_level: Option<i32>,
     bind: Option<SocketAddr>,
     log_file: Option<PathBuf>,
+    /// `--vault` (ruta por defecto) o `--vault=<archivo>`.
+    vault: Option<PathBuf>,
 }
 
 fn parse_tui(args: &[String]) -> Result<Action, String> {
@@ -266,6 +322,16 @@ fn parse_tui(args: &[String]) -> Result<Action, String> {
             "--no-deploy" => est.no_deploy = true,
             "--cwd-file" => est.cwd_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
             "--log-file" => est.log_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
+            // `--vault` a secas toma el archivo de siempre; con ruta explícita
+            // va `--vault=<archivo>`, porque lo que sigue puede ser una zona.
+            "--vault" => est.vault = Some(vault::ruta_por_defecto()),
+            otro if otro.starts_with("--vault=") => {
+                let ruta = &otro["--vault=".len()..];
+                if ruta.is_empty() {
+                    return Err("--vault= necesita una ruta (o usá --vault a secas)".to_string());
+                }
+                est.vault = Some(PathBuf::from(ruta));
+            }
             "--deep-limit" => {
                 let texto = valor(&mut iter, actual)?;
                 est.deep_limit = Some(
@@ -361,6 +427,7 @@ fn parse_tui(args: &[String]) -> Result<Action, String> {
         app,
         zones: [izquierda, derecha],
         remote,
+        vault: est.vault,
         warnings,
     }))
 }
@@ -804,6 +871,16 @@ pub fn help_text() -> String {
     out.push_str("           --idle-timeout, --session-lifetime, --max-streams, --deep-limit\n");
     out.push_str("  probe    versión/arquitectura/features para el bootstrap (--json)\n");
     out.push_str("  exec     modo exec interno, invocado por ssh: exec -- <comando>\n\n");
+    out.push_str("BÓVEDA DE CREDENCIALES (archivo cifrado local, nunca viaja al remoto):\n");
+    out.push_str(
+        "  --vault[=<archivo>]      Usa la bóveda al arrancar (la crea si no existe;\n",
+    );
+    out.push_str("                           default ~/.config/filetunnel/vault.db)\n");
+    out.push_str("  --vault-list [archivo]   Lista las entradas sin mostrar las claves\n");
+    out.push_str("  --vault-list-pass [archivo]  Igual, mostrando las claves\n");
+    out.push_str("  --vault-ins [archivo]    Agrega una entrada (crea la bóveda si no existe)\n");
+    out.push_str("  --vault-upd <id> [archivo]   Modifica una entrada\n");
+    out.push_str("  --vault-del <id> [archivo]   Borra una entrada (pide confirmación)\n\n");
     out.push_str("OPCIONES:\n");
     out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");
@@ -891,6 +968,59 @@ mod tests {
             Ok(Action::Run(run)) => run,
             Ok(_) => panic!("esperaba Run"),
             Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn el_vault_de_la_tui_acepta_la_ruta_por_defecto_o_la_explicita() {
+        assert_eq!(arranque(&["--vault"]).vault, Some(vault::ruta_por_defecto()));
+        assert_eq!(
+            arranque(&["--vault=/tmp/x.db"]).vault,
+            Some(PathBuf::from("/tmp/x.db"))
+        );
+        assert_eq!(arranque(&[]).vault, None);
+        assert!(parse(&args(&["--vault="])).is_err());
+    }
+
+    #[test]
+    fn los_verbos_de_la_boveda_no_abren_la_tui() {
+        match parse(&args(&["--vault-list"])).unwrap() {
+            Action::Vault(comandos::Accion::List { archivo, con_claves }) => {
+                assert_eq!(archivo, vault::ruta_por_defecto());
+                assert!(!con_claves, "--vault-list no muestra claves");
+            }
+            otro => panic!("{otro:?}"),
+        }
+        match parse(&args(&["--vault-list-pass", "/tmp/b.db"])).unwrap() {
+            Action::Vault(comandos::Accion::List { archivo, con_claves }) => {
+                assert_eq!(archivo, PathBuf::from("/tmp/b.db"));
+                assert!(con_claves, "--vault-list-pass sí las muestra");
+            }
+            otro => panic!("{otro:?}"),
+        }
+        match parse(&args(&["--vault-upd", "7"])).unwrap() {
+            Action::Vault(comandos::Accion::Cambio { id, .. }) => assert_eq!(id, 7),
+            otro => panic!("{otro:?}"),
+        }
+    }
+
+    #[test]
+    fn los_verbos_de_la_boveda_validan_el_id_y_los_sobrantes() {
+        for malo in [
+            vec!["--vault-del"],
+            vec!["--vault-del", "x"],
+            vec!["--vault-del", "0"],
+            vec!["--vault-list", "/a", "/b"],
+            vec!["--vault-nada"],
+        ] {
+            assert!(parse(&args(&malo)).is_err(), "tenía que fallar: {malo:?}");
+        }
+        match parse(&args(&["--vault-del", "3", "/tmp/v.db"])).unwrap() {
+            Action::Vault(comandos::Accion::Baja { id, archivo }) => {
+                assert_eq!(id, 3);
+                assert_eq!(archivo, PathBuf::from("/tmp/v.db"));
+            }
+            otro => panic!("{otro:?}"),
         }
     }
 

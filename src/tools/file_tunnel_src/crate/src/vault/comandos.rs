@@ -1,0 +1,414 @@
+// SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+// SPDX-License-Identifier: MPL-2.0
+
+//! Los verbos `--vault-*`: administración de la bóveda desde la terminal.
+//!
+//! Cada invocación pide la maestra, descifra, hace **un** cambio y vuelve a
+//! cifrar. No hay estado entre procesos: la bóveda es el archivo y nada más.
+//! En estas invocaciones no hay zonas, así que el archivo va al final y no
+//! compite con nada.
+//!
+//! Las claves nunca se muestran: al editar, `Enter` conserva el valor actual y
+//! la clave vigente se indica como `[sin cambios]`, jamás en pantalla.
+
+use std::path::{Path, PathBuf};
+
+use crate::consola;
+use zeroize::Zeroize;
+
+use super::{Credencial, Entrada, NuevaEntrada, Root, Vault, VaultError, DESCRIPCION_MAX};
+
+/// Intentos de la clave maestra antes de rendirse.
+const INTENTOS: usize = 3;
+
+/// Clave enmascarada con largo fijo: el largo real también es información.
+const MASCARA: &str = "********";
+
+/// Qué hacer con la bóveda.
+#[derive(Debug)]
+pub enum Accion {
+    List { archivo: PathBuf, con_claves: bool },
+    Alta { archivo: PathBuf },
+    Cambio { id: i32, archivo: PathBuf },
+    Baja { id: i32, archivo: PathBuf },
+}
+
+/// Ejecuta el verbo y devuelve el error ya listo para imprimir.
+pub fn ejecutar(accion: Accion) -> Result<(), VaultError> {
+    match accion {
+        Accion::List {
+            archivo,
+            con_claves,
+        } => {
+            let boveda = abrir_boveda(&archivo)?;
+            listar_boveda(&boveda, con_claves);
+            Ok(())
+        }
+        Accion::Alta { archivo } => alta_en_boveda(&archivo),
+        Accion::Cambio { id, archivo } => cambiar_en_boveda(&archivo, id),
+        Accion::Baja { id, archivo } => borrar_de_boveda(&archivo, id),
+    }
+}
+
+/// Abre pidiendo la maestra, con los mismos tres intentos que una zona.
+fn abrir_boveda(ruta: &Path) -> Result<Vault, VaultError> {
+    // Antes de pedir nada: si el archivo no está, no hay clave que probar.
+    if !ruta.exists() {
+        return Err(VaultError::Dato(format!(
+            "no existe la bóveda {} (creala con --vault-ins)",
+            ruta.display()
+        )));
+    }
+    let mut ultimo = None;
+    for intento in 1..=INTENTOS {
+        if intento > 1 {
+            eprintln!("file_tunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS}).");
+        }
+        let mut maestra = consola::leer_secreto("Clave maestra: ")?;
+        let abierto = Vault::abrir(ruta, &maestra);
+        maestra.zeroize();
+        match abierto {
+            Ok(boveda) => {
+                if let Some(aviso) = boveda.aviso_fs() {
+                    eprintln!("file_tunnel: aviso: {aviso}");
+                }
+                return Ok(boveda);
+            }
+            Err(VaultError::Clave) => ultimo = Some(VaultError::Clave),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ultimo.unwrap_or(VaultError::Clave))
+}
+
+/// Pide la maestra dos veces y crea la bóveda.
+///
+/// La usan `--vault-ins` y la TUI cuando `--vault` apunta a un archivo que no
+/// existe: pasar el parámetro ya significa que se la quiere usar, así que no se
+/// obliga a un verbo aparte. Si no se define una maestra, no se crea nada.
+pub fn crear_boveda(ruta: &Path) -> Result<Vault, VaultError> {
+    let mut maestra = leer_maestra_nueva()?;
+    let creada = Vault::crear(ruta, &maestra);
+    maestra.zeroize();
+    let boveda = creada?;
+    eprintln!("file_tunnel: bóveda creada en {}", ruta.display());
+    if let Some(aviso) = boveda.aviso_fs() {
+        eprintln!("file_tunnel: aviso: {aviso}");
+    }
+    Ok(boveda)
+}
+
+/// Única regla pedida: más de 10 caracteres, confirmada por segunda vez.
+fn leer_maestra_nueva() -> Result<String, VaultError> {
+    for _ in 0..INTENTOS {
+        let primera = consola::leer_secreto("Clave maestra nueva (más de 10 caracteres): ")?;
+        if primera.chars().count() <= 10 {
+            eprintln!("file_tunnel: la clave maestra necesita más de 10 caracteres.");
+            continue;
+        }
+        let segunda = consola::leer_secreto("Repetí la clave maestra: ")?;
+        if primera != segunda {
+            eprintln!("file_tunnel: las claves no coinciden.");
+            continue;
+        }
+        return Ok(primera);
+    }
+    Err(VaultError::Dato(
+        "no se definió una clave maestra".to_string(),
+    ))
+}
+
+fn alta_en_boveda(ruta: &Path) -> Result<(), VaultError> {
+    let mut boveda = if ruta.exists() {
+        abrir_boveda(ruta)?
+    } else {
+        crear_boveda(ruta)?
+    };
+    let nueva = preguntar_entrada(None)?;
+    let id = boveda.insertar(nueva)?;
+    boveda.guardar()?;
+    println!("file_tunnel: entrada {id} guardada en {}", ruta.display());
+    Ok(())
+}
+
+fn cambiar_en_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
+    let mut boveda = abrir_boveda(ruta)?;
+    let actual = boveda
+        .por_id(id)
+        .cloned()
+        .ok_or_else(|| VaultError::Dato(format!("no hay ninguna entrada con id {id}")))?;
+    mostrar_entrada(&actual);
+    let nueva = preguntar_entrada(Some(&actual))?;
+    {
+        let entrada = boveda
+            .por_id_mut(id)
+            .expect("la entrada se leyó recién de esta misma bóveda");
+        entrada.servidor = nueva.servidor;
+        entrada.credenciales = nueva.credenciales;
+        entrada.root = nueva.root;
+        entrada.descripcion = nueva.descripcion;
+    }
+    boveda.guardar()?;
+    println!(
+        "file_tunnel: entrada {id} actualizada en {}",
+        ruta.display()
+    );
+    Ok(())
+}
+
+fn borrar_de_boveda(ruta: &Path, id: i32) -> Result<(), VaultError> {
+    let mut boveda = abrir_boveda(ruta)?;
+    let entrada = boveda
+        .por_id(id)
+        .cloned()
+        .ok_or_else(|| VaultError::Dato(format!("no hay ninguna entrada con id {id}")))?;
+    mostrar_entrada(&entrada);
+    let pregunta = format!("¿Borrar la entrada {id} «{}»? [s/N]: ", entrada.servidor);
+    if !consola::confirmar(&pregunta)? {
+        println!("file_tunnel: sin cambios");
+        return Ok(());
+    }
+    boveda.borrar(id)?;
+    boveda.guardar()?;
+    println!("file_tunnel: entrada {id} borrada de {}", ruta.display());
+    Ok(())
+}
+
+fn mostrar_entrada(entrada: &Entrada) {
+    println!("  id:          {}", entrada.id);
+    println!("  servidor:    {}", entrada.servidor);
+    for credencial in &entrada.credenciales {
+        println!("  usuario:     {}", credencial.usuario);
+    }
+    if let Some(root) = &entrada.root {
+        println!("  root:        {}", root.comando);
+    }
+    if let Some(descripcion) = &entrada.descripcion {
+        println!("  descripción: {descripcion}");
+    }
+}
+
+/// Una fila por credencial: es la forma en que se leen las claves.
+fn listar_boveda(boveda: &Vault, con_claves: bool) {
+    if boveda.entradas().is_empty() {
+        println!(
+            "file_tunnel: la bóveda {} está vacía",
+            boveda.ruta().display()
+        );
+        return;
+    }
+    const ANCHOS: [usize; 6] = [6, 28, 16, 20, 10, 40];
+    let mut filas: Vec<[String; 6]> = Vec::new();
+    for entrada in boveda.entradas() {
+        let root = entrada
+            .root
+            .as_ref()
+            .map(|root| root.comando.as_str())
+            .unwrap_or("-");
+        let descripcion = entrada.descripcion.as_deref().unwrap_or("-");
+        for credencial in &entrada.credenciales {
+            let clave = if con_claves {
+                credencial.clave.clone()
+            } else {
+                MASCARA.to_string()
+            };
+            filas.push([
+                entrada.id.to_string(),
+                entrada.servidor.clone(),
+                credencial.usuario.clone(),
+                clave,
+                root.to_string(),
+                descripcion.to_string(),
+            ]);
+        }
+    }
+    let cabecera = ["ID", "SERVIDOR", "USUARIO", "CLAVE", "ROOT", "DESCRIPCIÓN"];
+    println!("{}", fila_de_celdas(&cabecera, ANCHOS));
+    for fila in &filas {
+        println!("{}", fila_de_celdas(fila, ANCHOS));
+    }
+    if con_claves {
+        eprintln!(
+            "file_tunnel: aviso: las claves quedaron en la salida estándar (scrollback, pipes)."
+        );
+    }
+}
+
+fn fila_de_celdas(celdas: &[impl AsRef<str>], anchos: [usize; 6]) -> String {
+    let mut out = String::new();
+    for (indice, celda) in celdas.iter().enumerate() {
+        if indice > 0 {
+            out.push_str("  ");
+        }
+        let texto = recortar(celda.as_ref(), anchos[indice]);
+        out.push_str(&format!("{texto:<ancho$}", ancho = anchos[indice]));
+    }
+    out
+}
+
+fn recortar(texto: &str, ancho: usize) -> String {
+    if texto.chars().count() <= ancho {
+        return texto.to_string();
+    }
+    let mut out: String = texto.chars().take(ancho.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Pregunta todos los campos. Con `actual` cada `Enter` conserva el valor.
+fn preguntar_entrada(actual: Option<&Entrada>) -> Result<NuevaEntrada, VaultError> {
+    Ok(NuevaEntrada {
+        servidor: preguntar_servidor(actual)?,
+        credenciales: preguntar_credenciales(actual)?,
+        root: preguntar_root(actual)?,
+        descripcion: preguntar_descripcion(actual)?,
+    })
+}
+
+fn preguntar_servidor(actual: Option<&Entrada>) -> Result<String, VaultError> {
+    let sugerido = actual.map(|entrada| entrada.servidor.clone());
+    loop {
+        let prompt = match &sugerido {
+            Some(valor) => format!("Servidor [{valor}]: "),
+            None => "Servidor (nombre, IPv4 o IPv6): ".to_string(),
+        };
+        let texto = consola::leer_linea(&prompt)?;
+        let texto = texto.trim();
+        if texto.is_empty() {
+            if let Some(valor) = &sugerido {
+                return Ok(valor.clone());
+            }
+            eprintln!("file_tunnel: el servidor no puede quedar vacío.");
+            continue;
+        }
+        if texto.chars().any(char::is_whitespace) {
+            eprintln!("file_tunnel: sin espacios: es un nombre, una IPv4 o una IPv6.");
+            continue;
+        }
+        return Ok(texto.to_string());
+    }
+}
+
+/// Conserva las credenciales actuales (Enter = misma clave), permite agregar y
+/// borrar pares. `-` como usuario pide cuál borrar.
+fn preguntar_credenciales(actual: Option<&Entrada>) -> Result<Vec<Credencial>, VaultError> {
+    let mut credenciales: Vec<Credencial> = Vec::new();
+    for previa in actual
+        .map(|entrada| entrada.credenciales.as_slice())
+        .unwrap_or(&[])
+    {
+        let prompt = format!("Clave de «{}» [Enter = sin cambios]: ", previa.usuario);
+        let mut clave = consola::leer_secreto(&prompt)?;
+        if clave.is_empty() {
+            clave = previa.clave.clone();
+        }
+        credenciales.push(Credencial::nueva(previa.usuario.clone(), clave));
+    }
+    loop {
+        let usuario = consola::leer_linea("Usuario («-» = borrar uno; vacío = terminar): ")?;
+        let usuario = usuario.trim();
+        if usuario.is_empty() {
+            break;
+        }
+        if usuario == "-" {
+            let nombre = consola::leer_linea("Usuario a borrar: ")?;
+            let nombre = nombre.trim();
+            let antes = credenciales.len();
+            credenciales.retain(|credencial| credencial.usuario != nombre);
+            if credenciales.len() == antes {
+                eprintln!("file_tunnel: «{nombre}» no está en la lista.");
+            }
+            continue;
+        }
+        if credenciales
+            .iter()
+            .any(|credencial| credencial.usuario == usuario)
+        {
+            eprintln!("file_tunnel: «{usuario}» ya está en la lista.");
+            continue;
+        }
+        let mut clave = consola::leer_secreto("Clave: ")?;
+        if clave.is_empty() {
+            eprintln!("file_tunnel: la clave no puede quedar vacía.");
+            continue;
+        }
+        credenciales.push(Credencial::nueva(usuario, std::mem::take(&mut clave)));
+    }
+    if credenciales.is_empty() {
+        return Err(VaultError::Dato(
+            "la entrada necesita al menos una credencial".to_string(),
+        ));
+    }
+    Ok(credenciales)
+}
+
+fn preguntar_root(actual: Option<&Entrada>) -> Result<Option<Root>, VaultError> {
+    let (sugerido, ayuda) = match actual.and_then(|entrada| entrada.root.as_ref()) {
+        Some(root) => (root.comando.clone(), "Enter = mantener"),
+        None if actual.is_some() => ("-".to_string(), "Enter = ninguno"),
+        None => ("sudo".to_string(), "Enter = sudo"),
+    };
+    let texto = consola::leer_linea(&format!(
+        "Comando para root [{sugerido}] ({ayuda}, «-» = ninguno): "
+    ))?;
+    let texto = texto.trim();
+    let comando = if texto == "-" {
+        None
+    } else if texto.is_empty() {
+        if sugerido == "-" {
+            None
+        } else {
+            Some(sugerido)
+        }
+    } else {
+        Some(texto.to_string())
+    };
+    let clave = match &comando {
+        None => None,
+        // `sudo -n` no pide clave: guardar una sería mentir.
+        Some(comando) if comando.split_whitespace().any(|palabra| palabra == "-n") => None,
+        Some(_) => preguntar_clave_root(actual)?,
+    };
+    Ok(comando.map(|comando| Root { comando, clave }))
+}
+
+fn preguntar_clave_root(actual: Option<&Entrada>) -> Result<Option<String>, VaultError> {
+    let actual_clave = actual.and_then(|entrada| entrada.clave_root());
+    let pista = if actual_clave.is_some() {
+        "[configurada; Enter = mantener]"
+    } else {
+        "[Enter = la misma del usuario]"
+    };
+    let mut clave = consola::leer_secreto(&format!("Clave de root {pista} («-» = ninguna): "))?;
+    if clave == "-" {
+        return Ok(None);
+    }
+    if clave.is_empty() {
+        return Ok(actual_clave.map(str::to_string));
+    }
+    Ok(Some(std::mem::take(&mut clave)))
+}
+
+fn preguntar_descripcion(actual: Option<&Entrada>) -> Result<Option<String>, VaultError> {
+    let actual_desc = actual.and_then(|entrada| entrada.descripcion.as_deref());
+    let prompt = match actual_desc {
+        Some(valor) => format!(
+            "Descripción [{valor}] (Enter = mantener, «-» = ninguna, máx {DESCRIPCION_MAX}): "
+        ),
+        None => format!("Descripción (opcional, máx {DESCRIPCION_MAX}, «-» = ninguna): "),
+    };
+    let texto = consola::leer_linea(&prompt)?;
+    let texto = texto.trim();
+    if texto == "-" {
+        return Ok(None);
+    }
+    if texto.is_empty() {
+        return Ok(actual_desc.map(str::to_string));
+    }
+    if texto.chars().count() > DESCRIPCION_MAX {
+        return Err(VaultError::Dato(format!(
+            "la descripción pasa de {DESCRIPCION_MAX} caracteres"
+        )));
+    }
+    Ok(Some(texto.to_string()))
+}

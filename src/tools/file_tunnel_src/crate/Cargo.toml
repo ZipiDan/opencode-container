@@ -3,7 +3,7 @@
 
 [package]
 name = "file_tunnel"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Transferencia de archivos en dos paneles: modo local y cliente-servidor"
@@ -17,9 +17,19 @@ name = "file_tunnel"
 path = "src/main.rs"
 
 [dependencies]
+# Bóveda: KDF de la clave maestra y AEAD del archivo en disco. `alloc` es lo
+# mínimo: `hash_password_into` reserva el bloque de memoria de Argon2 (sin esa
+# feature habría que pasarle un buffer propio, para nada). Arrastra
+# `password-hash`/`base64ct` (RustCrypto, mismos titulares) aunque el formato PHC
+# no se use; el linker los descarta. Sin AES-GCM: ChaCha20-Poly1305 ya viene por
+# `snow`.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = "0.10"
 # gzip en Rust puro (miniz_oxide), sin libz del sistema.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 ratatui = "0.30"
 sha2 = "0.10"
 tar = "0.4"
@@ -34,6 +44,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 unicode-width = "0.2"
 # Encoder zstd (C vendorizado en zstd-sys), igual que en los túneles.
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+# Borrado garantizado (escrituras volátiles) de la clave maestra derivada.
+zeroize = "1"
 
 [features]
 default = ["direct"]

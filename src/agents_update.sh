@@ -149,6 +149,8 @@ Options:
                               nothing else. If <dir> is omitted, installs into
                               ~/.local/bin. Verifies that <dir> is in your PATH
                               so the tool is invocable (warns if it is not).
+                              Also installs file_tunnel's shell completions
+                              (bash-completion dir + ~/.zfunc).
   --update-directory <dir>    Migrate ONLY the legacy root dirs of <dir> into
                                documents/ (docs/arquitectura, investigaciones,
                                memory, reports; never overwrites) and do
@@ -231,6 +233,36 @@ fi
 # Modo exclusivo: --install-tools [<dir>]
 # Instala SOLO las tools y no hace ninguna otra acción.
 # ============================================================================
+# Completado de shell del binario que lo genera (`file_tunnel --completions`).
+#
+# bash-completion carga solo lo que está en su directorio de usuario; zsh
+# necesita el archivo en el `fpath`, así que queda en ~/.zfunc y se imprimen las
+# dos líneas que lo suman (no se toca el .zshrc del usuario).
+install_completions() {
+  local bin="$1/file_tunnel"
+  [[ -x "$bin" ]] || return 0
+  # Un binario de otra arquitectura no corre: se saltea sin ruido.
+  "$bin" --completions bash >/dev/null 2>&1 || return 0
+
+  local bash_dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+  local zsh_dir="${ZDOTDIR:-$HOME}/.zfunc"
+  mkdir -p "$bash_dir" "$zsh_dir" || return 0
+
+  if "$bin" --completions bash >"$bash_dir/file_tunnel"; then
+    echo "  [INSTALLED] completado bash -> $bash_dir/file_tunnel"
+  fi
+  if "$bin" --completions zsh >"$zsh_dir/_file_tunnel"; then
+    echo "  [INSTALLED] completado zsh  -> $zsh_dir/_file_tunnel"
+  fi
+
+  echo ""
+  echo "Autocompletado de shell:"
+  echo "  bash: abrí una shell nueva (bash-completion carga el archivo solo)."
+  echo "  zsh:  agregá antes de compinit  ->  fpath=(\"$zsh_dir\" \$fpath)"
+  echo "        o al vuelo, después de compinit  ->  source <(file_tunnel --completions zsh)"
+  echo ""
+}
+
 install_tools() {
   local dest="$1"
 
@@ -265,6 +297,8 @@ install_tools() {
 
   echo ""
   echo "Done. $installed tool(s) installed."
+
+  install_completions "$dest"
 
   # Verificar que el directorio de destino esté en el PATH para que el comando
   # sea invocable. Es responsabilidad del usuario cerciorarse; solo se advierte.

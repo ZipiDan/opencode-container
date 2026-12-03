@@ -70,20 +70,29 @@ fn bash() -> String {
     format!(
         r#"# file_tunnel — autocompletado para bash
 # Uso: eval "$(file_tunnel --completions bash)"
+# (o el archivo que deja `agents_update.sh --install-tools` en
+#  ~/.local/share/bash-completion/completions/file_tunnel, que bash-completion
+#  carga solo)
 _file_tunnel_opciones="{opciones}"
 
-# Hosts del config de ssh, con el prefijo y el `usuario@` que ya estén escritos.
-# El prefijo es `ssh://` o `file-tunnel://` cuando la palabra lo trae delante.
+# Hosts del config de ssh, con el prefijo que ya esté escrito (`ssh://`, o el
+# `usuario@`). El host suelto se ofrece con `:` porque sin `:` el parser lo lee
+# como ruta local y no sería una zona remota.
 _file_tunnel_hosts() {{
-    local actual="$1" prefijo="$2"
     local hosts
     hosts="$(file_tunnel --complete-hosts 2>/dev/null)"
     [ -n "$hosts" ] || return 0
-    compgen -W "$hosts" -- "$actual" | sed "s|^|$prefijo|"
+    compgen -W "$hosts" -- "$1" | sed "s|^|$2|"
 }}
 
 _file_tunnel() {{
-    local actual="${{COMP_WORDS[COMP_CWORD]}}"
+    # La palabra real se rearma de la línea: bash la parte en cada `:` (está en
+    # COMP_WORDBREAKS), así que `ssh://we` llega como `//we` y `host:/ruta`
+    # como `/ruta`. Con COMP_LINE/COMP_POINT se ve entera.
+    local actual="${{COMP_LINE:0:$COMP_POINT}}"
+    # Sin COMP_LINE (un bash que no la exporta) queda el `$2`, ya partido en `:`.
+    [[ -n "$actual" ]] || actual="$2"
+    actual="${{actual##*[[:space:]]}}"
     local previo="${{COMP_WORDS[COMP_CWORD-1]}}"
     COMPREPLY=()
 
@@ -129,8 +138,7 @@ _file_tunnel() {{
         return 0
     fi
 
-    # Zona sin esquema: hosts (`wekan:` porque un host suelto se leería como
-    # ruta local) y archivos del disco.
+    # Zona sin esquema: hosts (`wekan:`) y archivos del disco.
     COMPREPLY=($(compgen -f -- "$actual") $(_file_tunnel_hosts "$actual" "" | sed 's|$|:|'))
     return 0
 }}
@@ -145,7 +153,9 @@ fn zsh() -> String {
     format!(
         r#"#compdef file_tunnel
 # file_tunnel — autocompletado para zsh
-# Uso: source <(file_tunnel --completions zsh)
+# Uso como archivo del fpath (lo que instala `agents_update.sh --install-tools`
+# en ~/.zfunc/_file_tunnel, con `fpath=(~/.zfunc $fpath)` antes de `compinit`)
+# o al vuelo: source <(file_tunnel --completions zsh)
 _file_tunnel() {{
     local -a opciones hosts
     opciones=({opciones})
@@ -190,7 +200,13 @@ _file_tunnel() {{
     _files
 }}
 
-_file_tunnel "$@"
+# Cargado por `fpath` compsys ya llama a `_file_tunnel`; cargado con `source`
+# hay que registrarlo a mano (si `compinit` todavía no corrió, no se puede).
+if [ "${{funcstack[1]}}" = "_file_tunnel" ]; then
+    _file_tunnel "$@"
+elif (( $+functions[compdef] )); then
+    compdef _file_tunnel file_tunnel
+fi
 "#,
         opciones = opciones()
     )

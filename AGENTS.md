@@ -307,8 +307,11 @@ paso— y viaja en `src/tools/`.
   no adopta el config de su alias (es lo que hace `ssh`).
 - **Autocompletado**: `file_tunnel --completions bash|zsh` imprime el script
   (`eval`/`source`) y `file_tunnel --complete-hosts` los nombres del config
-  (`remote::ssh_hosts`, sigue los `Include`, descarta patrones; lee el config
-  del home de **`passwd`**, como `ssh`, no `$HOME`). Completa opciones, archivos
+  (`remote::ssh_hosts`: alias del config + hosts de `known_hosts`, igual que
+  `ssh <Tab>`; sigue los `Include`, descarta patrones y hasheados, y lee el
+  config del home de **`passwd`**, como `ssh`, no `$HOME`). `agents_update.sh
+  --install-tools` deja los dos scripts instalados (bash-completion y
+  `~/.zfunc`) para no depender de un `eval` a mano. Completa opciones, archivos
   locales y alias: el host suelto se ofrece como `host:` (sin `:` el parser lo
   leería como ruta local) y después de `ssh://`/`file-tunnel://` se conserva el
   esquema (y el `usuario@`). Las rutas remotas no (cada `Tab` sería un login:

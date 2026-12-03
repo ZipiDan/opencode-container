@@ -11,6 +11,7 @@
 pub mod app;
 pub mod archive;
 pub mod cli;
+pub mod consola;
 pub mod deep_scan;
 pub mod delete;
 pub mod format;
@@ -19,3 +20,4 @@ pub mod remote;
 pub mod shell;
 pub mod transfer;
 pub mod ui;
+pub mod vault;

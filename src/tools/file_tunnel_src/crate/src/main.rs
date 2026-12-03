@@ -8,11 +8,13 @@
 //! un backend remoto detrás del mismo estado de aplicación.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
 use file_tunnel_core::app::App;
 use file_tunnel_core::cli::{self, Action, Config, ZoneSpec};
+use file_tunnel_core::consola;
 use file_tunnel_core::remote::conexion;
 use file_tunnel_core::remote::escalada::{self, Eleccion};
 use file_tunnel_core::remote::ssh::{SshOptions, SshRunner, ASKPASS_MARCA, ASKPASS_SECRETO};
@@ -20,6 +22,7 @@ use file_tunnel_core::remote::EndpointId;
 use file_tunnel_core::remote::Secreto;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
+use file_tunnel_core::vault::{self, Vault, VaultError};
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::cursor::{MoveTo, Show};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -27,6 +30,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::style::{Attribute, ResetColor, SetAttribute};
 use ratatui::crossterm::terminal::{Clear, ClearType};
 use ratatui::Terminal;
+use zeroize::Zeroize;
 
 /// Intentos de contraseña por zona antes de dejarla sin enlace.
 const INTENTOS_PASSWORD: usize = 3;
@@ -77,6 +81,13 @@ fn main() {
             eprintln!("file_tunnel: exec no implementado todavía (llega en H02)");
             2
         }
+        Action::Vault(accion) => match vault::comandos::ejecutar(accion) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("file_tunnel: {error}");
+                2
+            }
+        },
     };
     std::process::exit(code);
 }
@@ -274,7 +285,7 @@ fn start_tui(run: cli::RunConfig) -> i32 {
         // El binario que corre ahora es el que se despliega.
         binario: None,
     };
-    match run_tui(run.app, run.zones, &remotas) {
+    match run_tui(run.app, run.zones, &remotas, run.vault) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("file_tunnel: {err}");
@@ -283,14 +294,22 @@ fn start_tui(run: cli::RunConfig) -> i32 {
     }
 }
 
-fn run_tui(config: Config, zones: [ZoneSpec; 2], remotas: &conexion::Opciones) -> io::Result<()> {
+fn run_tui(
+    config: Config,
+    zones: [ZoneSpec; 2],
+    remotas: &conexion::Opciones,
+    boveda: Option<PathBuf>,
+) -> io::Result<()> {
     let cwd_file = config.cwd_file.clone();
     let mut app = App::con_zones(config, zones, remotas)?;
+    // La bóveda se abre sólo si hay una zona remota que pueda necesitarla: un
+    // arranque con dos paneles locales no tiene por qué pedir la maestra.
+    let mut boveda = abrir_boveda_tui(boveda.as_deref(), &app);
     // El servidor sólo contesta «pide contraseña» después de rechazar la llave,
     // así que el prompt va acá: terminal normal, antes del alternate screen.
-    pedir_passwords(&mut app)?;
+    pedir_passwords(&mut app, boveda.as_mut())?;
     // Y si el usuario remoto no es root, se ofrece escalar (misma terminal).
-    escalar_a_root(&mut app, remotas)?;
+    escalar_a_root(&mut app, remotas, boveda.as_mut())?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore().and_then(|()| show_cursor());
@@ -334,17 +353,38 @@ fn limpiar_secretos(remotas: &conexion::Opciones) {
 /// Pide en la terminal la contraseña de cada zona que la necesite.
 ///
 /// Se llama **antes** de `try_init`: la pantalla todavía es la normal, así que
-/// el prompt no compite con la TUI. Una contraseña vacía (o `Ctrl-C`) cancela
-/// esa zona y la deja con su motivo en la barra, como cualquier falla de
-/// conexión. Se reintenta hasta [`INTENTOS_PASSWORD`] veces porque el servidor
-/// sólo puede decir «incorrecta» después de probarla.
-fn pedir_passwords(app: &mut App) -> io::Result<()> {
+/// el prompt no compite con la TUI. Si hay bóveda, se prueba su clave primero;
+/// sólo se pregunta si no hay o si el servidor la rechaza. Una contraseña vacía
+/// (o `Ctrl-C`) cancela esa zona y la deja con su motivo en la barra, como
+/// cualquier falla de conexión. Se reintenta hasta [`INTENTOS_PASSWORD`] veces
+/// porque el servidor sólo puede decir «incorrecta» después de probarla.
+///
+/// La contraseña que el servidor **acepta** se guarda en la bóveda: es la
+/// recolección, y ocurre sólo con el enlace ya establecido.
+fn pedir_passwords(app: &mut App, mut boveda: Option<&mut Vault>) -> io::Result<()> {
     for (index, destino) in app.zonas_que_piden_password() {
         let zona = index + 1;
+
+        // 1) La bóveda primero: si tiene la clave del servidor, no se molesta.
+        if let Some(boveda) = boveda.as_deref_mut() {
+            if let Some(clave) = clave_de_boveda(boveda, app, index) {
+                eprintln!("file_tunnel: Zona {zona} ({destino}): probando la clave de la bóveda.");
+                app.reconectar_con_password(index, Secreto::nuevo(clave))?;
+                if !app.zonas[index].pide_password {
+                    continue;
+                }
+                eprintln!("file_tunnel: la bóveda tenía una clave para {destino} y fue rechazada.");
+            }
+        }
+
+        // 2) A mano, como siempre.
+        let mut usada: Option<Secreto> = None;
         for intento in 1..=INTENTOS_PASSWORD {
             eprintln!("file_tunnel: Zona {zona} ({destino}) pide contraseña.");
             if intento > 1 {
-                eprintln!("file_tunnel: contraseña rechazada, probá de nuevo ({intento}/{INTENTOS_PASSWORD}).");
+                eprintln!(
+                    "file_tunnel: contraseña rechazada, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
+                );
             }
             let secreto = match leer_password("Contraseña: ") {
                 Ok(secreto) if !secreto.esta_vacio() => secreto,
@@ -355,62 +395,147 @@ fn pedir_passwords(app: &mut App) -> io::Result<()> {
                     break;
                 }
             };
+            usada = Some(secreto.clone());
             app.reconectar_con_password(index, secreto)?;
-            if app.zonas_que_piden_password().is_empty() {
+            if !app.zonas[index].pide_password {
                 break;
+            }
+        }
+
+        // 3) Recolección: sólo lo que quedó conectado.
+        if !app.zonas[index].pide_password {
+            if let (Some(boveda), Some(clave)) = (boveda.as_deref_mut(), usada.as_ref()) {
+                recordar_clave(boveda, app, index, clave);
             }
         }
     }
     Ok(())
 }
 
-/// Lee una línea de la terminal. Con `eco = false` no se ve lo tecleado.
-///
-/// Devuelve la línea sin el salto final. `tcgetattr`/`tcsetattr` se restauran
-/// siempre, aunque la lectura falle: la terminal no queda sin eco.
-fn leer_linea_eco(prompt: &str, eco: bool) -> io::Result<String> {
-    use std::io::{BufRead, IsTerminal};
-
-    let stdin = io::stdin();
-    if !stdin.is_terminal() {
-        return Err(io::Error::other("no hay una terminal para preguntar"));
+/// Abre la bóveda para la TUI. Sólo se pide la maestra si hay alguna zona
+/// remota: con dos paneles locales no hay nada que buscar.
+fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
+    let ruta = ruta?;
+    if !app
+        .zonas
+        .iter()
+        .any(|zona| zona.spec.endpoint().is_some())
+    {
+        return None;
     }
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
-    if eco {
-        let mut linea = String::new();
-        if stdin.lock().read_line(&mut linea)? == 0 {
-            return Err(io::Error::other("fin de la entrada"));
+    if !ruta.exists() {
+        return crear_boveda_tui(ruta);
+    }
+    for intento in 1..=INTENTOS_PASSWORD {
+        if intento > 1 {
+            eprintln!(
+                "file_tunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
+            );
         }
-        return Ok(linea.trim_end_matches(['\r', '\n']).to_string());
+        let mut maestra = match consola::leer_secreto("Clave maestra: ") {
+            Ok(maestra) => maestra,
+            Err(error) => {
+                eprintln!("file_tunnel: {error}");
+                return None;
+            }
+        };
+        let abierto = Vault::abrir(ruta, &maestra);
+        maestra.zeroize();
+        match abierto {
+            Ok(boveda) => {
+                if let Some(aviso) = boveda.aviso_fs() {
+                    eprintln!("file_tunnel: aviso: {aviso}");
+                }
+                eprintln!(
+                    "file_tunnel: bóveda {} abierta ({}).",
+                    ruta.display(),
+                    contar_entradas(boveda.entradas().len())
+                );
+                return Some(boveda);
+            }
+            Err(VaultError::Clave) => continue,
+            Err(error) => {
+                eprintln!("file_tunnel: aviso: no se pudo abrir la bóveda: {error}");
+                return None;
+            }
+        }
     }
+    eprintln!("file_tunnel: aviso: no se abrió la bóveda; se sigue sin ella.");
+    None
+}
 
-    let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
-    // Sin `tcgetattr` no se puede apagar el eco: mejor no pedirla que mostrarla.
-    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
+/// `--vault` con un archivo que no existe: se crea ahí mismo.
+///
+/// Se nombra la ruta en el aviso porque `--vault=<otra ruta>` mal escrita
+/// crearía una bóveda distinta: ahí no van a estar las claves de siempre.
+fn crear_boveda_tui(ruta: &Path) -> Option<Vault> {
+    eprintln!("file_tunnel: aviso: no existe la bóveda {}", ruta.display());
+    eprintln!(
+        "file_tunnel: se crea ahora con una clave maestra nueva \
+         (Enter vacío para salir sin crearla)."
+    );
+    match vault::comandos::crear_boveda(ruta) {
+        Ok(boveda) => Some(boveda),
+        Err(error) => {
+            eprintln!("file_tunnel: aviso: no se creó la bóveda ({error}); se sigue sin ella.");
+            None
+        }
     }
-    let original = unsafe { original.assume_init() };
-    let mut sin_eco = original;
-    sin_eco.c_lflag &= !libc::ECHO;
-    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &sin_eco) } != 0 {
-        return Err(io::Error::last_os_error());
+}
+
+/// Mensaje de la bóveda abierta, con el singular bien.
+fn contar_entradas(cantidad: usize) -> String {
+    match cantidad {
+        1 => "1 entrada".to_string(),
+        otro => format!("{otro} entradas"),
     }
-    let mut linea = String::new();
-    let leido = stdin.lock().read_line(&mut linea);
-    // Siempre se restaura el eco, aunque la lectura falle.
-    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
-    // El Enter no se vio en pantalla: se baja de línea a mano.
-    eprintln!();
-    if leido? == 0 {
-        return Err(io::Error::other("fin de la entrada"));
+}
+
+/// Clave de la bóveda para la zona `index`, si la hay.
+fn clave_de_boveda(boveda: &Vault, app: &App, index: usize) -> Option<String> {
+    let endpoint = app.zonas[index].spec.endpoint()?;
+    let usuario = usuario_efectivo(endpoint);
+    boveda
+        .credencial(&endpoint.host, usuario.as_deref())
+        .map(|credencial| credencial.clave.clone())
+}
+
+/// Usuario con el que `ssh` entra: el escrito en la zona o el local.
+fn usuario_efectivo(endpoint: &EndpointId) -> Option<String> {
+    endpoint.user.clone().or_else(|| {
+        ["USER", "LOGNAME"].iter().find_map(|variable| {
+            std::env::var(variable)
+                .ok()
+                .filter(|usuario| !usuario.is_empty())
+        })
+    })
+}
+
+/// Guarda la clave que el servidor aceptó. Sin usuario efectivo no se inventa
+/// nada: se avisa y se sigue.
+fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) {
+    let Some(endpoint) = app.zonas[index].spec.endpoint() else {
+        return;
+    };
+    let Some(usuario) = usuario_efectivo(endpoint) else {
+        eprintln!(
+            "file_tunnel: aviso: no sé con qué usuario entró {}; no se guarda en la bóveda",
+            endpoint.host_port()
+        );
+        return;
+    };
+    let servidor = endpoint.host.clone();
+    match boveda.guardar_credencial(&servidor, &usuario, clave.as_str()) {
+        Ok(()) => eprintln!("file_tunnel: clave de {servidor} guardada en la bóveda."),
+        Err(error) => eprintln!(
+            "file_tunnel: aviso: no se pudo guardar la clave en la bóveda: {error}"
+        ),
     }
-    Ok(linea.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Contraseña: eco apagado, nunca se muestra.
 fn leer_password(prompt: &str) -> io::Result<Secreto> {
-    Ok(Secreto::nuevo(leer_linea_eco(prompt, false)?))
+    Ok(Secreto::nuevo(consola::leer_secreto(prompt)?))
 }
 
 /// Comandos de escalada que se le ofrecen al operador.
@@ -433,7 +558,15 @@ const ESCALADAS: [(&str, &str); 3] = [
 /// Se llama antes de la TUI, como el prompt de contraseña: la conexión ya está
 /// probada, así que `id -u` sale barato. Si el operador dice que sí y no se
 /// consigue root, el arranque **termina** con ese motivo.
-fn escalar_a_root(app: &mut App, remotas: &conexion::Opciones) -> io::Result<()> {
+///
+/// Con bóveda, el comando y la clave de `sudo` salen de la entrada del servidor
+/// (la clave de root puede ser distinta a la de SSH) y lo que se elige se
+/// guarda al final, con root ya verificado.
+fn escalar_a_root(
+    app: &mut App,
+    remotas: &conexion::Opciones,
+    mut boveda: Option<&mut Vault>,
+) -> io::Result<()> {
     let runner = SshRunner::new();
     for index in 0..2 {
         let Some(endpoint) = app.zonas[index].spec.endpoint().cloned() else {
@@ -461,20 +594,92 @@ fn escalar_a_root(app: &mut App, remotas: &conexion::Opciones) -> io::Result<()>
             continue;
         }
         let zona = index + 1;
-        if !confirmar(&format!(
+        if !consola::confirmar(&format!(
             "file_tunnel: Zona {zona} ({}) entra como usuario {uid}, no root.\n\
              ¿Ejecutar el servidor remoto como root? [s/N]: ",
             endpoint.host_port()
         ))? {
             continue;
         }
-        let comando = elegir_escalada()?;
-        let eleccion = conseguir_root(&runner, &endpoint, &ssh, &comando, remotas)?;
+        // Lo que la bóveda ya sabe de root para este servidor: si está, se usa
+        // sin preguntar. El menú queda para cuando no hay dato o cuando lo que
+        // había no funcionó.
+        let conocido = boveda
+            .as_deref()
+            .and_then(|boveda| boveda.entrada(&endpoint.host))
+            .and_then(|entrada| entrada.root.clone());
+        let (comando, clave_sudo) = match &conocido {
+            Some(root) => {
+                eprintln!(
+                    "file_tunnel: Zona {zona}: la bóveda ya sabe cómo: «{}» en {}.",
+                    root.comando,
+                    endpoint.host_port()
+                );
+                (root.comando.clone(), root.clave.clone().map(Secreto::nuevo))
+            }
+            None => (elegir_escalada()?, None),
+        };
+        let (comando, eleccion) =
+            match conseguir_root(&runner, &endpoint, &ssh, &comando, clave_sudo, remotas) {
+                Ok(eleccion) => (comando, eleccion),
+                // La bóveda decía un comando que no dio root (sin NOPASSWD,
+                // clave rechazada, binario sin desplegar): recién ahí se pregunta.
+                Err(error) if conocido.is_some() => {
+                    eprintln!("file_tunnel: {error}");
+                    eprintln!("file_tunnel: la bóveda no alcanzó; elegí el comando a mano.");
+                    let elegido = elegir_escalada()?;
+                    let eleccion =
+                        conseguir_root(&runner, &endpoint, &ssh, &elegido, None, remotas)?;
+                    (elegido, eleccion)
+                }
+                Err(error) => return Err(error),
+            };
+        if let Some(boveda) = boveda.as_deref_mut() {
+            recordar_root(boveda, &endpoint, &eleccion, &ssh);
+        }
         remotas.escaladas.guardar(&endpoint, eleccion);
         app.reconectar(index)?;
         eprintln!("file_tunnel: Zona {zona}: el servidor remoto corre como root ({comando}).");
     }
     Ok(())
+}
+
+/// Guarda en la bóveda el comando de root y su clave, si es distinta de la de
+/// SSH (si es la misma, `clave: None` y se reutiliza la del usuario).
+fn recordar_root(boveda: &mut Vault, endpoint: &EndpointId, eleccion: &Eleccion, ssh: &SshOptions) {
+    let Some(clave) = eleccion.password.as_ref() else {
+        // `sudo -n`: root sin clave, no hay nada que anotar más que el comando.
+        return;
+    };
+    let misma = ssh
+        .password
+        .as_ref()
+        .is_some_and(|password| password.as_str() == clave.as_str());
+    let servidor = endpoint.host.clone();
+    let guardado = {
+        // Sin entrada no se inventa una: una bóveda no guarda servidores sin
+        // credenciales, y la de SSH se recolecciona en `pedir_passwords`.
+        match boveda.entrada_mut(&servidor) {
+            Some(entrada) => {
+                entrada.root = Some(vault::Root {
+                    comando: eleccion.comando.clone(),
+                    clave: if misma {
+                        None
+                    } else {
+                        Some(clave.as_str().to_string())
+                    },
+                });
+                boveda.guardar()
+            }
+            None => return,
+        }
+    };
+    match guardado {
+        Ok(()) => eprintln!("file_tunnel: root de {servidor} guardado en la bóveda."),
+        Err(error) => {
+            eprintln!("file_tunnel: aviso: no se pudo guardar root en la bóveda: {error}")
+        }
+    }
 }
 
 /// Menú de comandos. Los números van 1..=6 y el 7 es el comando propio.
@@ -491,7 +696,10 @@ fn elegir_escalada() -> io::Result<String> {
         ESCALADAS.len() + 1
     );
     for _ in 0..3 {
-        let elegido = leer_linea(&format!("Elegí [1-{}] (Enter = 2): ", ESCALADAS.len() + 1))?;
+        let elegido = consola::leer_linea(&format!(
+            "Elegí [1-{}] (Enter = sudo): ",
+            ESCALADAS.len() + 1
+        ))?;
         let elegido = elegido.trim();
         let comando = if elegido.is_empty() {
             "sudo".to_string()
@@ -499,7 +707,7 @@ fn elegir_escalada() -> io::Result<String> {
             if (1..=ESCALADAS.len()).contains(&numero) {
                 ESCALADAS[numero - 1].0.to_string()
             } else if numero == ESCALADAS.len() + 1 {
-                let propio = leer_linea("Comando (se antepone a lo que haya que ejecutar): ")?;
+                let propio = consola::leer_linea("Comando (se antepone a lo que haya que ejecutar): ")?;
                 let propio = propio.trim().to_string();
                 if propio.is_empty() {
                     return Err(io::Error::other("comando personalizado vacío"));
@@ -535,6 +743,7 @@ fn conseguir_root(
     endpoint: &EndpointId,
     ssh: &SshOptions,
     comando: &str,
+    clave_sudo: Option<Secreto>,
     remotas: &conexion::Opciones,
 ) -> io::Result<Eleccion> {
     // `sudo -n` no pide nada: el servidor ya está configurado para eso.
@@ -548,11 +757,25 @@ fn conseguir_root(
         )));
     }
 
-    // Primero la clave que ya se usó para SSH: casi siempre es la misma.
-    let mut intento = ssh.password.clone();
+    // Orden de los intentos: la clave de root de la bóveda (puede ser distinta),
+    // después la que ya se usó para SSH (casi siempre es la misma) y al final el
+    // prompt. Sin duplicar la misma clave dos veces.
+    let mut candidatas: Vec<Secreto> = Vec::new();
+    if let Some(clave) = clave_sudo {
+        candidatas.push(clave);
+    }
+    if let Some(clave) = ssh.password.clone() {
+        if !candidatas
+            .iter()
+            .any(|candidata| candidata.as_str() == clave.as_str())
+        {
+            candidatas.push(clave);
+        }
+    }
+    let mut candidatas = candidatas.into_iter();
     let mut ultimo = String::new();
     for numero in 1..=INTENTOS_PASSWORD {
-        let clave = match intento.take() {
+        let clave = match candidatas.next() {
             Some(clave) => clave,
             None => leer_password("Contraseña de sudo: ")?,
         };
@@ -623,19 +846,6 @@ fn probar_sin_password(
     })
 }
 
-/// Pregunta sí/no; `Enter` responde que no.
-fn confirmar(pregunta: &str) -> io::Result<bool> {
-    let respuesta = leer_linea(pregunta)?;
-    Ok(matches!(
-        respuesta.trim().to_lowercase().as_str(),
-        "s" | "si" | "sí" | "y" | "yes"
-    ))
-}
-
-/// Línea con eco normal (menú, sí/no).
-fn leer_linea(prompt: &str) -> io::Result<String> {
-    leer_linea_eco(prompt, true)
-}
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.should_quit {

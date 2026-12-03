@@ -400,6 +400,81 @@ sólo acepta `publickey` (`Permission denied (publickey).`), o el problema es de
 red o de host key. Un servidor con doble factor (`AuthenticationMethods
 publickey,password`) sí la pide: sshd no la anuncia hasta que la llave entró.
 
+Si las claves están en la bóveda, se prueban antes de preguntar: ver
+[Bóveda de credenciales](#bóveda-de-credenciales---vault).
+
+### Bóveda de credenciales (`--vault`)
+
+Las contraseñas de cada servidor pueden vivir en un archivo **cifrado local**
+(`~/.config/filetunnel/vault.db`): un JSON con una entrada por servidor, cifrado
+con ChaCha20-Poly1305 y una clave derivada con Argon2id (64 MiB, 3 pasadas).
+
+El archivo **nunca viaja al remoto**: se abre en la máquina local, se descifra
+en RAM y se consulta sólo cuando una zona pide contraseña. Al servidor le llega
+únicamente la clave de su propio endpoint, igual que si se tipeara a mano.
+
+```bash
+file_tunnel --vault ssh://yo@host/srv              # arranca con la bóveda
+file_tunnel --vault=/otra/boveda.db /datos host:/srv
+```
+
+La maestra se pide una sola vez, y sólo si hay alguna zona remota: un arranque
+con dos paneles locales no pregunta nada. Si el archivo no existe, `--vault` lo
+**crea** en ese momento (pidiendo la maestra nueva dos veces); para salir sin
+crearlo, `Enter` vacío. Si la bóveda tiene la clave del servidor, se prueba antes
+de molestar; si el servidor la rechaza, se pide a mano. La contraseña que el
+servidor **acepta** se guarda en la bóveda, junto con el comando de root y su
+clave si es distinta de la de SSH.
+
+Administración desde la línea de comandos (cada verbo pide la maestra; el
+archivo es opcional y, si falta, se usa el de siempre):
+
+| Comando | Qué hace |
+|---|---|
+| `--vault-list [archivo]` | Lista id, servidor, usuario, root y descripción (claves enmascaradas) |
+| `--vault-list-pass [archivo]` | Igual, mostrando las claves (avisa: quedan en stdout) |
+| `--vault-ins [archivo]` | Agrega una entrada; crea la bóveda si no existe |
+| `--vault-upd <id> [archivo]` | Modifica una entrada (Enter conserva; `-` como usuario borra uno) |
+| `--vault-del <id> [archivo]` | Borra una entrada, con confirmación |
+
+El JSON que se cifra (la maestra no está adentro: es la clave del sobre):
+
+```json
+{
+  "version": 1,
+  "next_id": 2,
+  "entradas": [
+    {
+      "id": 1,
+      "servidor": "192.168.1.10",
+      "credenciales": [ { "usuario": "calisto", "clave": "…" } ],
+      "root": { "comando": "sudo", "clave": "…" },
+      "descripcion": "NAS de casa"
+    }
+  ]
+}
+```
+
+- `id` (`i32`) no se reutiliza y `next_id` no retrocede.
+- `root` es opcional; `root.clave` ausente = la misma del usuario conectado
+  (el caso habitual) y `sudo -n` nunca guarda una.
+- `descripcion` es opcional, máximo 150 caracteres.
+
+En disco va una cabecera autenticada que fija los parámetros de Argon2 (bajar el
+costo rompe el tag), un nonce nuevo por guardado y el ciphertext. El guardado es
+atómico de verdad: temporal `0600` + `fsync`, `link` del actual a `.bkp`,
+`rename`, `fsync` del directorio y, recién después de releer y verificar que
+descifra igual, se borra el `.bkp`. Si el directorio está en NFS/FUSE/CIFS/9p se
+avisa: ahí no hay journal local que garantice el guardado.
+
+Una clave maestra incorrecta y un archivo dañado dan el mismo error a propósito:
+las dos son un tag que no verifica. La maestra tiene un mínimo de 10 caracteres,
+se pide sin eco y se borra de RAM al derivar.
+
+La recolección necesita una entrada donde escribir: si el servidor entra por
+llave y sólo `sudo` pide contraseña, agregala una vez con `--vault-ins` y desde
+ahí la clave de root se actualiza sola.
+
 ### Escalada a root
 
 Si el usuario con el que se entra **no es root**, el arranque ofrece correr el
@@ -418,6 +493,15 @@ file_tunnel: ¿con qué comando pedimos root?
 La cabecera y la barra pasan a mostrar `root@host:puerto:/ruta` (el login
 sigue siendo el original; el endpoint no cambia, así que `Q` emite el mismo
 `ssh://usuario@…` que se escribió).
+
+Con `--vault`, si la entrada del servidor ya tiene `root` guardado, el comando
+se usa **sin menú** (y su clave, si es distinta de la de SSH). El menú sólo
+aparece si no hay dato o si ese comando no consigue root —y en ese caso la
+bóveda se reescribe con el que funcionó:
+
+```
+file_tunnel: Zona 2: la bóveda ya sabe cómo: «sudo» en ftsolo@10.1.4.65:22.
+```
 
 El primero que funciona es `sudo -n` (servidores con `NOPASSWD`). La contraseña
 que se prueba primero es la de SSH; si `sudo` la rechaza se pide una nueva (eco

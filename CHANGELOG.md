@@ -31,6 +31,15 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **`file_tunnel` — bóveda de credenciales local (`--vault`)**: archivo cifrado
+  (Argon2id + ChaCha20-Poly1305, cabecera autenticada) con una entrada por
+  servidor (`servidor`, `credenciales[{usuario, clave}]`, `root {comando,
+  clave?}`, `descripcion`), administrable con `--vault-list[-pass]`,
+  `--vault-ins`, `--vault-upd <id>` y `--vault-del <id>`. Nunca viaja al remoto:
+  se abre local, se descifra en RAM y se consulta sólo cuando una zona pide
+  contraseña; la clave que el servidor acepta se guarda sola. Guardado atómico
+  (`.tmp` + `link` + `rename` + `fsync` del directorio) con verificación y
+  `.bkp` hasta confirmar.
 - **`file_tunnel` — dos canales por zona remota**: `control` (SSH stdio) para
   navegación/shell y `bulk` (directo Noise contra el listener, o un segundo
   canal SSH con `ControlMaster` sobre la misma conexión TCP) para compresión y

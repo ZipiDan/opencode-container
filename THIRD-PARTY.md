@@ -186,6 +186,26 @@ porque los binarios viajan en el repo y en la imagen.
   (tests).
 - No se modifica ninguna: se enlazan sin cambios.
 
+## Bóveda de credenciales de `file_tunnel`
+
+El mismo binario estático suma, para `--vault`:
+
+- **argon2** 0.5 (RustCrypto) — MIT OR Apache-2.0; se elige MIT. KDF
+  Argon2id de la clave maestra, con `default-features = false` + `alloc`.
+- **blake2**, **password-hash**, **base64ct** — RustCrypto, MIT OR Apache-2.0
+  (se elige MIT). `blake2` es el hash interno de Argon2; `password-hash` y
+  `base64ct` llegan con la feature `alloc` y el linker descarta el formato PHC,
+  que no se usa.
+- **serde** / **serde_derive** y **serde_json** — David Tolnay y Armin Ronacher,
+  MIT OR Apache-2.0 (se elige MIT). Serialización del JSON de la bóveda.
+  `itoa`, `ryu` y `zmij` son sus dependencias de formato numérico, también
+  MIT OR Apache-2.0.
+- **zeroize** — ya declarada entre las dependencias de `zip`: se usa además para
+  borrar la clave derivada y las contraseñas de RAM.
+- El AEAD es el **ChaCha20-Poly1305** que ya viaja por `snow` (ver la sección de
+  cripto de los túneles); no agrega una crate nueva.
+- No se modifica ninguna: se enlazan sin cambios.
+
 ## Agradecimientos
 
 Gracias a opencode (SST), a Stefan Wintermeyer, a Zara Zhang, a Bri Russell, a

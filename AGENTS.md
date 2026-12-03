@@ -315,6 +315,32 @@ paso— y viaja en `src/tools/`.
   lista de métodos que imprime `ssh`, así que un servidor de doble factor
   (`AuthenticationMethods publickey,password`) también la pide; con llave sola
   o `(publickey)` no se pregunta nada.
+- **Bóveda de credenciales (`--vault`)**: archivo cifrado **local**
+  (`~/.config/filetunnel/vault.db`) con una entrada por servidor; nunca viaja al
+  remoto. Formato: cabecera de 30 B (magic `FTV1`, versión, `m_cost`/`t_cost`/`p`
+  de Argon2id y salt) que viaja como **AAD** —bajar el costo rompe el tag—, nonce
+  de 12 B nuevo en cada guardado y ChaCha20-Poly1305. Argon2id 64 MiB/t=3
+  (~165 ms) se deriva una vez por invocación; el salt no rota, la frescura la da
+  el nonce. JSON: `version`/`next_id`/`entradas`, `id` i32 sin reutilizar,
+  `servidor` (clave de búsqueda: host, IPv4 o IPv6), `credenciales`
+  `[{usuario, clave}]`, `root {comando, clave?}` (clave ausente = la del usuario;
+  `sudo -n` no guarda) y `descripcion` ≤150 caracteres. Guardado: `.tmp 0600` +
+  `fsync` + `link` del actual a `.bkp` + `rename` + `fsync` del directorio, y
+  relectura con descifrado **antes** de borrar el `.bkp`; aviso si el FS es
+  NFS/FUSE/CIFS/9p (sin journal local). Verbos `--vault-list[-pass]`,
+  `--vault-ins`, `--vault-upd <id>` (Enter conserva; `-` como usuario borra un
+  par) y `--vault-del <id>` (confirmación), con el archivo opcional al final; en
+  la TUI `--vault` (default) o `--vault=<archivo>`, porque lo que sigue puede ser
+  una zona, y **la crea si no existe** (maestra nueva dos veces). La maestra (>10
+  caracteres, eco apagado, `zeroize`) se pide **una vez** y sólo si hay zona
+  remota; `pedir_passwords` prueba su clave antes de preguntar y **guarda la que
+  el servidor acepta** (y la de root si difiere) con el enlace ya establecido.
+  El `root.comando` guardado se usa **sin menú**; el menú y la actualización
+  quedan para cuando no hay dato o el comando no consigue root.
+  `Credencial`/`Root`/`Vault` tienen `Debug` redactado y `Vault::drop` borra
+  clave y contraseñas con `zeroize`. Deps: `argon2` (default-features off +
+  `alloc`; arrastra `password-hash`/`base64ct` que el linker descarta) y
+  `serde_json`; el AEAD ya venía por `snow` (+23 KB medidos).
 - **Escalada a root**: si el usuario remoto no es root, el arranque (antes de
   la TUI) ofrece correr el servidor como root con `sudo -n` / `sudo` /
   `sudo -u root` o un comando propio; la clave es la de SSH o, si sudo la

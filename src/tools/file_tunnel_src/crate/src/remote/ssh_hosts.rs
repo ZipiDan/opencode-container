@@ -20,21 +20,80 @@ const MAX_ARCHIVOS: usize = 64;
 
 /// Hosts del config por defecto, en orden de aparición.
 pub fn hosts() -> Vec<String> {
-    let Some(ruta) = ruta_por_defecto() else {
-        return Vec::new();
-    };
-    hosts_desde(Some(&ruta))
+    hosts_desde(None)
 }
 
-/// Igual que [`hosts`] pero con un archivo explícito (`--complete-hosts ruta`).
+/// Hosts de un config concreto (`--complete-hosts <archivo>`) o del de `ssh`.
+///
+/// Suma los alias del config y los nombres de `known_hosts` del mismo
+/// directorio: es lo que ofrece `ssh <Tab>` (bash-completion), y el operador
+/// espera la misma lista. Los hasheados no se pueden leer y se saltean.
 pub fn hosts_desde(ruta: Option<&Path>) -> Vec<String> {
-    let Some(ruta) = ruta else {
-        return hosts();
+    let config = match ruta {
+        Some(ruta) => ruta.to_path_buf(),
+        None => match ruta_por_defecto() {
+            Some(ruta) => ruta,
+            None => return Vec::new(),
+        },
     };
-    // Los `Include` relativos se resuelven contra la carpeta del archivo, como
-    // hace `ssh` con el suyo.
-    let base = ruta.parent().unwrap_or_else(|| Path::new("."));
-    hosts_de(ruta, base)
+    let base = config.parent().unwrap_or_else(|| Path::new("."));
+    let mut hosts = hosts_de(&config, base);
+    for conocido in hosts_conocidos(&base.join("known_hosts")) {
+        agregar_si_falta(&mut hosts, conocido);
+    }
+    hosts
+}
+
+/// Hosts de `known_hosts`: los nombres a los que ya se conectó.
+///
+/// Se descartan los hasheados (`|1|…`, ilegibles), los marcadores
+/// (`@cert-authority`, `@revoked`) y los patrones; `[host]:puerto` se normaliza
+/// al host.
+pub fn hosts_conocidos(ruta: &Path) -> Vec<String> {
+    let Ok(texto) = std::fs::read_to_string(ruta) else {
+        return Vec::new();
+    };
+    let mut hosts: Vec<String> = Vec::new();
+    for linea in texto.lines() {
+        let linea = linea.trim();
+        if linea.is_empty() || linea.starts_with('#') || linea.starts_with('@') {
+            continue;
+        }
+        let Some(campo) = linea.split_whitespace().next() else {
+            continue;
+        };
+        for nombre in campo.split(',') {
+            if let Some(host) = normalizar_conocido(nombre) {
+                agregar_si_falta(&mut hosts, host);
+            }
+        }
+    }
+    hosts
+}
+
+fn normalizar_conocido(nombre: &str) -> Option<String> {
+    // Hasheado: no hay forma de saber el host.
+    if nombre.starts_with('|') {
+        return None;
+    }
+    if let Some(resto) = nombre.strip_prefix('[') {
+        let (host, _) = resto.split_once(']')?;
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    if nombre.is_empty() || nombre.contains(['*', '?']) {
+        return None;
+    }
+    Some(nombre.to_string())
+}
+
+fn agregar_si_falta(hosts: &mut Vec<String>, host: String) {
+    if hosts
+        .iter()
+        .any(|tiene| tiene.eq_ignore_ascii_case(&host))
+    {
+        return;
+    }
+    hosts.push(host);
 }
 
 /// Config que lee `ssh`: `~/.ssh/config`.
@@ -309,5 +368,57 @@ mod tests {
         assert!(!coincide("*.conf", "a.conf.bak"));
         assert!(coincide("c?nf", "conf"));
         assert!(!coincide("c?nf", "cnf"));
+    }
+
+    #[test]
+    fn known_hosts_aporta_los_nombres_legibles() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("known_hosts");
+        std::fs::write(
+            &ruta,
+            "otro-host,198.51.100.9 ssh-ed25519 AAAA\n\
+             |1|aGFzaA=|aGFzaDI= ssh-ed25519 AAAA\n\
+             [con-puerto]:2200 ssh-ed25519 AAAA\n\
+             @revoked con-marca ssh-ed25519 AAAA\n\
+             # comentario\n\
+             patron*.ejemplo ssh-ed25519 AAAA\n\
+             otro-host ssh-rsa AAAA\n",
+        )
+        .unwrap();
+        assert_eq!(
+            hosts_conocidos(&ruta),
+            vec![
+                "otro-host".to_string(),
+                "198.51.100.9".to_string(),
+                "con-puerto".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn la_lista_final_suma_config_y_known_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = escribir(dir.path(), "config", "Host wekan\n  User admin\n");
+        escribir(
+            dir.path(),
+            "known_hosts",
+            "web-prod,203.0.113.7 ssh-ed25519 AAAA\nwekan ssh-ed25519 AAAA\n",
+        );
+        // El config primero, después lo conocido sin repetir.
+        assert_eq!(
+            hosts_desde(Some(&config)),
+            vec![
+                "wekan".to_string(),
+                "web-prod".to_string(),
+                "203.0.113.7".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn sin_known_hosts_la_lista_es_la_del_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = escribir(dir.path(), "config", "Host uno\n");
+        assert_eq!(hosts_desde(Some(&config)), vec!["uno".to_string()]);
     }
 }

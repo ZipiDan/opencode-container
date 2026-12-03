@@ -382,17 +382,23 @@ y escribir la IP a mano no adopta el config de su alias (así se comporta `ssh`)
 ### Autocompletado de la shell
 
 ```bash
-# bash
-eval "$(file_tunnel --completions bash)"
-# zsh
-source <(file_tunnel --completions zsh)
+# lo normal: agents_update.sh --install-tools deja el archivo donde
+# bash-completion lo carga solo (~/.local/share/bash-completion/completions/)
+# y en ~/.zfunc/_file_tunnel para el fpath de zsh.
+
+# a mano, sin instalar nada:
+eval "$(file_tunnel --completions bash)"      # bash
+source <(file_tunnel --completions zsh)       # zsh, después de compinit
 ```
 
-Completa opciones, archivos locales y los **nombres del config de `ssh`**
-(`file_tunnel --complete-hosts` los lee siguiendo los `Include` y descartando
-patrones como `Host *`). El config es el mismo que lee `ssh`: `~/.ssh/config`
-con `~` del home de `passwd` (no `$HOME`), y con `--complete-hosts <archivo>` se
-puede apuntar a otro.
+Completa opciones, archivos locales y los **nombres de `ssh`**: los alias del
+config **y** los hosts de `known_hosts` (`file_tunnel --complete-hosts` los
+junta, siguiendo los `Include` y descartando patrones como `Host *` y los
+hasheados). Es la misma lista que ofrece `ssh <Tab>` con bash-completion.
+
+El config es el mismo que lee `ssh`: `~/.ssh/config` con `~` del home de
+`passwd` (no `$HOME`), y con `--complete-hosts <archivo>` se puede apuntar a
+otro (toma el `known_hosts` de al lado).
 
 Cómo sugiere:
 

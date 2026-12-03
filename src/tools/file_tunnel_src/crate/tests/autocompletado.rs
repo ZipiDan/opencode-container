@@ -105,7 +105,8 @@ fn complete_hosts_no_admite_mas_de_un_archivo() {
 
 /// Corre el script de bash generado con un `file_tunnel` falso en el `PATH` y
 /// devuelve las sugerencias para `palabra`.
-fn sugerencias_de_bash(dir: &Path, palabra: &str, script: &Path) -> Vec<String> {
+/// PATH con el `file_tunnel` falso (que responde `--complete-hosts`) delante.
+fn camino_de(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let falso = dir.join("file_tunnel");
     std::fs::write(
@@ -114,13 +115,21 @@ fn sugerencias_de_bash(dir: &Path, palabra: &str, script: &Path) -> Vec<String> 
     )
     .unwrap();
     std::fs::set_permissions(&falso, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let camino = format!(
+    format!(
         "{}:{}",
         dir.display(),
         std::env::var("PATH").unwrap_or_default()
-    );
+    )
+}
+
+fn sugerencias_de_bash(dir: &Path, palabra: &str, script: &Path) -> Vec<String> {
+    let camino = camino_de(dir);
+    // `COMP_LINE`/`COMP_POINT` son los que usa el script para rearmar la
+    // palabra entera: bash la parte en cada `:` de COMP_WORDBREAKS.
     let codigo = format!(
         r#"source "{script}"
+COMP_LINE='file_tunnel {palabra}'
+COMP_POINT=${{#COMP_LINE}}
 COMP_WORDS=(file_tunnel {palabra})
 COMP_CWORD=1
 _file_tunnel
@@ -181,4 +190,32 @@ fn el_script_de_bash_completa_alias_sueltos_y_con_esquema() {
     assert!(sugerencias_de_bash(dir.path(), "/etc/pa", &script)
         .iter()
         .all(|sugerencia| !sugerencia.ends_with(':')));
+
+    // bash parte la palabra en `:` (COMP_WORDBREAKS): `ssh://we` llega como
+    // `//we` y el script la rearma de la línea.
+    let partida = format!(
+        r#"source "{script}"
+COMP_LINE='file_tunnel ssh://we'
+COMP_POINT=${{#COMP_LINE}}
+COMP_WORDS=(file_tunnel ssh : / /we)
+COMP_CWORD=4
+_file_tunnel
+printf '%s\n' "${{COMPREPLY[@]}}""#,
+        script = script.display()
+    );
+    let salida = Command::new("bash")
+        .arg("-c")
+        .arg(partida)
+        .current_dir(dir.path())
+        .env("PATH", camino_de(dir.path()))
+        .stdin(Stdio::null())
+        .output()
+        .expect("bash no arrancó");
+    let sugeridas: Vec<String> = String::from_utf8(salida.stdout)
+        .unwrap()
+        .lines()
+        .filter(|linea| !linea.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(sugeridas, vec!["ssh://web-prod-hardenizado", "ssh://wekan"]);
 }

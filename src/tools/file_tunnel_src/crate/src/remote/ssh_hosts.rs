@@ -38,9 +38,16 @@ pub fn hosts_desde(ruta: Option<&Path>) -> Vec<String> {
     };
     let base = config.parent().unwrap_or_else(|| Path::new("."));
     let mut hosts = hosts_de(&config, base);
+    let configurados = hosts.len();
     for conocido in hosts_conocidos(&base.join("known_hosts")) {
         agregar_si_falta(&mut hosts, conocido);
     }
+    crate::traza!(
+        "hosts: {} del config + {} de known_hosts = {}",
+        configurados,
+        hosts.len() - configurados,
+        hosts.len()
+    );
     hosts
 }
 
@@ -159,6 +166,7 @@ fn leer_config(ruta: &Path, base: &Path, hosts: &mut Vec<String>, archivos: &mut
         return;
     };
     *archivos += 1;
+    crate::traza!("config: leo {}", ruta.display());
     for linea in texto.lines() {
         let linea = sin_comentario(linea);
         let (clave, resto) = match linea.split_once(char::is_whitespace) {

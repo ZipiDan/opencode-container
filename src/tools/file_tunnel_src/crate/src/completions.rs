@@ -134,6 +134,14 @@ pub fn chequeo() -> String {
         out.push_str(&format!("          no encontré {}\n", rc.display()));
     }
 
+    out.push_str(&format!(
+        "traza:    {}\n",
+        if crate::debug::activo() {
+            "activa"
+        } else {
+            "apagada (FILE_TUNNEL_DEBUG=1 o DEBUG=True)"
+        }
+    ));
     out.push_str(
         "\nDespués de un cambio: abrí una shell nueva y probá `file_tunnel <alias><Tab>`.\n\
          Si sigue sin andar, `type -a file_tunnel` (tiene que ser este binario).\n",

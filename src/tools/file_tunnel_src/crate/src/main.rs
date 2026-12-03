@@ -101,6 +101,10 @@ fn main() {
             print!("{}", file_tunnel_core::completions::script(shell));
             0
         }
+        Action::CompletionsCheck => {
+            print!("{}", file_tunnel_core::completions::chequeo());
+            0
+        }
     };
     std::process::exit(code);
 }

@@ -11,6 +11,12 @@
 //! `Include` (`remote::ssh_hosts`). Las rutas **remotas** no se completan desde
 //! la shell (cada Tab sería un login); para eso está el editor de ruta de la
 //! TUI (`1`/`2`), que completa contra el backend ya conectado.
+//!
+//! `chequeo` (verbo `--completions-check`) dice qué eslabón falta cuando «no
+//! funciona»: qué shell invoca, dónde debería estar cada archivo y si la rc
+//! tiene el `fpath` que zsh necesita.
+
+use std::path::Path;
 
 /// Opciones de la TUI, en el orden del `--help`. Es lo que ofrecen los dos
 /// scripts; si se agrega una bandera, ésta es la lista que hay que tocar.
@@ -52,6 +58,158 @@ impl Shell {
             _ => None,
         }
     }
+}
+
+/// Texto del diagnóstico: qué shell invoca, qué archivos hay y qué falta.
+///
+/// No imprime nada (lo hace `main`): así se puede testear y además sirve para
+/// pegar la salida en un reporte.
+pub fn chequeo() -> String {
+    let mut out = String::new();
+    out.push_str(&format!("file_tunnel {}\n", env!("CARGO_PKG_VERSION")));
+    let shell = shell_que_invoca();
+    out.push_str(&format!("shell:    {}\n", shell.1));
+    if let Ok(ruta) = std::env::current_exe() {
+        out.push_str(&format!("binario:  {}\n", ruta.display()));
+    }
+
+    let hosts = crate::remote::ssh_hosts::hosts_desde(None);
+    let muestra: Vec<&str> = hosts.iter().take(6).map(String::as_str).collect();
+    out.push_str(&format!(
+        "hosts:    {} ({}{})\n",
+        hosts.len(),
+        muestra.join(", "),
+        if hosts.len() > muestra.len() { ", …" } else { "" }
+    ));
+    if hosts.is_empty() {
+        out.push_str(
+            "          el config de ssh está vacío o no se encontró: probá `file_tunnel --complete-hosts`\n",
+        );
+    }
+
+    // bash: bash-completion carga solo lo que está en su directorio de usuario.
+    let bash_ruta = dir_datos().join("bash-completion/completions/file_tunnel");
+    out.push_str(&format!(
+        "bash:     {}  [{}]\n",
+        bash_ruta.display(),
+        si_no(bash_ruta.exists())
+    ));
+    if !bash_ruta.exists() {
+        out.push_str("          falta: ./src/agents_update.sh --install-tools\n");
+    }
+    if !Path::new("/usr/share/bash-completion/bash_completion").exists()
+        && !Path::new("/etc/bash_completion").exists()
+    {
+        out.push_str(
+            "          aviso: bash-completion no parece instalado (apt install bash-completion)\n",
+        );
+    }
+
+    // zsh: el archivo tiene que estar en el fpath *y* compinit tiene que correr
+    // después de agregarlo.
+    let zsh_ruta = dir_zsh().join(".zfunc/_file_tunnel");
+    out.push_str(&format!(
+        "zsh:      {}  [{}]\n",
+        zsh_ruta.display(),
+        si_no(zsh_ruta.exists())
+    ));
+    if !zsh_ruta.exists() {
+        out.push_str("          falta: ./src/agents_update.sh --install-tools\n");
+    }
+    let rc = dir_zsh().join(".zshrc");
+    if let Ok(texto) = std::fs::read_to_string(&rc) {
+        let fpath = texto.lines().any(|linea| linea.contains(".zfunc"));
+        out.push_str(&format!(
+            "          fpath en {}: [{}]\n",
+            rc.display(),
+            if fpath { "ok" } else { "falta" }
+        ));
+        if !fpath {
+            out.push_str(&format!(
+                "          agregá antes de compinit:  fpath=(\"{}\" $fpath)\n",
+                dir_zsh().join(".zfunc").display()
+            ));
+        }
+    } else {
+        out.push_str(&format!("          no encontré {}\n", rc.display()));
+    }
+
+    out.push_str(
+        "\nDespués de un cambio: abrí una shell nueva y probá `file_tunnel <alias><Tab>`.\n\
+         Si sigue sin andar, `type -a file_tunnel` (tiene que ser este binario).\n",
+    );
+    out
+}
+
+fn si_no(esta: bool) -> &'static str {
+    if esta {
+        "ok"
+    } else {
+        "falta"
+    }
+}
+
+/// `$XDG_DATA_HOME` o `~/.local/share`, igual que lo resuelve bash-completion.
+fn dir_datos() -> std::path::PathBuf {
+    dirs().0
+}
+
+/// `$ZDOTDIR` o el home, donde zsh busca su `.zfunc` y su `.zshrc`.
+fn dir_zsh() -> std::path::PathBuf {
+    dirs().1
+}
+
+fn dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let datos = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let zsh = std::env::var_os("ZDOTDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.clone());
+    (datos, zsh)
+}
+
+/// Qué shell invocó el binario: el **padre real** (`/proc/<ppid>/comm`), que es
+/// el dato fiable; `$SHELL` es sólo el login y miente cuando se entra por otro.
+fn shell_que_invoca() -> (ShellInvocante, String) {
+    let candidatos: Vec<String> = padre_del_proceso()
+        .into_iter()
+        .chain(std::env::var("SHELL").ok())
+        .collect();
+    for nombre in &candidatos {
+        let base = nombre.rsplit('/').next().unwrap_or(nombre).to_string();
+        match base.as_str() {
+            "bash" => return (ShellInvocante::Bash, format!("bash (desde {nombre})")),
+            "zsh" => return (ShellInvocante::Zsh, format!("zsh (desde {nombre})")),
+            _ => {}
+        }
+    }
+    let texto = candidatos
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "desconocida".to_string());
+    (ShellInvocante::Otra, texto)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellInvocante {
+    Bash,
+    Zsh,
+    Otra,
+}
+
+/// `comm` del proceso padre, desde `/proc`.
+fn padre_del_proceso() -> Option<String> {
+    // `/proc/<pid>/stat`: `pid (comm) estado ppid …`; el `comm` puede tener
+    // paréntesis, así que se corta por el último `)`.
+    let estado = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let cierre = estado.rfind(')')?;
+    let ppid: u32 = estado.get(cierre + 1..)?.split_whitespace().nth(1)?.parse().ok()?;
+    let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+    Some(comm.trim().to_string())
 }
 
 /// Script listo para `eval`/`source`.
@@ -237,5 +395,14 @@ mod tests {
         assert_eq!(Shell::parse("zsh"), Some(Shell::Zsh));
         assert_eq!(Shell::parse("fish"), None);
         assert_eq!(Shell::parse(""), None);
+    }
+
+    #[test]
+    fn el_chequeo_no_paniquea_y_nombra_los_archivos() {
+        let texto = chequeo();
+        assert!(texto.contains("file_tunnel"), "{texto}");
+        assert!(texto.contains("bash-completion/completions/file_tunnel"), "{texto}");
+        assert!(texto.contains(".zfunc/_file_tunnel"), "{texto}");
+        assert!(texto.contains("hosts:"), "{texto}");
     }
 }

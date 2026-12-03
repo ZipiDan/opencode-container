@@ -382,14 +382,25 @@ y escribir la IP a mano no adopta el config de su alias (así se comporta `ssh`)
 ### Autocompletado de la shell
 
 ```bash
-# lo normal: agents_update.sh --install-tools deja el archivo donde
-# bash-completion lo carga solo (~/.local/share/bash-completion/completions/)
-# y en ~/.zfunc/_file_tunnel para el fpath de zsh.
+# lo normal (instala el binario y los dos archivos de completado):
+./src/agents_update.sh --install-tools
+# si usás zsh, además agrega el bloque a ~/.zshrc (idempotente):
+./src/agents_update.sh --install-tools --completions-rc
 
 # a mano, sin instalar nada:
 eval "$(file_tunnel --completions bash)"      # bash
 source <(file_tunnel --completions zsh)       # zsh, después de compinit
+
+# ¿sigue sin andar? esto dice qué eslabón falta:
+file_tunnel --completions-check
 ```
+
+`--completions-check` informa qué shell invocó el binario (por `/proc`), dónde
+debería estar cada archivo y si la rc tiene el `fpath`; sirve para pegar la
+salida en un reporte. bash carga el archivo solo desde
+`~/.local/share/bash-completion/completions/`; zsh necesita el archivo en el
+`fpath` y que `compdef` esté disponible (por eso el bloque va después de
+`compinit`).
 
 Completa opciones, archivos locales y los **nombres de `ssh`**: los alias del
 config **y** los hosts de `known_hosts` (`file_tunnel --complete-hosts` los

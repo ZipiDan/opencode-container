@@ -93,6 +93,7 @@ FORCE_MODE=false
 SKIP_COMMANDS=false
 SKIP_STYLES=false
 SKIP_SKILLS=false
+COMPLETIONS_RC=false
 INSTALL_TOOLS=false
 TOOLS_DEST=""
 UPDATE_DIRECTORY=false
@@ -144,6 +145,9 @@ Options:
   --no-commands               Skip the commands stage.
   --no-styles                 Skip the styles stage (deploy agents+skills+commands only).
   --no-skills                 Skip the skills stage (deploy agents+styles+commands only).
+  --completions-rc            With --install-tools: also add the (idempotent)
+                              zsh block to ~/.zshrc so the completion loads
+                              without editing anything by hand.
   --install-tools [<dir>]     Install ONLY the tool scripts from the root of
                               src/tools/ (e.g. md2pdf.py) into <dir> and do
                               nothing else. If <dir> is omitted, installs into
@@ -188,6 +192,10 @@ while [[ $# -gt 0 ]]; do
       fi
       UPDATE_DIR_TARGET="$2"
       shift 2
+      ;;
+    --completions-rc)
+      COMPLETIONS_RC=true
+      shift
       ;;
     --install-tools)
       INSTALL_TOOLS=true
@@ -246,21 +254,59 @@ install_completions() {
 
   local bash_dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
   local zsh_dir="${ZDOTDIR:-$HOME}/.zfunc"
-  mkdir -p "$bash_dir" "$zsh_dir" || return 0
+  local algo=0
 
-  if "$bin" --completions bash >"$bash_dir/file_tunnel"; then
+  # Cada destino por separado: si uno no se puede escribir, el otro igual va.
+  if mkdir -p "$bash_dir" 2>/dev/null && "$bin" --completions bash >"$bash_dir/file_tunnel" 2>/dev/null; then
     echo "  [INSTALLED] completado bash -> $bash_dir/file_tunnel"
+    algo=1
+  else
+    echo "  [WARN] no se pudo instalar el completado de bash en $bash_dir" >&2
   fi
-  if "$bin" --completions zsh >"$zsh_dir/_file_tunnel"; then
+  if mkdir -p "$zsh_dir" 2>/dev/null && "$bin" --completions zsh >"$zsh_dir/_file_tunnel" 2>/dev/null; then
     echo "  [INSTALLED] completado zsh  -> $zsh_dir/_file_tunnel"
+    algo=1
+  else
+    echo "  [WARN] no se pudo instalar el completado de zsh en $zsh_dir" >&2
   fi
 
+  [[ "$COMPLETIONS_RC" == "true" ]] && completions_a_la_rc "$zsh_dir"
+
+  (( algo )) || return 0
   echo ""
   echo "Autocompletado de shell:"
   echo "  bash: abrí una shell nueva (bash-completion carga el archivo solo)."
   echo "  zsh:  agregá antes de compinit  ->  fpath=(\"$zsh_dir\" \$fpath)"
-  echo "        o al vuelo, después de compinit  ->  source <(file_tunnel --completions zsh)"
+  echo "        o volvé a correr con --completions-rc para que lo haga solo."
+  echo "  diagnóstico: file_tunnel --completions-check"
   echo ""
+}
+
+# Bloque idempotente en la rc de zsh. Sólo con --completions-rc: tocar la rc sin
+# que lo pidan es demasiado invasivo. Se registra con `compdef` (barato) en vez
+# de volver a correr `compinit`, y no hace nada si compinit no corrió todavía.
+completions_a_la_rc() {
+  local zsh_dir="$1"
+  local rc="${ZDOTDIR:-$HOME}/.zshrc"
+  local marca="# file_tunnel completions (agents_update.sh)"
+  if [[ ! -f "$rc" ]]; then
+    echo "  [SKIP] no existe $rc (¿bash? para bash no hay que tocar nada)"
+    return 0
+  fi
+  if grep -qF "$marca" "$rc"; then
+    echo "  [SKIP] $rc ya tiene el bloque de completados"
+    return 0
+  fi
+  cat >>"$rc" <<EOF
+
+$marca — no editar a mano
+if [[ -r "$zsh_dir/_file_tunnel" ]] && (( \$+functions[compdef] )); then
+  fpath=("$zsh_dir" \$fpath)
+  autoload -Uz _file_tunnel
+  compdef _file_tunnel file_tunnel
+fi
+EOF
+  echo "  [UPDATED] $rc (+ fpath de $zsh_dir y compdef)"
 }
 
 install_tools() {

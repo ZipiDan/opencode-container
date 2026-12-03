@@ -250,6 +250,8 @@ pub enum Action {
     CompleteHosts(Option<PathBuf>),
     /// Script de autocompletado de la shell pedida, por `stdout`.
     Completions(completions::Shell),
+    /// Diagnóstico del autocompletado: shell, archivos y qué falta.
+    CompletionsCheck,
 }
 
 /// Un `serve`/`probe`/`exec` como **primer** argumento es subcomando; un
@@ -268,6 +270,12 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
                 return Err(format!("--complete-hosts: sobra «{}»", args[2]));
             }
             Ok(Action::CompleteHosts(args.get(1).map(PathBuf::from)))
+        }
+        Some("--completions-check") => {
+            if args.len() > 1 {
+                return Err(format!("--completions-check: sobra «{}»", args[1]));
+            }
+            Ok(Action::CompletionsCheck)
         }
         Some("--completions") => {
             let shell = args
@@ -975,7 +983,8 @@ pub fn help_text() -> String {
     out.push_str("AUTOCOMPLETADO:\n");
     out.push_str("  file_tunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
     out.push_str("  file_tunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
-    out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n\n");
+    out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n");
+    out.push_str("  file_tunnel --completions-check  Diagnóstico: shell, archivos y qué falta\n\n");
     out.push_str("OPCIONES:\n");
     out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");

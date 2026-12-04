@@ -484,7 +484,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "file_tunnel"
-version = "1.7.3"
+version = "1.7.4"
 dependencies = [
  "argon2",
  "chacha20poly1305",

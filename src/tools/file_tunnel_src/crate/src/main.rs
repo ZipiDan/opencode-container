@@ -109,6 +109,16 @@ fn main() {
             print!("{}", file_tunnel_core::completions::chequeo());
             0
         }
+        Action::CompletionsInstall { rc } => match file_tunnel_core::completions::instalar(rc) {
+            Ok(informe) => {
+                print!("{informe}");
+                0
+            }
+            Err(error) => {
+                eprintln!("file_tunnel: {error}");
+                2
+            }
+        },
     };
     std::process::exit(code);
 }

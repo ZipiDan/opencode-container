@@ -16,8 +16,6 @@
 //! funciona»: qué shell invoca, dónde debería estar cada archivo y si la rc
 //! tiene el `fpath` que zsh necesita.
 
-use std::path::Path;
-
 /// Opciones de la TUI, en el orden del `--help`. Es lo que ofrecen los dos
 /// scripts; si se agrega una bandera, ésta es la lista que hay que tocar.
 const OPCIONES: [&str; 20] = [
@@ -63,12 +61,13 @@ impl Shell {
 /// Texto del diagnóstico: qué shell invoca, qué archivos hay y qué falta.
 ///
 /// No imprime nada (lo hace `main`): así se puede testear y además sirve para
-/// pegar la salida en un reporte.
+/// pegar la salida en un reporte. Sólo muestra el archivo de la shell que
+/// invoca: el de la otra no está «faltando», no aplica.
 pub fn chequeo() -> String {
     let mut out = String::new();
     out.push_str(&format!("file_tunnel {}\n", env!("CARGO_PKG_VERSION")));
-    let shell = shell_que_invoca();
-    out.push_str(&format!("shell:    {}\n", shell.1));
+    let (shell, detalle) = shell_que_invoca();
+    out.push_str(&format!("shell:    {detalle}\n"));
     if let Ok(ruta) = std::env::current_exe() {
         out.push_str(&format!("binario:  {}\n", ruta.display()));
     }
@@ -86,67 +85,168 @@ pub fn chequeo() -> String {
             "          el config de ssh está vacío o no se encontró: probá `file_tunnel --complete-hosts`\n",
         );
     }
+    out.push('\n');
 
-    // bash: bash-completion carga solo lo que está en su directorio de usuario.
-    let bash_ruta = dir_datos().join("bash-completion/completions/file_tunnel");
-    out.push_str(&format!(
-        "bash:     {}  [{}]\n",
-        bash_ruta.display(),
-        si_no(bash_ruta.exists())
-    ));
-    if !bash_ruta.exists() {
-        out.push_str("          falta: ./src/agents_update.sh --install-tools\n");
-    }
-    if !Path::new("/usr/share/bash-completion/bash_completion").exists()
-        && !Path::new("/etc/bash_completion").exists()
-    {
-        out.push_str(
-            "          aviso: bash-completion no parece instalado (apt install bash-completion)\n",
-        );
-    }
-
-    // zsh: el archivo tiene que estar en el fpath *y* compinit tiene que correr
-    // después de agregarlo.
-    let zsh_ruta = dir_zsh().join(".zfunc/_file_tunnel");
-    out.push_str(&format!(
-        "zsh:      {}  [{}]\n",
-        zsh_ruta.display(),
-        si_no(zsh_ruta.exists())
-    ));
-    if !zsh_ruta.exists() {
-        out.push_str("          falta: ./src/agents_update.sh --install-tools\n");
-    }
-    let rc = dir_zsh().join(".zshrc");
-    if let Ok(texto) = std::fs::read_to_string(&rc) {
-        let fpath = texto.lines().any(|linea| linea.contains(".zfunc"));
-        out.push_str(&format!(
-            "          fpath en {}: [{}]\n",
-            rc.display(),
-            if fpath { "ok" } else { "falta" }
-        ));
-        if !fpath {
+    match &shell {
+        ShellInvocante::Bash => {
+            let ruta = ruta_bash();
             out.push_str(&format!(
-                "          agregá antes de compinit:  fpath=(\"{}\" $fpath)\n",
-                dir_zsh().join(".zfunc").display()
+                "completado de bash: {}  [{}]\n",
+                ruta.display(),
+                si_no(ruta.exists())
+            ));
+            if bash_completion() {
+                out.push_str("bash-completion:    instalado (lo carga solo)\n");
+            } else {
+                out.push_str(
+                    "bash-completion:    NO instalado (apt install bash-completion)\n",
+                );
+            }
+        }
+        ShellInvocante::Zsh => {
+            let ruta = ruta_zsh();
+            out.push_str(&format!(
+                "completado de zsh:  {}  [{}]\n",
+                ruta.display(),
+                si_no(ruta.exists())
+            ));
+            let rc = dir_zsh().join(".zshrc");
+            let fpath = std::fs::read_to_string(&rc)
+                .map(|texto| texto.lines().any(|linea| linea.contains(".zfunc")))
+                .unwrap_or(false);
+            out.push_str(&format!(
+                "fpath en {}: [{}]\n",
+                rc.display(),
+                if fpath { "ok" } else { "falta" }
             ));
         }
-    } else {
-        out.push_str(&format!("          no encontré {}\n", rc.display()));
+        // Sin shell reconocible (cargo, un wrapper, sudo) se muestran los dos
+        // caminos: no hay forma de saber cuál va a usar el operador.
+        ShellInvocante::Otra(nombre) => {
+            out.push_str(&format!(
+                "shell:              {nombre} (no reconocida; se muestran los dos caminos)\n"
+            ));
+            for (etiqueta, ruta) in [("bash", ruta_bash()), ("zsh ", ruta_zsh())] {
+                out.push_str(&format!(
+                    "completado {etiqueta}: {}  [{}]\n",
+                    ruta.display(),
+                    si_no(ruta.exists())
+                ));
+            }
+        }
     }
 
+    // Lo importante: decir *por qué* el Tab no hace nada y qué correr.
+    let falta = match &shell {
+        ShellInvocante::Bash => !ruta_bash().exists(),
+        ShellInvocante::Zsh => !ruta_zsh().exists(),
+        ShellInvocante::Otra(_) => !ruta_bash().exists() || !ruta_zsh().exists(),
+    };
+    out.push('\n');
+    if falta {
+        out.push_str(
+            "Sin ese archivo Tab no llama a file_tunnel, así que tampoco hay traza.\n\
+             Instalalo con:\n\
+             \n    file_tunnel --completions-install\n\
+             \n  y abrí una shell nueva (o `exec bash` / `exec zsh`).\n",
+        );
+    } else {
+        out.push_str(
+            "El archivo está. Si Tab sigue sin sugerir, mirá la traza:\n\
+             \n    DEBUG=True file_tunnel <alias>\n",
+        );
+    }
     out.push_str(&format!(
-        "traza:    {}\n",
+        "\ntraza:    {}\n",
         if crate::debug::activo() {
             "activa"
         } else {
             "apagada (FILE_TUNNEL_DEBUG=1 o DEBUG=True)"
         }
     ));
-    out.push_str(
-        "\nDespués de un cambio: abrí una shell nueva y probá `file_tunnel <alias><Tab>`.\n\
-         Si sigue sin andar, `type -a file_tunnel` (tiene que ser este binario).\n",
-    );
     out
+}
+
+/// Instala los scripts donde cada shell los busca y devuelve el reporte.
+///
+/// `con_rc` agrega a `~/.zshrc` el bloque idempotente (fpath + `compdef`): es lo
+/// único que zsh no puede descubrir solo. Para bash no hace falta tocar nada:
+/// bash-completion carga el archivo del directorio de usuario.
+pub fn instalar(con_rc: bool) -> Result<String, String> {
+    let mut out = String::new();
+    let bash = ruta_bash();
+    let zsh = ruta_zsh();
+
+    match escribir(&bash) {
+        Ok(()) => out.push_str(&format!("[ok]     {}\n", bash.display())),
+        Err(error) => out.push_str(&format!("[error]  {}: {error}\n", bash.display())),
+    }
+    match escribir(&zsh) {
+        Ok(()) => out.push_str(&format!("[ok]     {}\n", zsh.display())),
+        Err(error) => out.push_str(&format!("[error]  {}: {error}\n", zsh.display())),
+    }
+
+    if con_rc {
+        let rc = dir_zsh().join(".zshrc");
+        match agregar_bloque_rc(&rc, &dir_zsh().join(".zfunc")) {
+            Ok(true) => out.push_str(&format!("[ok]     {}\n", rc.display())),
+            Ok(false) => out.push_str(&format!(
+                "[skip]   {} (ya tenía el bloque, o no existe: con bash no hace falta)\n",
+                rc.display()
+            )),
+            Err(error) => out.push_str(&format!("[error]  {}: {error}\n", rc.display())),
+        }
+    }
+
+    if !bash_completion() {
+        out.push_str(
+            "aviso: bash-completion no está instalado; sin él, bash no carga el archivo.\n",
+        );
+    }
+    out.push_str("\nabrí una shell nueva (o `exec bash` / `exec zsh`) y probá file_tunnel <alias><Tab>.\n");
+    out.push_str("diagnóstico: file_tunnel --completions-check\n");
+    Ok(out)
+}
+
+fn escribir(ruta: &std::path::Path) -> Result<(), String> {
+    if let Some(dir) = ruta.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let shell = if ruta.to_string_lossy().contains("bash-completion") {
+        Shell::Bash
+    } else {
+        Shell::Zsh
+    };
+    std::fs::write(ruta, script(shell)).map_err(|error| error.to_string())
+}
+
+/// `~/.zshrc` idempotente: la marca evita duplicar el bloque en cada corrida.
+fn agregar_bloque_rc(rc: &std::path::Path, zfunc: &std::path::Path) -> Result<bool, String> {
+    let marca = "# file_tunnel completions (agents_update.sh)";
+    let actual = match std::fs::read_to_string(rc) {
+        Ok(texto) => texto,
+        // Sin rc no hay dónde escribirlo: no es error, es que no aplica.
+        Err(_) => return Ok(false),
+    };
+    if actual.contains(marca) {
+        return Ok(false);
+    }
+    let bloque = format!(
+        "\n{marca} — no editar a mano\n\
+         if [[ -r \"{dir}/_file_tunnel\" ]] && (( $+functions[compdef] )); then\n  \
+         fpath=(\"{dir}\" $fpath)\n  \
+         autoload -Uz _file_tunnel\n  \
+         compdef _file_tunnel file_tunnel\n\
+         fi\n",
+        dir = zfunc.display()
+    );
+    let mut nuevo = actual;
+    if !nuevo.ends_with('\n') {
+        nuevo.push('\n');
+    }
+    nuevo.push_str(&bloque);
+    std::fs::write(rc, nuevo).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 fn si_no(esta: bool) -> &'static str {
@@ -165,6 +265,23 @@ fn dir_datos() -> std::path::PathBuf {
 /// `$ZDOTDIR` o el home, donde zsh busca su `.zfunc` y su `.zshrc`.
 fn dir_zsh() -> std::path::PathBuf {
     dirs().1
+}
+
+/// Dónde deja bash-completion el archivo (lo carga solo, sin tocar la rc).
+fn ruta_bash() -> std::path::PathBuf {
+    dir_datos().join("bash-completion/completions/file_tunnel")
+}
+
+/// Dónde lo busca zsh cuando el `fpath` lo incluye.
+fn ruta_zsh() -> std::path::PathBuf {
+    dir_zsh().join(".zfunc/_file_tunnel")
+}
+
+/// ¿Está bash-completion? Sin él, bash no auto-carga el directorio de usuario.
+fn bash_completion() -> bool {
+    ["/usr/share/bash-completion/bash_completion", "/etc/bash_completion"]
+        .iter()
+        .any(|ruta| std::path::Path::new(ruta).exists())
 }
 
 fn dirs() -> (std::path::PathBuf, std::path::PathBuf) {
@@ -199,14 +316,14 @@ fn shell_que_invoca() -> (ShellInvocante, String) {
         .first()
         .cloned()
         .unwrap_or_else(|| "desconocida".to_string());
-    (ShellInvocante::Otra, texto)
+    (ShellInvocante::Otra(texto.clone()), texto)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ShellInvocante {
     Bash,
     Zsh,
-    Otra,
+    Otra(String),
 }
 
 /// `comm` del proceso padre, desde `/proc`.

@@ -251,35 +251,10 @@ install_completions() {
   [[ -x "$bin" ]] || return 0
   # Un binario de otra arquitectura no corre: se saltea sin ruido.
   "$bin" --completions bash >/dev/null 2>&1 || return 0
-
-  local bash_dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
-  local zsh_dir="${ZDOTDIR:-$HOME}/.zfunc"
-  local algo=0
-
-  # Cada destino por separado: si uno no se puede escribir, el otro igual va.
-  if mkdir -p "$bash_dir" 2>/dev/null && "$bin" --completions bash >"$bash_dir/file_tunnel" 2>/dev/null; then
-    echo "  [INSTALLED] completado bash -> $bash_dir/file_tunnel"
-    algo=1
-  else
-    echo "  [WARN] no se pudo instalar el completado de bash en $bash_dir" >&2
-  fi
-  if mkdir -p "$zsh_dir" 2>/dev/null && "$bin" --completions zsh >"$zsh_dir/_file_tunnel" 2>/dev/null; then
-    echo "  [INSTALLED] completado zsh  -> $zsh_dir/_file_tunnel"
-    algo=1
-  else
-    echo "  [WARN] no se pudo instalar el completado de zsh en $zsh_dir" >&2
-  fi
-
-  [[ "$COMPLETIONS_RC" == "true" ]] && completions_a_la_rc "$zsh_dir"
-
-  (( algo )) || return 0
-  echo ""
-  echo "Autocompletado de shell:"
-  echo "  bash: abrí una shell nueva (bash-completion carga el archivo solo)."
-  echo "  zsh:  agregá antes de compinit  ->  fpath=(\"$zsh_dir\" \$fpath)"
-  echo "        o volvé a correr con --completions-rc para que lo haga solo."
-  echo "  diagnóstico: file_tunnel --completions-check"
-  echo ""
+  # La instalación la hace el propio binario: una sola implementación.
+  local opciones=()
+  [[ "$COMPLETIONS_RC" == "true" ]] && opciones=(--rc)
+  "$bin" --completions-install "${opciones[@]}"
 }
 
 # Bloque idempotente en la rc de zsh. Sólo con --completions-rc: tocar la rc sin

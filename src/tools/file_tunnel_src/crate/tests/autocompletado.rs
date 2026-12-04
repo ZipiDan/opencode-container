@@ -18,6 +18,9 @@ fn correr(args: &[&str], home: &Path) -> std::process::Output {
         .args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        // Aislado también en datos y zsh: los paths del completado salen de acá.
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("ZDOTDIR", home)
         .stdin(Stdio::null())
         .output()
         .expect("no se pudo ejecutar el binario")
@@ -94,6 +97,58 @@ fn sin_archivo_lee_el_config_efectivo_y_no_falla() {
     assert_eq!(salida.status.code(), Some(0));
     let hosts = String::from_utf8(salida.stdout).unwrap();
     assert!(hosts.lines().all(|linea| !linea.is_empty()), "{hosts:?}");
+}
+
+#[test]
+fn el_verbo_de_instalacion_escribe_los_dos_archivos_y_es_idempotente() {
+    let home = tempfile::tempdir().unwrap();
+    let salida = correr(&["--completions-install"], home.path());
+    assert_eq!(salida.status.code(), Some(0));
+    let informe = String::from_utf8(salida.stdout).unwrap();
+    assert!(informe.contains("[ok]"), "{informe}");
+
+    let datos = home.path().join(".local/share/bash-completion/completions/file_tunnel");
+    let zsh = home.path().join(".zfunc/_file_tunnel");
+    let bash_texto = std::fs::read_to_string(&datos).expect("falta el de bash");
+    assert!(bash_texto.contains("complete -F _file_tunnel"), "{bash_texto}");
+    let zsh_texto = std::fs::read_to_string(&zsh).expect("falta el de zsh");
+    assert!(zsh_texto.starts_with("#compdef file_tunnel"), "{zsh_texto}");
+
+    // Segunda corrida: mismos archivos, sin romper nada.
+    let otra = correr(&["--completions-install"], home.path());
+    assert_eq!(otra.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&datos).unwrap(), bash_texto);
+}
+
+#[test]
+fn con_rc_agrega_el_bloque_una_sola_vez() {
+    let home = tempfile::tempdir().unwrap();
+    let rc = home.path().join(".zshrc");
+    std::fs::write(&rc, "# mi rc\n").unwrap();
+
+    let salida = correr(&["--completions-install", "--rc"], home.path());
+    assert_eq!(salida.status.code(), Some(0));
+    let texto = std::fs::read_to_string(&rc).unwrap();
+    assert!(texto.contains("file_tunnel completions"), "{texto}");
+    assert!(texto.contains(".zfunc"), "{texto}");
+    assert!(texto.contains("compdef _file_tunnel file_tunnel"), "{texto}");
+    assert_eq!(texto.matches("file_tunnel completions").count(), 1, "{texto}");
+
+    // Otra corrida no duplica el bloque.
+    let otra = correr(&["--completions-install", "--rc"], home.path());
+    assert_eq!(otra.status.code(), Some(0));
+    let texto = std::fs::read_to_string(&rc).unwrap();
+    assert_eq!(texto.matches("file_tunnel completions").count(), 1, "{texto}");
+    assert!(String::from_utf8(otra.stdout).unwrap().contains("[skip]"));
+}
+
+#[test]
+fn una_opcion_desconocida_del_verbo_de_instalacion_es_error() {
+    let home = tempfile::tempdir().unwrap();
+    let salida = correr(&["--completions-install", "--todo"], home.path());
+    assert_eq!(salida.status.code(), Some(2));
+    let error = String::from_utf8(salida.stderr).unwrap();
+    assert!(error.contains("--rc"), "{error}");
 }
 
 #[test]

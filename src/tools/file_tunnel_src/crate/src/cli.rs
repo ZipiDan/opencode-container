@@ -252,6 +252,8 @@ pub enum Action {
     Completions(completions::Shell),
     /// Diagnóstico del autocompletado: shell, archivos y qué falta.
     CompletionsCheck,
+    /// Instala los scripts de completado donde cada shell los busca.
+    CompletionsInstall { rc: bool },
 }
 
 /// Un `serve`/`probe`/`exec` como **primer** argumento es subcomando; un
@@ -270,6 +272,22 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
                 return Err(format!("--complete-hosts: sobra «{}»", args[2]));
             }
             Ok(Action::CompleteHosts(args.get(1).map(PathBuf::from)))
+        }
+        Some("--completions-install") => {
+            let rc = match args.get(1) {
+                None => false,
+                // `--rc` suma el bloque a ~/.zshrc (idempotente).
+                Some(opcion) if opcion == "--rc" => true,
+                Some(otra) => {
+                    return Err(format!(
+                        "--completions-install: opción desconocida «{otra}» (usá --rc)"
+                    ))
+                }
+            };
+            if args.len() > 2 {
+                return Err(format!("--completions-install: sobra «{}»", args[2]));
+            }
+            Ok(Action::CompletionsInstall { rc })
         }
         Some("--completions-check") => {
             if args.len() > 1 {
@@ -989,6 +1007,7 @@ pub fn help_text() -> String {
     out.push_str("  file_tunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
     out.push_str("  file_tunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
     out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n");
+    out.push_str("  file_tunnel --completions-install [--rc]  Instala el completado\n");
     out.push_str("  file_tunnel --completions-check  Diagnóstico: shell, archivos y qué falta\n\n");
     out.push_str("DIAGNÓSTICO:\n");
     out.push_str("  FILE_TUNNEL_DEBUG=1 (o DEBUG=True) escribe una traza en stderr:\n");

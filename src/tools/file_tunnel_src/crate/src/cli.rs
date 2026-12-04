@@ -1012,7 +1012,10 @@ pub fn help_text() -> String {
     out.push_str("DIAGNÓSTICO:\n");
     out.push_str("  FILE_TUNNEL_DEBUG=1 (o DEBUG=True) escribe una traza en stderr:\n");
     out.push_str("  ssh -G, resolución de cada zona, transporte elegido y por qué falló.\n");
-    out.push_str("  Nunca imprime claves ni contraseñas.\n\n");
+    out.push_str("  Nunca imprime claves ni contraseñas.\n");
+    out.push_str("  Al abrir la TUI, si falta el completado de bash se instala solo\n");
+    out.push_str("  (avisa la ruta y pide reiniciar la terminal); para zsh se indica\n");
+    out.push_str("  el comando sin tocar la rc. FILE_TUNNEL_NO_COMPLETION=1 lo apaga.\n\n");
     out.push_str("OPCIONES:\n");
     out.push_str("  --verify          Verifica SHA-256 después de copiar o mover\n");
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");

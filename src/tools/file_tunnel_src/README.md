@@ -397,7 +397,13 @@ file_tunnel --completions-check
 
 `--completions-check` informa qué shell invocó el binario (por `/proc`), dónde
 debería estar cada archivo y si la rc tiene el `fpath`; sirve para pegar la
-salida en un reporte. bash carga el archivo solo desde
+salida en un reporte.
+
+**Auto-reparación**: al abrir la TUI, si la shell que invoca es **bash** y falta
+su archivo, `file_tunnel` lo escribe, avisa la ruta y pide **cerrar y abrir la
+terminal**. Con **zsh** no toca nada (haría falta editar `.zshrc`): imprime el
+comando que lo activa. Nunca lo hace en `serve`/`probe`/`exec`, ni con `stdout`
+redirigido (scripts, cron, `--dump-ui`), ni con `FILE_TUNNEL_NO_COMPLETION=1`. bash carga el archivo solo desde
 `~/.local/share/bash-completion/completions/`; zsh necesita el archivo en el
 `fpath` y que `compdef` esté disponible (por eso el bloque va después de
 `compinit`).

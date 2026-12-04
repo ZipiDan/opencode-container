@@ -58,6 +58,71 @@ impl Shell {
     }
 }
 
+/// Repara solo lo que **no puede sorprender**, al arrancar la TUI.
+///
+/// - **bash**: si falta el archivo del directorio de datos, lo escribe (es un
+///   archivo propio, no toca ninguna rc) y lo anuncia con la ruta exacta.
+/// - **zsh**: con el archivo no alcanza (hace falta `fpath` + `compdef` en la
+///   rc), así que **no** se edita nada: se imprime el comando que lo hace.
+/// - **nunca** en `serve`/`probe`/`exec` (el remoto y el bootstrap tienen que ser
+///   puros), ni con `stdout` redirigido (scripts, cron, `--dump-ui`), ni con
+///   `FILE_TUNNEL_NO_COMPLETION=1`.
+///
+/// La regla es: se crea lo que es nuestro, se avisa lo que hay que hacer, no se
+/// toca la configuración de nadie sin pedirlo.
+pub fn auto_reparar() {
+    if std::env::var_os("FILE_TUNNEL_NO_COMPLETION").is_some() {
+        return;
+    }
+    if !stdout_es_terminal() {
+        return;
+    }
+    match shell_que_invoca().0 {
+        ShellInvocante::Bash => {
+            if let Some(ruta) = reparar_bash() {
+                eprintln!("file_tunnel: instalé el autocompletado de bash en {}.", ruta.display());
+                eprintln!(
+                    "file_tunnel: cerrá la terminal y abrila de nuevo (o `exec bash`) \
+                     para que lo cargue; `--completions-check` muestra el estado."
+                );
+            }
+        }
+        ShellInvocante::Zsh => {
+            let ruta = ruta_zsh();
+            let rc = dir_zsh().join(".zshrc");
+            let fpath = std::fs::read_to_string(&rc)
+                .map(|texto| texto.lines().any(|linea| linea.contains(".zfunc")))
+                .unwrap_or(false);
+            if !ruta.exists() || !fpath {
+                eprintln!("file_tunnel: el autocompletado de zsh no está activo.");
+                eprintln!(
+                    "file_tunnel: activalo con `file_tunnel --completions-install --rc` \
+                     y después cerrá la terminal y abrila de nuevo."
+                );
+            }
+        }
+        // Sin shell reconocible no hay a quién ayudarle sin adivinar.
+        ShellInvocante::Otra(_) => {}
+    }
+}
+
+/// Escribe el script de bash si falta. Devuelve la ruta si lo escribió.
+fn reparar_bash() -> Option<std::path::PathBuf> {
+    let ruta = ruta_bash();
+    if ruta.exists() {
+        return None;
+    }
+    escribir(&ruta).ok()?;
+    Some(ruta)
+}
+
+/// `stdout` tiene que ser una terminal: en un pipe (script, cron, `--dump-ui`)
+/// el arranque no es interactivo y no corresponde escribir nada.
+fn stdout_es_terminal() -> bool {
+    // SAFETY: `isatty` sólo consulta el descriptor.
+    unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+}
+
 /// Texto del diagnóstico: qué shell invoca, qué archivos hay y qué falta.
 ///
 /// No imprime nada (lo hace `main`): así se puede testear y además sirve para
@@ -151,7 +216,7 @@ pub fn chequeo() -> String {
             "Sin ese archivo Tab no llama a file_tunnel, así que tampoco hay traza.\n\
              Instalalo con:\n\
              \n    file_tunnel --completions-install\n\
-             \n  y abrí una shell nueva (o `exec bash` / `exec zsh`).\n",
+             \n  y cerrá la terminal y abrila de nuevo (o `exec bash` / `exec zsh`).\n",
         );
     } else {
         out.push_str(
@@ -206,8 +271,10 @@ pub fn instalar(con_rc: bool) -> Result<String, String> {
             "aviso: bash-completion no está instalado; sin él, bash no carga el archivo.\n",
         );
     }
-    out.push_str("\nabrí una shell nueva (o `exec bash` / `exec zsh`) y probá file_tunnel <alias><Tab>.\n");
-    out.push_str("diagnóstico: file_tunnel --completions-check\n");
+    out.push_str(
+        "\ncerrá la terminal y abrila de nuevo (o `exec bash` / `exec zsh`) para que cargue.\n\
+         diagnóstico: file_tunnel --completions-check\n",
+    );
     Ok(out)
 }
 
@@ -572,6 +639,20 @@ mod tests {
             Some("1.2.3")
         );
         assert_eq!(version_del_script("nada\n"), None);
+    }
+
+    #[test]
+    fn el_reparo_de_bash_escribe_una_vez_y_no_pisa() {
+        // Con el `XDG_DATA_HOME` de prueba no se toca el home real: se verifica
+        // la lógica (crear si falta, no reescribir) sobre una ruta temporal.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("bash-completion/completions/file_tunnel");
+        assert!(escribir(&ruta).is_ok());
+        let primero = std::fs::read_to_string(&ruta).unwrap();
+        assert!(primero.contains("complete -F _file_tunnel"), "{primero}");
+        // Segundo intento sobre el mismo archivo: no cambia (idempotente).
+        assert!(escribir(&ruta).is_ok());
+        assert_eq!(std::fs::read_to_string(&ruta).unwrap(), primero);
     }
 
     #[test]

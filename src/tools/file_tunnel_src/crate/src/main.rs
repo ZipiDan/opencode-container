@@ -299,6 +299,9 @@ fn start_tui(run: cli::RunConfig) -> i32 {
     for aviso in &run.warnings {
         eprintln!("file_tunnel: aviso: {aviso}");
     }
+    // Si el completado de bash no está instalado, se crea (un archivo nuestro) y
+    // se avisa; para zsh sólo se indica el comando, sin tocar la rc.
+    file_tunnel_core::completions::auto_reparar();
     // Lo que el config de `ssh` dice de cada destino se consulta **una vez**,
     // antes de conectar: el alias no dice a dónde va ni con qué usuario.
     let mut zones = run.zones;

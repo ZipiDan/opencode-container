@@ -317,8 +317,12 @@ paso— y viaja en `src/tools/`.
   --install-tools` deja los dos scripts instalados (bash-completion y
   `~/.zfunc`) y con `--completions-rc` agrega a `~/.zshrc` un bloque idempotente
   (fpath + `compdef`, después de compinit) para no depender de un `eval` a mano;
-  `--completions-check` diagnostica qué falta (shell por `/proc`, archivos y
-  rc). Completa opciones, archivos
+  `--completions-check` diagnostica qué falta (shell por `/proc`, archivos,
+  rc y si el script quedó de una versión vieja). Al abrir la TUI,
+  `completions::auto_reparar` escribe el archivo de bash si falta (avisa la ruta
+  y pide reiniciar la terminal); con zsh sólo imprime el comando, sin editar la
+  rc. Se apaga con `FILE_TUNNEL_NO_COMPLETION=1` y nunca corre en
+  `serve`/`probe`/`exec` ni con stdout redirigido. Completa opciones, archivos
   locales y alias: el host suelto se ofrece como `host:` (sin `:` el parser lo
   leería como ruta local) y después de `ssh://`/`file-tunnel://` se conserva el
   esquema (y el `usuario@`). Las rutas remotas no (cada `Tab` sería un login:

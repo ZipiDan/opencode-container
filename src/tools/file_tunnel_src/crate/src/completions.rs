@@ -95,6 +95,7 @@ pub fn chequeo() -> String {
                 ruta.display(),
                 si_no(ruta.exists())
             ));
+            aviso_version(&mut out, &ruta);
             if bash_completion() {
                 out.push_str("bash-completion:    instalado (lo carga solo)\n");
             } else {
@@ -110,6 +111,7 @@ pub fn chequeo() -> String {
                 ruta.display(),
                 si_no(ruta.exists())
             ));
+            aviso_version(&mut out, &ruta);
             let rc = dir_zsh().join(".zshrc");
             let fpath = std::fs::read_to_string(&rc)
                 .map(|texto| texto.lines().any(|linea| linea.contains(".zfunc")))
@@ -132,6 +134,7 @@ pub fn chequeo() -> String {
                     ruta.display(),
                     si_no(ruta.exists())
                 ));
+                aviso_version(&mut out, &ruta);
             }
         }
     }
@@ -249,6 +252,32 @@ fn agregar_bloque_rc(rc: &std::path::Path, zfunc: &std::path::Path) -> Result<bo
     Ok(true)
 }
 
+/// El script es un artefacto **generado** por este binario: si el binario se
+/// actualizó (git pull, `--install-tools`) el archivo queda viejo y las opciones
+/// nuevas no se completan. Se compara la versión que el script lleva en su
+/// encabezado.
+fn aviso_version(out: &mut String, ruta: &std::path::Path) {
+    let Ok(texto) = std::fs::read_to_string(ruta) else {
+        return;
+    };
+    let instalada = version_del_script(&texto);
+    let binario = env!("CARGO_PKG_VERSION");
+    if instalada.as_deref() != Some(binario) {
+        out.push_str(&format!(
+            "                    script de {}, binario {binario}: corré `file_tunnel --completions-install`\n",
+            instalada.unwrap_or_else(|| "una versión anterior".to_string())
+        ));
+    }
+}
+
+/// `# file_tunnel 1.7.5 — …` → `1.7.5`.
+fn version_del_script(texto: &str) -> Option<String> {
+    let linea = texto
+        .lines()
+        .find(|linea| linea.starts_with("# file_tunnel "))?;
+    Some(linea.split_whitespace().nth(2)?.to_string())
+}
+
 fn si_no(esta: bool) -> &'static str {
     if esta {
         "ok"
@@ -351,7 +380,7 @@ fn opciones() -> String {
 
 fn bash() -> String {
     format!(
-        r#"# file_tunnel — autocompletado para bash
+        r#"# file_tunnel {version} — autocompletado para bash
 # Uso: eval "$(file_tunnel --completions bash)"
 # (o el archivo que deja `agents_update.sh --install-tools` en
 #  ~/.local/share/bash-completion/completions/file_tunnel, que bash-completion
@@ -428,14 +457,15 @@ _file_tunnel() {{
 
 complete -F _file_tunnel file_tunnel
 "#,
-        opciones = opciones()
+        opciones = opciones(),
+        version = env!("CARGO_PKG_VERSION")
     )
 }
 
 fn zsh() -> String {
     format!(
         r#"#compdef file_tunnel
-# file_tunnel — autocompletado para zsh
+# file_tunnel {version} — autocompletado para zsh
 # Uso como archivo del fpath (lo que instala `agents_update.sh --install-tools`
 # en ~/.zfunc/_file_tunnel, con `fpath=(~/.zfunc $fpath)` antes de `compinit`)
 # o al vuelo: source <(file_tunnel --completions zsh)
@@ -491,7 +521,8 @@ elif (( $+functions[compdef] )); then
     compdef _file_tunnel file_tunnel
 fi
 "#,
-        opciones = opciones()
+        opciones = opciones(),
+        version = env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -520,6 +551,27 @@ mod tests {
         assert_eq!(Shell::parse("zsh"), Some(Shell::Zsh));
         assert_eq!(Shell::parse("fish"), None);
         assert_eq!(Shell::parse(""), None);
+    }
+
+    #[test]
+    fn el_script_lleva_la_version_en_el_encabezado() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(script(Shell::Bash).starts_with(&format!("# file_tunnel {version} ")));
+        assert!(script(Shell::Zsh).starts_with("#compdef file_tunnel\n"));
+        assert!(script(Shell::Zsh).contains(&format!("# file_tunnel {version} ")));
+        assert_eq!(
+            version_del_script(&script(Shell::Bash)).as_deref(),
+            Some(version)
+        );
+    }
+
+    #[test]
+    fn una_version_vieja_se_lee_del_encabezado() {
+        assert_eq!(
+            version_del_script("# file_tunnel 1.2.3 — x\n").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(version_del_script("nada\n"), None);
     }
 
     #[test]

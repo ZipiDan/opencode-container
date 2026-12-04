@@ -143,6 +143,24 @@ fn con_rc_agrega_el_bloque_una_sola_vez() {
 }
 
 #[test]
+fn el_chequeo_avisa_cuando_el_script_instalado_quedo_viejo() {
+    let home = tempfile::tempdir().unwrap();
+    // Un script de una versión anterior, en el lugar que bash mira.
+    let datos = home.path().join(".local/share/bash-completion");
+    std::fs::create_dir_all(datos.join("completions")).unwrap();
+    std::fs::write(
+        datos.join("completions/file_tunnel"),
+        "# file_tunnel 0.9.0 — autocompletado para bash\ncomplete -F _x file_tunnel\n",
+    )
+    .unwrap();
+    let salida = correr(&["--completions-check"], home.path());
+    assert_eq!(salida.status.code(), Some(0));
+    let texto = String::from_utf8(salida.stdout).unwrap();
+    assert!(texto.contains("script de 0.9.0"), "{texto}");
+    assert!(texto.contains("--completions-install"), "{texto}");
+}
+
+#[test]
 fn una_opcion_desconocida_del_verbo_de_instalacion_es_error() {
     let home = tempfile::tempdir().unwrap();
     let salida = correr(&["--completions-install", "--todo"], home.path());

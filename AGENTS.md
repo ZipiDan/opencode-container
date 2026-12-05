@@ -522,17 +522,43 @@ paso— y viaja en `src/tools/`.
   configurable (6 por defecto) y nombre y
   Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en
   un hilo aparte con progreso, cancela con Esc y escribe con temporal `O_EXCL` +
-  rename. El temporal lo borra un `TempFile` (Drop de `archive/mod.rs`) si la
-  operación falla, se cancela o el hilo revienta; no hay GC de `.ftpart` de
-  compresión, así que sólo quedan huérfanos si el proceso muere sin limpiar
-  (`kill -9`). Por eso al salir con una tarea en curso (`y` del diálogo) la app
-  cancela y espera hasta `QUIT_GRACE` (5 s) a que el worker cierre. Usa las
-  crates `zstd` y `flate2` directas; no toca el módulo de
-  compresión de tramas de `tunnel_core`.
+  rename. El origen se lee **en streaming** (`archive/source.rs` abstrae el árbol
+  local/remoto): un origen de un endpoint se empaqueta a medida que llega por el
+  enlace, **sin** descargarlo antes a un temporal local, así que el disco no paga
+  dos veces su tamaño. El total de bytes y archivos sale de recorrer el árbol
+  (un `list` por carpeta en remoto) antes de leer: la barra arranca con el
+  denominador puesto. Un destino remoto también se escribe en streaming, sobre
+  su propio `.ftpart` (`RemotePart` lo borra si algo falla), salvo `.zip`, que
+  necesita `Seek` en la salida y por eso se arma en un temporal local y se sube.
+  Lo remoto→remoto del **mismo endpoint** no pasa por acá: el servidor empaqueta
+  en su FS (`Capability::Compress`). El temporal local lo borra un `TempFile`
+  (Drop de `archive/mod.rs`) si la operación falla, se cancela o el hilo
+  revienta; no hay GC de `.ftpart` de compresión, así que sólo quedan huérfanos
+  si el proceso muere sin limpiar (`kill -9`). Por eso al salir con una tarea en
+  curso (`y` del diálogo) la app cancela y espera hasta `QUIT_GRACE` (5 s) a que
+  el worker cierre. Usa las crates `zstd` y `flate2` directas; no toca el módulo
+  de compresión de tramas de `tunnel_core`.
 - **Descompresión `Ctrl-D`**: `.tar.zst`/`.tar.gz`/`.tgz` extraen el contenido y
   `.gz`/`.zst` descomprimen a un archivo único; diálogo de zona, sin sobrescribir
   (omite lo existente e informa), rechazo de rutas con `..`/absolutas y progreso
   en segundo plano.
+- **Bóveda en la TUI (`v`)**: `vault/vista.rs` es la máquina de estados (sin E/S)
+  y `ui/boveda.rs` el dibujo. Pantallas: selector de `*.db` (magic `FTV1`) con
+  `vault.db` primero, confirmación de creación, maestra (3 intentos; al crear y
+  al cambiar se pide dos veces), lista (filtro `s` por id/servidor/descripción
+  con el mismo `format::coincide` de los paneles), detalle con los campos como
+  filas y alta (`n`). `Ctrl-V` revela las claves y las vuelve a tapar a los 60 s
+  (`App::tick` + `poll_timeout`); el resto del tiempo se dibuja `********`
+  (`vault::MASCARA`), así que `--dump-ui` no puede filtrar un secreto. Las
+  modificaciones (alta, edición, borrado y maestra nueva con salt nuevo vía
+  `Vault::cambiar_maestra`) se aplican **en memoria** y el archivo se escribe
+  **una vez al cerrar la vista** (`c`/`Esc`, o al salir con `q`/`Q`/`F10`/
+  `Ctrl-C`): indicador `● sin guardar`, y si el guardado falla la vista no se
+  cierra. La bóveda **queda abierta en memoria** al cerrar la vista (el `App` la
+  conserva en `boveda_abierta`, `v` la reusa sin pedir la maestra) y sólo se
+  suelta con `Ctrl-O` (cambio de archivo) o al salir del programa (zeroize).
+  `--vault` la entrega al `App` con `entregar_boveda`. `v` no dispara en
+  diálogos ni en campos de texto.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro) y `remote/` (`protocol`,
   `framed`, `canal`, `enlace`, `server`, `listener`, `direct`, `relay`,
@@ -547,17 +573,20 @@ paso— y viaja en `src/tools/`.
   cambiar la consulta o el listado (mover el cursor no re-filtra); los
   contadores salen de `pane_stats`. Con 200 000 resultados: 0 % de CPU en
   reposo y 300 flechas en 11 cuadros.
-- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (694: unitarios,
+- **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (735: unitarios,
   integración con `ssh` falso/`sshd` y buffers, humo de UI con `TestBackend`),
   `cargo clippy --all-targets -- -D warnings`, `cargo build
   --no-default-features` (SSH-only, sin `snow`) y `file_tunnel --dump-ui 100x30`
   para la geometría sin terminal. E2E **opt-in** con `#[ignore]`:
   `tests/e2e_directo.rs` (sshd efímero + enlace directo + corte/reanudación +
-  `ssh -J`, con `FT_E2E_SSHD`/`FT_E2E_IP`) y `tests/e2e_sshd.rs` (deploy/exec
-  con `FT_E2E_*`); sin variables se saltean, con variables incompletas fallan.
-  `tests/e2e_dos_contenedores.sh` levanta dos contenedores Podman en red
-  interna (sin `pull`, limpieza garantizada) y verifica el enlace directo entre
-  ellos; sin Podman sale 0 con aviso.
+  `ssh -J`, con `FT_E2E_SSHD`/`FT_E2E_IP`), `tests/e2e_sshd.rs` (deploy/exec con
+  `FT_E2E_*`) y `tests/e2e_compresion.rs` (compresión remoto→local,
+  local→remoto y remoto→remoto contra un sshd real); sin variables se saltean,
+  con variables incompletas fallan. `tests/archive_remoto.rs` cubre la
+  compresión con origen remoto sobre el enlace `FT/1` de verdad (`UnixStream`) y
+  sobre el enlace **directo** (Noise). `tests/e2e_dos_contenedores.sh` levanta
+  dos contenedores Podman en red interna (sin `pull`, limpieza garantizada) y
+  verifica el enlace directo entre ellos; sin Podman sale 0 con aviso.
 - **Matriz v1**: sólo `x86_64-unknown-linux-musl` tiene binario; aarch64/armv7,
   BSD y macOS caen a `exec` (post-v1: build musl/nativo). No hay toolchain
   cruzada en v1.

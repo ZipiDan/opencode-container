@@ -259,6 +259,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("r", "renombrar la entrada del cursor"),
         ("F8", "eliminar archivos (panel o cola pendiente)"),
         ("Ctrl-h", "mostrar u ocultar archivos ocultos"),
+        ("v", "bóveda · ↑↓ Enter · s · n · F8 · p · Ctrl-o · c sale"),
         ("o", "ir a la cola · maximizar / restaurar"),
         ("e", "histórico de estados · ↑↓ navega · e cierra"),
         ("s", "buscar/filtrar · ./ + Esc cancela"),

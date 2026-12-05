@@ -11,6 +11,7 @@
 //! del 20% del alto. Maximizada se queda con toda la zona central y los
 //! paneles se ocultan.
 
+pub mod boveda;
 pub mod dialog;
 pub mod header;
 pub mod pane;
@@ -195,6 +196,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_too_small(frame, area);
+        return;
+    }
+
+    // La bóveda es modal y de pantalla completa: tapa paneles, cola y estado.
+    if let Some(vista) = &app.vista_boveda {
+        boveda::render(frame, area, vista);
         return;
     }
 

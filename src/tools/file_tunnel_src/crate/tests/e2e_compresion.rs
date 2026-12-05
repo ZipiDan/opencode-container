@@ -17,13 +17,17 @@
 //!
 //! Sin ninguna `FT_E2E_*` se saltea; con variables incompletas **falla** (un
 //! salteo silencioso sería un falso verde).
+//!
+//! `comprime_origen_remoto_a_destino_remoto_por_ssh` comprime en el servidor;
+//! `comprime_origen_remoto_a_destino_local_por_ssh` baja el árbol **en
+//! streaming** (sin copia intermedia) a un destino local.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use file_tunnel_core::archive::{self, Event, Format};
+use file_tunnel_core::archive::{self, Destination, Event, Format, Job, Origen};
 use file_tunnel_core::remote::conexion::{self, Opciones};
 use file_tunnel_core::remote::endpoint::EndpointId;
 use file_tunnel_core::remote::location::{Location, RemotePath};
@@ -155,11 +159,7 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
 
     // El "remoto" es el mismo host: el servidor ve el path absoluto.
     let remoto = TempDir::new().expect("carpeta remota");
-    let origen = remoto.path().join("origen");
-    std::fs::create_dir_all(origen.join("sub")).expect("mkdir");
-    std::fs::write(origen.join("uno.txt"), b"contenido remoto").expect("escribir");
-    std::fs::write(origen.join("sub/dos.txt"), b"dos").expect("escribir");
-    std::os::unix::fs::symlink("uno.txt", origen.join("enlace")).expect("symlink");
+    let origen = armar_origen(remoto.path());
 
     let paquete = remoto.path().join("paquete.tar.zst");
     let backend = conexion
@@ -197,7 +197,13 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
         .collect();
     assert!(sobrantes.is_empty(), "quedó un .ftpart remoto");
 
-    let reader = zstd::Decoder::new(std::fs::File::open(&paquete).unwrap()).unwrap();
+    verificar_paquete(&paquete);
+}
+
+/// El paquete tiene que traer el árbol de origen tal cual: dos archivos con su
+/// contenido y el enlace relativo.
+fn verificar_paquete(paquete: &Path) {
+    let reader = zstd::Decoder::new(std::fs::File::open(paquete).unwrap()).unwrap();
     let mut tar_archive = tar::Archive::new(reader);
     let mut contenido = HashMap::new();
     let mut enlace = None;
@@ -229,4 +235,167 @@ fn comprime_origen_remoto_a_destino_remoto_por_ssh() {
         enlace,
         Some(("origen/enlace".to_string(), "uno.txt".to_string()))
     );
+}
+
+/// El árbol de origen de las dos pruebas, en el "remoto" (que acá es el mismo
+/// host, así que el servidor ve la ruta absoluta).
+fn armar_origen(remoto: &Path) -> PathBuf {
+    let origen = remoto.join("origen");
+    std::fs::create_dir_all(origen.join("sub")).expect("mkdir");
+    std::fs::write(origen.join("uno.txt"), b"contenido remoto").expect("escribir");
+    std::fs::write(origen.join("sub/dos.txt"), b"dos").expect("escribir");
+    std::os::unix::fs::symlink("uno.txt", origen.join("enlace")).expect("symlink");
+    origen
+}
+
+fn sin_temporales(dir: &Path) {
+    let sobrantes: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entrada| entrada.file_name().to_string_lossy().contains("ftpart"))
+        .collect();
+    assert!(sobrantes.is_empty(), "quedó un .ftpart: {sobrantes:?}");
+}
+
+/// Origen local → destino **remoto** por SSH real: tar se escribe directo en el
+/// `.ftpart` del endpoint (sin temporal local) y se renombra al final.
+#[test]
+#[ignore = "necesita un sshd real: se corre con --ignored y FT_E2E_*"]
+fn comprime_local_a_destino_remoto_por_ssh() {
+    let Some(env) = entorno() else {
+        return;
+    };
+    assert!(
+        binario_estatico().is_file(),
+        "falta {}: corré build_static.sh",
+        binario_estatico().display()
+    );
+
+    let conexion = conexion::por_ssh(&env.endpoint, None, &opciones());
+    assert_eq!(conexion.error, None, "{:?}", conexion.modo);
+
+    let local = TempDir::new().expect("carpeta local");
+    let origen = armar_origen(local.path());
+    let remoto = TempDir::new().expect("carpeta remota");
+    let paquete = remoto.path().join("paquete.tar.zst");
+
+    let handle = archive::spawn(Job {
+        sources: vec![Origen::Local(origen)],
+        destination: Destination::Remote(archive::RemoteUpload {
+            backend: Arc::clone(&conexion.backend),
+            target: loc(&env.endpoint, &paquete),
+        }),
+        format: Format::Zstd,
+        level: Format::Zstd.default_level(),
+    });
+
+    let recolectados: Vec<Event> = handle.rx.iter().collect();
+    let resumen = recolectados
+        .iter()
+        .find_map(|event| match event {
+            Event::Finished {
+                result: Ok(resumen),
+                cancelled: false,
+            } => Some(resumen),
+            Event::Finished {
+                result: Err(error),
+                cancelled,
+            } => {
+                panic!("la compresión local→remoto por SSH falló (cancelado={cancelled}): {error}")
+            }
+            _ => None,
+        })
+        .expect("la compresión local→remoto por SSH no avisó el final");
+    assert_eq!(resumen.files, 3);
+    assert_eq!(resumen.bytes_in, 19);
+    assert!(resumen.bytes_out > 0, "el paquete llegó vacío");
+
+    assert!(paquete.exists(), "no llegó el paquete al destino remoto");
+    verificar_paquete(&paquete);
+    sin_temporales(remoto.path());
+    sin_temporales(local.path());
+}
+
+/// Origen remoto → destino **local** por SSH real: el árbol se lee en
+/// streaming por el enlace y el paquete se arma acá, sin copia intermedia.
+#[test]
+#[ignore = "necesita un sshd real: se corre con --ignored y FT_E2E_*"]
+fn comprime_origen_remoto_a_destino_local_por_ssh() {
+    let Some(env) = entorno() else {
+        return;
+    };
+    assert!(
+        binario_estatico().is_file(),
+        "falta {}: corré build_static.sh",
+        binario_estatico().display()
+    );
+
+    let conexion = conexion::por_ssh(&env.endpoint, None, &opciones());
+    assert_eq!(conexion.error, None, "{:?}", conexion.modo);
+    eprintln!(
+        "e2e_compresion: modo {} · bulk {:?}",
+        conexion.modo, conexion.bulk_modo
+    );
+
+    let remoto = TempDir::new().expect("carpeta remota");
+    let origen = armar_origen(remoto.path());
+    let local = TempDir::new().expect("carpeta local");
+    let paquete = local.path().join("paquete.tar.zst");
+
+    let handle = archive::spawn(Job {
+        sources: vec![Origen::Remoto {
+            backend: Arc::clone(&conexion.backend),
+            location: loc(&env.endpoint, &origen),
+        }],
+        destination: Destination::Local(paquete.clone()),
+        format: Format::Zstd,
+        level: Format::Zstd.default_level(),
+    });
+
+    let recolectados: Vec<Event> = handle.rx.iter().collect();
+    // 16 + 3 bytes: el total llega antes de leer el primer byte del origen.
+    assert!(
+        matches!(
+            recolectados.first(),
+            Some(Event::Started {
+                total_bytes: 19,
+                files: 3
+            })
+        ),
+        "el total tiene que llegar antes de leer"
+    );
+    let resumen = recolectados
+        .iter()
+        .find_map(|event| match event {
+            Event::Finished {
+                result: Ok(resumen),
+                cancelled: false,
+            } => Some(resumen),
+            Event::Finished {
+                result: Err(error),
+                cancelled,
+            } => {
+                panic!("la compresión remoto→local por SSH falló (cancelado={cancelled}): {error}")
+            }
+            _ => None,
+        })
+        .expect("la compresión remoto→local por SSH no avisó el final");
+    assert_eq!(resumen.files, 3, "dos archivos y un enlace");
+    assert_eq!(resumen.bytes_in, 19);
+
+    let leidos: u64 = recolectados
+        .iter()
+        .filter_map(|event| match event {
+            Event::Progress { delta, .. } => Some(*delta),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(leidos, 19, "el progreso tiene que sumar lo leído");
+
+    assert!(paquete.exists(), "no se armó el paquete local");
+    verificar_paquete(&paquete);
+    sin_temporales(local.path());
+    sin_temporales(remoto.path());
+    // El origen queda intacto.
+    assert!(origen.join("sub/dos.txt").exists());
 }

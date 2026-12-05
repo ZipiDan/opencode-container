@@ -1000,8 +1000,9 @@ pub fn help_text() -> String {
     out.push_str(
         "  --vault-merge <a> <b> [archivo]   Unifica dos entradas (gana la de id más alto)\n",
     );
+    out.push_str("  --vault-migrate [--dry-run] [archivo]  Resuelve alias/hostname/IP y unifica\n");
     out.push_str(
-        "  --vault-migrate [--dry-run] [archivo]  Resuelve alias/hostname/IP y unifica\n\n",
+        "  v (en la TUI)            Abre la bóveda: lista, detalle, alta y cambio de maestra\n\n",
     );
     out.push_str("AUTOCOMPLETADO:\n");
     out.push_str("  file_tunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
@@ -1081,6 +1082,9 @@ pub fn help_text() -> String {
         "  F8                       elimina archivos (el del panel o TODA la cola pendiente)\n",
     );
     out.push_str("  Ctrl-h                   muestra u oculta archivos ocultos\n");
+    out.push_str(
+        "  v                        bóveda de credenciales (lista, alta, borrar, maestra)\n",
+    );
     out.push_str(
         "  Esc                      sale de la búsqueda, corta el conteo, cancela la transferencia\n",
     );

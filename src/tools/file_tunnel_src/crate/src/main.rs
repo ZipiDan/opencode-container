@@ -354,6 +354,9 @@ fn run_tui(
     if let Some(boveda) = boveda.as_mut() {
         refrescar_boveda(boveda, &app);
     }
+    // La bóveda ya descifrada pasa a la vista (`v`) para no volver a pedir la
+    // maestra; se suelta al cerrar la vista.
+    app.entregar_boveda(boveda);
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app);
     let restore = ratatui::try_restore().and_then(|()| show_cursor());

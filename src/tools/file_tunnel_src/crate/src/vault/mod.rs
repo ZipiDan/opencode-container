@@ -34,9 +34,14 @@ use zeroize::Zeroize;
 pub mod comandos;
 pub mod formato;
 pub mod guardado;
+pub mod vista;
 
 /// Largo máximo de la descripción, en caracteres Unicode.
 pub const DESCRIPCION_MAX: usize = 150;
+
+/// Cómo se dibuja una clave que no se está mostrando. Largo fijo a propósito:
+/// el largo real también es información.
+pub const MASCARA: &str = "********";
 /// Versión del esquema JSON (independiente de la versión del archivo).
 ///
 /// 2 = `servidores` (lista) + `resolucion`. Un archivo 1 (`servidor` como
@@ -429,7 +434,7 @@ impl Contenido {
 /// criterio que `EndpointId`), y con la IPv6 en su forma canónica (si no,
 /// `::1` y `0:0:0:0:0:0:0:1` serían dos servidores). El texto original se
 /// conserva para mostrar.
-fn normalizar_servidor(texto: &str) -> String {
+pub(crate) fn normalizar_servidor(texto: &str) -> String {
     let texto = texto.trim().trim_end_matches('.');
     if let Ok(ip) = texto.parse::<std::net::IpAddr>() {
         return ip.to_string();
@@ -817,6 +822,34 @@ impl Vault {
             }
         }
         self.guardar()
+    }
+
+    /// Re-cifra la bóveda con una maestra nueva, **en memoria**.
+    ///
+    /// Genera un salt nuevo y deriva la clave; no escribe nada: el archivo se
+    /// re-cifra con `guardar()`. Si el proceso muere antes, el archivo sigue
+    /// abriendo con la maestra vieja (nunca queda un archivo a medio re-cifrar).
+    pub fn cambiar_maestra(&mut self, nueva: &str) -> Result<(), VaultError> {
+        let cabecera = formato::Cabecera::nueva()?;
+        let clave = formato::derivar(nueva, &cabecera)?;
+        self.clave.zeroize();
+        self.clave = clave;
+        self.cabecera = cabecera;
+        Ok(())
+    }
+
+    /// ¿La maestra indicada es la de esta bóveda? Se compara contra la clave ya
+    /// derivada en memoria, sin volver a leer el archivo.
+    pub fn maestra_es(&self, maestra: &str) -> bool {
+        match formato::derivar(maestra, &self.cabecera) {
+            Ok(clave) => {
+                let igual = clave == self.clave;
+                let mut clave = clave;
+                clave.zeroize();
+                igual
+            }
+            Err(_) => false,
+        }
     }
 
     /// Cifra, escribe, **verifica** y recién entonces tira el respaldo.

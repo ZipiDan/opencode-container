@@ -1901,7 +1901,7 @@ fn comprimir_en_servidor(
         sources: sources
             .iter()
             .cloned()
-            .map(crate::archive::Source::Local)
+            .map(crate::archive::Origen::Local)
             .collect(),
         destination: crate::archive::Destination::Local(output.to_path_buf()),
         format: formato,

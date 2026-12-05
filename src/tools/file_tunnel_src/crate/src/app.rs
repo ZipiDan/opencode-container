@@ -25,7 +25,7 @@ use crate::archive;
 use crate::cli::{Config, TransportHint, ZoneSpec};
 use crate::deep_scan;
 use crate::delete;
-use crate::format::{format_bytes, format_eta, sanitize};
+use crate::format::{coincide, format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
 use crate::remote::backend::{Capability, FsBackend, FsError, LocalBackend};
 use crate::remote::conexion::{self, Opciones};
@@ -864,6 +864,13 @@ pub struct App {
     pub status_history: VecDeque<StatusEntry>,
     /// `e`: histórico expandido y navegable. `None` es la barra de una línea.
     pub status_view: Option<StatusView>,
+    /// `v`: vista de la bóveda (`--vault` / a demanda). Modal y de pantalla
+    /// completa; mientras está abierta no se ven paneles ni cola.
+    pub vista_boveda: Option<crate::vault::vista::VistaBoveda>,
+    /// Bóveda abierta (por `--vault` o por `v`): se conserva entre aperturas
+    /// de la vista, así `v` no vuelve a pedir la maestra. Se suelta al salir de
+    /// la aplicación (o con `c` dentro de la vista).
+    boveda_abierta: Option<crate::vault::Vault>,
     /// Salida confirmada con una tarea en curso: `(with_dir, desde cuándo)`.
     /// Se sale cuando el worker terminó de cancelar y borrar su temporal.
     quit_after_cancel: Option<(bool, Instant)>,
@@ -985,6 +992,8 @@ impl App {
             session_filter: None,
             status_history: VecDeque::new(),
             status_view: None,
+            vista_boveda: None,
+            boveda_abierta: None,
             quit_after_cancel: None,
             last_status: None,
             remotas: Opciones::default(),
@@ -1138,9 +1147,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| self.queue_view.matches(item.state))
-            .filter(|(_, item)| {
-                query.is_none_or(|query| matches_query(&item.source.to_string(), query))
-            })
+            .filter(|(_, item)| query.is_none_or(|query| coincide(&item.source.to_string(), query)))
             .map(|(index, _)| index)
             .collect()
     }
@@ -1154,7 +1161,7 @@ impl App {
         self.queue
             .iter()
             .filter(|item| self.queue_view.matches(item.state))
-            .filter(|item| query.is_none_or(|query| matches_query(&item.source.to_string(), query)))
+            .filter(|item| query.is_none_or(|query| coincide(&item.source.to_string(), query)))
             .map(|item| item.size)
             .sum()
     }
@@ -1647,7 +1654,7 @@ impl App {
             .queue
             .iter()
             .filter(|item| item.state == JobState::Pending)
-            .filter(|item| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
+            .filter(|item| query.is_none_or(|q| coincide(&item.source.to_string(), q)))
             .collect();
         if pending.is_empty() {
             self.set_message("no hay pendientes para eliminar");
@@ -1673,7 +1680,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
-            .filter(|(_, item)| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
+            .filter(|(_, item)| query.is_none_or(|q| coincide(&item.source.to_string(), q)))
             .map(|(index, _)| index)
             .collect();
         if pending.is_empty() {
@@ -1992,7 +1999,13 @@ impl App {
     /// Espera máxima del bucle antes de volver a mirar el estado. `None`
     /// bloquea hasta que llegue un evento de la terminal.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        if self.is_busy() || self.deep_scan.is_some() {
+        if self.is_busy()
+            || self.deep_scan.is_some()
+            || self
+                .vista_boveda
+                .as_ref()
+                .is_some_and(|vista| vista.revelando())
+        {
             return Some(TICK);
         }
         let (_, at) = self.message.as_ref()?;
@@ -2001,6 +2014,13 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.redraw = true;
+        // La bóveda es modal: se queda con todas las teclas. Salir de la
+        // aplicación (`q`/`F10`/`Q`/Ctrl-C) primero la cierra, que es lo que la
+        // graba si hay cambios.
+        if self.vista_boveda.is_some() {
+            self.tecla_boveda(key);
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.is_busy() {
                 self.cancel_running();
@@ -2144,6 +2164,9 @@ impl App {
             KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_rename_dialog()
             }
+            KeyCode::Char('v') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.abrir_vista_boveda()
+            }
             KeyCode::F(7) => self.open_create_dialog(NewKind::Dir),
             KeyCode::F(8) => {
                 if self.focus == Focus::Queue {
@@ -2153,6 +2176,81 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `v`: abre la vista de la bóveda. Si ya hay una abierta (de `--vault` o
+    /// de una visita anterior) entra directo al listado; si no, la vista
+    /// descubre el archivo o pide la maestra.
+    fn abrir_vista_boveda(&mut self) {
+        let semilla = self.boveda_abierta.take();
+        // La vista trabaja en la carpeta de la bóveda que ya está abierta (puede
+        // haber venido de `--vault=<otro archivo>`), no en la de por defecto.
+        let defecto = semilla
+            .as_ref()
+            .map(|boveda| boveda.ruta().to_path_buf())
+            .unwrap_or_else(crate::vault::ruta_por_defecto);
+        self.vista_boveda = Some(crate::vault::vista::VistaBoveda::nueva(defecto, semilla));
+        self.redraw = true;
+    }
+
+    /// Bóveda ya descifrada por el arranque (`--vault`): la vista la toma sin
+    /// volver a pedir la maestra.
+    pub fn entregar_boveda(&mut self, boveda: Option<crate::vault::Vault>) {
+        self.boveda_abierta = boveda;
+    }
+
+    /// ¿Hay una bóveda descifrada en memoria? Mientras la haya, `v` entra
+    /// directo al listado; se suelta al salir de la aplicación o con `Ctrl-O`.
+    pub fn tiene_boveda_abierta(&self) -> bool {
+        self.boveda_abierta.is_some()
+    }
+
+    /// Teclas de la vista de la bóveda (modal). Las de salir cierran primero la
+    /// bóveda: cerrarla es lo que graba los cambios.
+    fn tecla_boveda(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let salir = (control && key.code == KeyCode::Char('c'))
+            || (!control
+                && matches!(
+                    key.code,
+                    KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::F(10)
+                ));
+        let Some(mut vista) = self.vista_boveda.take() else {
+            return;
+        };
+        if salir {
+            vista.pedir_cierre();
+            let aviso = vista.aviso.clone();
+            if vista.cerrada() {
+                self.boveda_abierta = vista.tomar_boveda();
+                if let Some(aviso) = aviso {
+                    self.set_message(aviso);
+                }
+                if key.code == KeyCode::Char('Q') && !control {
+                    self.request_quit_with_dir();
+                } else {
+                    self.request_quit();
+                }
+            } else {
+                // No se pudo grabar: la vista sigue abierta con el error.
+                if let Some(aviso) = aviso {
+                    self.set_message(aviso);
+                }
+                self.vista_boveda = Some(vista);
+            }
+            return;
+        }
+        let sigue: bool = vista.tecla(key);
+        if sigue {
+            self.vista_boveda = Some(vista);
+        } else {
+            // Cerrar la vista no cierra la bóveda: queda lista para el próximo
+            // `v` sin volver a pedir la maestra.
+            self.boveda_abierta = vista.tomar_boveda();
+            if let Some(aviso) = vista.aviso.clone() {
+                self.set_message(aviso);
+            }
         }
     }
 
@@ -2887,7 +2985,7 @@ impl App {
             .filter(|item| {
                 query
                     .as_deref()
-                    .is_none_or(|q| matches_query(&item.source.to_string(), q))
+                    .is_none_or(|q| coincide(&item.source.to_string(), q))
             })
             .count();
         if actionable == 0 && query.is_none() {
@@ -2900,7 +2998,7 @@ impl App {
             .filter(|item| {
                 query
                     .as_deref()
-                    .is_none_or(|q| matches_query(&item.source.to_string(), q))
+                    .is_none_or(|q| coincide(&item.source.to_string(), q))
             })
             .count();
         if actionable == 0 {
@@ -2928,7 +3026,7 @@ impl App {
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
             .filter(|(_, item)| {
-                session_filter.is_none_or(|q| matches_query(&item.source.to_string(), q))
+                session_filter.is_none_or(|q| coincide(&item.source.to_string(), q))
             })
             .map(|(index, _)| index)
             .collect();
@@ -3004,7 +3102,7 @@ impl App {
             .enumerate()
             .filter(|(_, item)| !item.state.is_terminal())
             .filter(|(_, item)| {
-                session_filter.is_none_or(|q| matches_query(&item.source.to_string(), q))
+                session_filter.is_none_or(|q| coincide(&item.source.to_string(), q))
             })
             .map(|(index, _)| index)
             .collect();
@@ -3113,25 +3211,25 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| item.state == JobState::Pending)
-            .filter(|(_, item)| query.is_none_or(|q| matches_query(&item.source.to_string(), q)))
+            .filter(|(_, item)| query.is_none_or(|q| coincide(&item.source.to_string(), q)))
             .map(|(index, _)| index)
             .collect();
         if items.is_empty() {
             return Err("no hay pendientes que coincidan con la búsqueda".to_string());
         }
-        // Los orígenes pueden ser locales o remotos: los remotos se descargan a
-        // un temporal local dentro de `archive`.
-        let sources: Vec<archive::Source> = items
+        // Los orígenes pueden ser locales o remotos: los remotos se leen por el
+        // backend en streaming, sin pasar por un temporal local.
+        let sources: Vec<archive::Origen> = items
             .iter()
             .map(|&index| {
                 let location = self.queue[index].source.clone();
                 if location.is_local() {
-                    archive::Source::Local(ruta_local(&location).to_path_buf())
+                    archive::Origen::Local(ruta_local(&location).to_path_buf())
                 } else {
-                    archive::Source::Remote(archive::RemoteSource {
+                    archive::Origen::Remoto {
                         backend: self.backend_arc(&location),
                         location,
-                    })
+                    }
                 }
             })
             .collect();
@@ -3767,6 +3865,14 @@ impl App {
     pub fn tick(&mut self) {
         self.expire_message();
         self.poll_deep_scan();
+        if let Some(vista) = &mut self.vista_boveda {
+            let revelando = vista.revelando();
+            vista.ocultar_vencido(Instant::now());
+            if revelando && !vista.revelando() {
+                // Se venció el plazo: hay que volver a tapar las claves.
+                self.redraw = true;
+            }
+        }
         let mut changed = false;
 
         let mut events = Vec::new();
@@ -4203,7 +4309,7 @@ fn entry_visible(entry: &Entry, query: &str) -> bool {
     match entry.kind {
         EntryKind::Parent => false,
         EntryKind::SearchCancel => true,
-        _ => matches_query(&entry.name, query),
+        _ => coincide(&entry.name, query),
     }
 }
 
@@ -4280,21 +4386,6 @@ fn valid_name(name: &str) -> Result<(), String> {
 }
 
 /// Búsqueda sin distinguir mayúsculas en cualquier parte del texto.
-fn matches_query(text: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    // Camino rápido sin asignar memoria: cada cuadro recorre todo el listado.
-    if text.is_ascii() && query.is_ascii() {
-        let needle = query.as_bytes();
-        return text
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
-    }
-    text.to_lowercase().contains(&query.to_lowercase())
-}
-
 fn is_close_key(key: KeyEvent) -> bool {
     matches!(
         key.code,

@@ -4,7 +4,7 @@
 //! Empaquetado y extracción de archivos comprimidos.
 //!
 //! Dos direcciones sobre los mismos formatos:
-//! - `compress`: selección de rutas → `.tar.zst` / `.tar.gz`;
+//! - `compress`: selección de rutas (`source`) → `.tar.zst` / `.tar.gz`;
 //! - `extract`: `.tar.zst`/`.tar.gz` → contenido, y `.zst`/`.gz` → archivo
 //!   único.
 //!
@@ -13,12 +13,14 @@
 
 pub mod compress;
 pub mod extract;
+pub mod source;
 
 pub use compress::{
-    default_name, output_name, spawn, spawn_remote, Destination, Event, Handle, Job, RemoteSource,
-    RemoteUpload, Source, Summary,
+    default_name, output_name, spawn, spawn_remote, Destination, Event, Handle, Job, RemoteUpload,
+    Summary,
 };
 pub use extract::{spawn_extract, ExtractEvent, ExtractHandle, ExtractJob, ExtractSummary, Kind};
+pub use source::Origen;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;

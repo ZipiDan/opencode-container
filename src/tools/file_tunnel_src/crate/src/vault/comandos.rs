@@ -22,13 +22,11 @@ use crate::remote::ssh_config;
 
 use super::{
     Alta, Credencial, Entrada, NuevaEntrada, Resolucion, Root, Vault, VaultError, DESCRIPCION_MAX,
+    MASCARA,
 };
 
 /// Intentos de la clave maestra antes de rendirse.
 const INTENTOS: usize = 3;
-
-/// Clave enmascarada con largo fijo: el largo real también es información.
-const MASCARA: &str = "********";
 
 /// Qué hacer con la bóveda.
 #[derive(Debug)]

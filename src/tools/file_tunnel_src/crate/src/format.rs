@@ -53,6 +53,26 @@ fn format_bits(bits_per_sec: f64) -> String {
     }
 }
 
+/// ¿`texto` contiene `consulta`? Sin distinguir mayúsculas y en cualquier
+/// parte, que es lo que espera cualquiera que filtre escribiendo.
+///
+/// Lo comparten el filtro de los paneles (`s`) y el de la bóveda: es la misma
+/// regla, no dos parecidas.
+pub fn coincide(texto: &str, consulta: &str) -> bool {
+    if consulta.is_empty() {
+        return true;
+    }
+    // Camino rápido sin asignar memoria: cada cuadro recorre todo el listado.
+    if texto.is_ascii() && consulta.is_ascii() {
+        let aguja = consulta.as_bytes();
+        return texto
+            .as_bytes()
+            .windows(aguja.len())
+            .any(|ventana| ventana.eq_ignore_ascii_case(aguja));
+    }
+    texto.to_lowercase().contains(&consulta.to_lowercase())
+}
+
 /// Tiempo restante: `MM:SS` o `HH:MM:SS`.
 pub fn format_eta(eta: Duration) -> String {
     let total = eta.as_secs();

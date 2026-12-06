@@ -29,11 +29,34 @@ use crate::remote::location::Location;
 /// Cada cuánto se informa el avance del recorrido.
 pub const PROGRESO: Duration = Duration::from_secs(1);
 
+/// Tope de filas que se guardan del **segundo** nivel (el precálculo).
+///
+/// Cada fila es un nombre más tres contadores: ~100 B con el texto. 100 000
+/// filas son ~10 MB, que es el techo de RAM que se acepta por nivel medido; más
+/// que eso se deja de precacular (se sigue sumando el total) y al bajar a esa
+/// carpeta se vuelve a medir. El primer nivel no se recorta: sin él no hay nada
+/// que mostrar y ya lo acota `--deep-limit`.
+pub const TOPE_FILAS: usize = 100_000;
+
+/// Tope de filas cacheadas entre **todos** los niveles de la pila: cada fila
+/// mide ~170 B de RSS (medido con /proc/self/statm en una pasada de 30 000
+/// filas, pico incluido), así que 200 000 filas son ~35 MB. Pasado eso, los
+/// niveles nuevos se miden sin precálculo (se sigue mostrando el nivel 1).
+pub const TOPE_CACHE: usize = 200_000;
+
+/// Bytes estimados por fila guardada (estructura + nombre + contadores), para
+/// avisar de la memoria que ocupa el precálculo. La medición real da ~170 B
+/// contando el pico transitorio; 100 B es lo que queda retenido.
+const BYTES_POR_FILA: usize = 100;
+
 /// Un hijo directo de la carpeta medida.
+///
+/// No guarda la `Location`: se reconstruye con `padre.join(&nombre)`. Son
+/// cientos de miles de filas y cada `Location` remota arrastra un `EndpointId`
+/// clonado; el nombre es lo único que no se puede deducir del nivel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hijo {
     pub nombre: String,
-    pub path: Location,
     pub es_dir: bool,
     /// Bytes de todo lo que hay adentro (para una carpeta) o del archivo.
     pub bytes: u64,
@@ -41,14 +64,16 @@ pub struct Hijo {
     pub archivos: usize,
     /// Carpetas que contiene (recursivo).
     pub carpetas: usize,
+    /// Segundo nivel ya medido en la **misma** pasada, compartido con el nivel
+    /// que se abre al bajar (sin copiarlo). `None` = archivo, o el precálculo
+    /// de esta carpeta se recortó por el tope de filas.
+    pub hijos: Option<Arc<Vec<Hijo>>>,
 }
 
 impl Hijo {
-    fn de(entry: &Entry) -> Hijo {
-        let es_dir = entry.kind == EntryKind::Dir;
+    fn de(entry: &Entry, es_dir: bool) -> Hijo {
         Hijo {
             nombre: entry.name.clone(),
-            path: entry.path.clone(),
             es_dir,
             bytes: match es_dir {
                 // El tamaño del inodo de la carpeta no es «lo que ocupa»: lo
@@ -58,36 +83,79 @@ impl Hijo {
             },
             archivos: usize::from(!es_dir),
             carpetas: 0,
+            hijos: None,
         }
+    }
+
+    fn vacio(nombre: String, es_dir: bool) -> Hijo {
+        Hijo {
+            nombre,
+            es_dir,
+            bytes: 0,
+            archivos: 0,
+            carpetas: 0,
+            hijos: None,
+        }
+    }
+
+    /// El nivel que ya se midió adentro de esta carpeta, listo para mostrar sin
+    /// volver a recorrer. `None` si no hay precálculo (archivo o recortado).
+    pub fn nivel(&self) -> Option<Medicion> {
+        let hijos = self.hijos.as_ref()?;
+        Some(Medicion {
+            hijos: Arc::clone(hijos),
+            total: self.bytes,
+            archivos: self.archivos,
+            carpetas: self.carpetas,
+            truncado: false,
+            recortado: false,
+            error: None,
+            filas: hijos.len(),
+        })
     }
 }
 
 /// Lo que ocupa una carpeta, ya medido.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Medicion {
-    /// Hijos directos, de mayor a menor tamaño.
-    pub hijos: Vec<Hijo>,
+    /// Hijos directos, de mayor a menor tamaño. Va en `Arc` para que un nivel
+    /// cacheado (el segundo nivel de un hijo) se abra sin copiar la lista.
+    pub hijos: Arc<Vec<Hijo>>,
     pub total: u64,
     pub archivos: usize,
     pub carpetas: usize,
     /// Se alcanzó el tope de entradas y el número es parcial.
     pub truncado: bool,
+    /// Se dejó de guardar el segundo nivel por [`TOPE_FILAS`]: al bajar a una de
+    /// esas carpetas hay que volver a medir.
+    pub recortado: bool,
     /// La carpeta de arriba no se pudo listar; el resto se midió igual.
     pub error: Option<String>,
+    /// Filas guardadas (primer nivel + segundo). Es la medida de la RAM.
+    pub filas: usize,
 }
 
 impl Medicion {
     fn ordenar(&mut self) {
-        self.hijos
-            .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.nombre.cmp(&b.nombre)));
-        self.archivos = self.hijos.iter().map(|hijo| hijo.archivos).sum();
+        let hijos = Arc::make_mut(&mut self.hijos);
+        hijos.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.nombre.cmp(&b.nombre)));
+        self.archivos = hijos.iter().map(|hijo| hijo.archivos).sum();
         // Las carpetas del primer nivel cuentan como carpeta: el total es «lo
         // que hay adentro de esta», que es lo que muestra la cabecera.
-        self.carpetas = self
-            .hijos
+        self.carpetas = hijos
             .iter()
             .map(|hijo| hijo.carpetas + usize::from(hijo.es_dir))
             .sum();
+        self.filas = hijos.len()
+            + hijos
+                .iter()
+                .map(|hijo| hijo.hijos.as_ref().map_or(0, |filas| filas.len()))
+                .sum::<usize>();
+    }
+
+    /// RAM que ocupa el precálculo, estimada (filas × nombre y contadores).
+    pub fn memoria_estimada(&self) -> usize {
+        self.filas * BYTES_POR_FILA
     }
 }
 
@@ -142,35 +210,66 @@ impl Handle {
 }
 
 /// Lanza la medición de `root` en su hilo. `limit == 0` = sin tope.
-pub fn spawn(backend: Backend, root: Location, limit: usize) -> Handle {
-    spawn_every(backend, root, limit, PROGRESO)
+/// Lanza la medición. `tope` es cuántas filas del segundo nivel se guardan
+/// (0 = sin precálculo, sólo el nivel medido).
+pub fn spawn(backend: Backend, root: Location, limit: usize, tope: usize) -> Handle {
+    spawn_con(backend, root, limit, PROGRESO, tope)
 }
 
-fn spawn_every(backend: Backend, root: Location, limit: usize, progreso: Duration) -> Handle {
+fn spawn_con(
+    backend: Backend,
+    root: Location,
+    limit: usize,
+    progreso: Duration,
+    tope: usize,
+) -> Handle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     std::thread::Builder::new()
         .name("file_tunnel-uso".to_string())
-        .spawn(move || run(backend.as_ref(), &root, limit, progreso, tx, worker_cancel))
+        .spawn(move || {
+            run(
+                backend.as_ref(),
+                &root,
+                limit,
+                progreso,
+                tope,
+                tx,
+                worker_cancel,
+            )
+        })
         .expect("no se pudo crear el hilo de uso de disco");
     Handle { rx, cancel }
 }
 
+/// Recorre el árbol **una sola vez** y arma dos niveles a la vez.
+///
+/// Cada archivo se suma a su carpeta de primer nivel y, si cae adentro de una
+/// de segundo, también a ella: los dos niveles salen del mismo pase, sin I/O
+/// extra. El segundo nivel se guarda hasta [`TOPE_FILAS`]; más allá se sigue
+/// sumando el total (que es lo que se muestra) pero se deja de precacular, así
+/// el proceso no crece sin control.
 fn run(
     backend: &dyn FsBackend,
     root: &Location,
     limit: usize,
     progreso: Duration,
+    tope: usize,
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
     let mut medicion = Medicion::default();
-    // `(índice del hijo, carpeta)`: se mide adentro de cada carpeta de primer
-    // nivel y todo lo que aparece suma a ese hijo.
-    let mut pendientes: Vec<(usize, Location)> = Vec::new();
-    // Carpetas que le faltan a cada hijo de primer nivel: cuando llega a 0, ese
-    // hijo está medido del todo y el avance sube.
+    // Hijos de primer nivel (mutables mientras dura el pase).
+    let mut hijos: Vec<Hijo> = Vec::new();
+    // Filas del segundo nivel de cada hijo de primer nivel.
+    let mut segundo: Vec<Option<Vec<Hijo>>> = Vec::new();
+    let mut filas_segundo = 0usize;
+    let mut recortado = false;
+    // `(índice del hijo, índice del nieto, carpeta)`: la atribución de cada
+    // archivo que aparece se resuelve con estos dos índices.
+    let mut pendientes: Vec<(usize, Option<usize>, Location)> = Vec::new();
+    // Carpetas que le faltan a cada hijo: cuando llega a 0, la barra sube.
     let mut por_hijo: Vec<usize> = Vec::new();
     let mut terminados = 0usize;
     let mut entradas = 0usize;
@@ -180,15 +279,23 @@ fn run(
         Ok(listado) => {
             for entry in listado {
                 entradas += 1;
-                let hijo = Hijo::de(&entry);
-                let es_dir = hijo.es_dir;
+                let es_dir = entry.kind == EntryKind::Dir;
+                let hijo = Hijo::de(&entry, es_dir);
                 let bytes = hijo.bytes;
+                let indice = hijos.len();
                 medicion.total += bytes;
-                medicion.hijos.push(hijo);
+                hijos.push(hijo);
                 por_hijo.push(0);
+                segundo.push(None);
                 if es_dir {
-                    por_hijo[medicion.hijos.len() - 1] += 1;
-                    pendientes.push((medicion.hijos.len() - 1, entry.path));
+                    por_hijo[indice] += 1;
+                    // El segundo nivel se precacula sólo si hay lugar.
+                    if tope > 0 && filas_segundo < tope {
+                        segundo[indice] = Some(Vec::new());
+                    } else {
+                        recortado = true;
+                    }
+                    pendientes.push((indice, None, entry.path));
                 } else {
                     // Un archivo suelto ya está medido: cuenta desde el inicio.
                     terminados += 1;
@@ -203,11 +310,11 @@ fn run(
         entradas,
         medicion.total,
         terminados,
-        medicion.hijos.len(),
+        hijos.len(),
         pendientes.len(),
     )));
 
-    'recorrido: while let Some((indice, carpeta)) = pendientes.pop() {
+    'recorrido: while let Some((indice, nieto, carpeta)) = pendientes.pop() {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -223,13 +330,68 @@ fn run(
             entradas += 1;
             if entry.kind == EntryKind::Dir {
                 por_hijo[indice] += 1;
-                pendientes.push((indice, entry.path.clone()));
-                medicion.hijos[indice].carpetas += 1;
+                hijos[indice].carpetas += 1;
+                if let Some(nieto) = nieto {
+                    if let Some(filas) = segundo[indice].as_mut() {
+                        if let Some(fila) = filas.get_mut(nieto) {
+                            fila.carpetas += 1;
+                        }
+                    }
+                    pendientes.push((indice, Some(nieto), entry.path));
+                } else if let Some(filas) = segundo[indice].as_mut() {
+                    // Carpeta de segundo nivel: se guarda su fila y su subárbol
+                    // sigue sumando a ella.
+                    if filas_segundo < tope {
+                        filas.push(Hijo::vacio(entry.name.clone(), true));
+                        filas_segundo += 1;
+                        pendientes.push((indice, Some(filas.len() - 1), entry.path));
+                    } else {
+                        // Se acabó el lugar: se deja de precacular este hijo.
+                        segundo[indice] = None;
+                        recortado = true;
+                        pendientes.push((indice, None, entry.path));
+                    }
+                } else {
+                    pendientes.push((indice, None, entry.path));
+                }
             } else {
                 let bytes = entry.size.unwrap_or(0);
-                medicion.hijos[indice].bytes += bytes;
-                medicion.hijos[indice].archivos += 1;
+                hijos[indice].bytes += bytes;
+                hijos[indice].archivos += 1;
                 medicion.total += bytes;
+                match nieto {
+                    // Archivo dentro de un nieto: suma a su fila.
+                    Some(ni) => {
+                        if let Some(filas) = segundo[indice].as_mut() {
+                            if let Some(fila) = filas.get_mut(ni) {
+                                fila.bytes += bytes;
+                                fila.archivos += 1;
+                            }
+                        }
+                    }
+                    // Archivo directo del hijo de primer nivel: es una fila más
+                    // de su nivel (el que se abre al bajar, ya medido).
+                    None => {
+                        if segundo[indice].is_some() {
+                            if filas_segundo < tope {
+                                if let Some(filas) = segundo[indice].as_mut() {
+                                    filas.push(Hijo {
+                                        nombre: entry.name.clone(),
+                                        es_dir: false,
+                                        bytes,
+                                        archivos: 1,
+                                        carpetas: 0,
+                                        hijos: None,
+                                    });
+                                    filas_segundo += 1;
+                                }
+                            } else {
+                                segundo[indice] = None;
+                                recortado = true;
+                            }
+                        }
+                    }
+                }
             }
             if limit > 0 && entradas >= limit {
                 medicion.truncado = true;
@@ -240,7 +402,7 @@ fn run(
                     entradas,
                     medicion.total,
                     terminados,
-                    medicion.hijos.len(),
+                    hijos.len(),
                     pendientes.len(),
                 )));
                 ultimo = Instant::now();
@@ -260,10 +422,26 @@ fn run(
         entradas,
         medicion.total,
         terminados,
-        medicion.hijos.len(),
+        hijos.len(),
         pendientes.len(),
     )));
+    // Cada segundo nivel se ordena una vez (el que se abre al bajar lo muestra
+    // tal cual) y se comparte con `Arc`: el nivel cacheado no copia filas.
+    for (indice, filas) in segundo.into_iter().enumerate() {
+        if let Some(mut filas) = filas {
+            filas.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.nombre.cmp(&b.nombre)));
+            hijos[indice].hijos = Some(Arc::new(filas));
+        }
+    }
+    medicion.hijos = Arc::new(hijos);
+    medicion.recortado = recortado;
     medicion.ordenar();
+    crate::traza!(
+        "uso: {entradas} entradas, {} filas, ~{} kB de precálculo{}",
+        medicion.filas,
+        medicion.memoria_estimada() / 1000,
+        if recortado { " (recortado)" } else { "" }
+    );
     let _ = tx.send(Event::Listo(medicion));
 }
 
@@ -337,6 +515,10 @@ impl VistaUso {
     }
 
     /// (Re)lanza la medición de una carpeta sobre el nivel de arriba.
+    ///
+    /// El precálculo se lleva del presupuesto de filas que queda libre: la pila
+    /// de niveles ya medida no se toca (volver y entrar sigue siendo gratis) y
+    /// el nivel nuevo se mide igual, sólo que sin segundo nivel si no hay lugar.
     pub fn medir(&mut self, carpeta: Location, backend: Backend, limit: usize) {
         self.cancelar();
         if let Some(nivel) = self.niveles.last_mut() {
@@ -345,7 +527,35 @@ impl VistaUso {
         }
         self.avance = Avance::default();
         self.giro = 0;
-        self.escaneo = Some(spawn(backend, carpeta, limit));
+        let tope = TOPE_FILAS.min(TOPE_CACHE.saturating_sub(self.filas_cacheadas()));
+        self.escaneo = Some(spawn(backend, carpeta, limit, tope));
+    }
+
+    /// Filas que ocupan hoy los niveles de la pila (la RAM del precálculo).
+    ///
+    /// Cuenta las listas **una sola vez**: el nivel que se abre desde el
+    /// precálculo del padre comparte el mismo `Arc`, así que bajando no se
+    /// consume presupuesto (ni RAM).
+    pub fn filas_cacheadas(&self) -> usize {
+        let mut vistos: Vec<*const Vec<Hijo>> = Vec::new();
+        let mut total = 0;
+        for nivel in &self.niveles {
+            let sumar = |filas: &Arc<Vec<Hijo>>, vistos: &mut Vec<*const Vec<Hijo>>| {
+                let ptr = Arc::as_ptr(filas);
+                if !vistos.contains(&ptr) {
+                    vistos.push(ptr);
+                    return filas.len();
+                }
+                0
+            };
+            total += sumar(&nivel.medicion.hijos, &mut vistos);
+            for hijo in nivel.medicion.hijos.iter() {
+                if let Some(filas) = &hijo.hijos {
+                    total += sumar(filas, &mut vistos);
+                }
+            }
+        }
+        total
     }
 
     pub fn cancelar(&mut self) {
@@ -448,20 +658,31 @@ impl VistaUso {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.nivel().medicion.hijos.len().saturating_sub(1),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                let Some(hijo) = self.nivel().medicion.hijos.get(self.cursor) else {
+                let Some(hijo) = self.nivel().medicion.hijos.get(self.cursor).cloned() else {
                     return Accion::Nada;
                 };
                 if !hijo.es_dir {
                     return Accion::Nada;
                 }
-                let carpeta = hijo.path.clone();
+                let Some(carpeta) = self.nivel().carpeta.join(&hijo.nombre) else {
+                    return Accion::Nada;
+                };
                 self.cancelar();
+                self.cursor = 0;
+                self.scroll = 0;
+                // Con el segundo nivel precalculado se baja sin tocar el
+                // backend: el cálculo ya se hizo en la pasada del padre.
+                if let Some(nivel) = hijo.nivel() {
+                    self.niveles.push(Nivel {
+                        carpeta,
+                        medicion: nivel,
+                    });
+                    return Accion::Nada;
+                }
                 self.niveles.push(Nivel {
                     carpeta: carpeta.clone(),
                     medicion: Medicion::default(),
                 });
-                self.cursor = 0;
-                self.scroll = 0;
                 return Accion::Medir(carpeta);
             }
             KeyCode::Left | KeyCode::Backspace => {
@@ -522,7 +743,7 @@ mod tests {
     }
 
     fn medir(dir: &tempfile::TempDir, limit: usize) -> Medicion {
-        let handle = spawn(local(), Location::local(dir.path()), limit);
+        let handle = spawn(local(), Location::local(dir.path()), limit, TOPE_FILAS);
         loop {
             match handle.rx.recv().expect("la medición termina") {
                 Event::Avance(_) => continue,
@@ -559,7 +780,13 @@ mod tests {
     #[test]
     fn el_avance_cuenta_los_hijos_terminados() {
         let dir = arbol();
-        let handle = spawn_every(local(), Location::local(dir.path()), 0, Duration::ZERO);
+        let handle = spawn_con(
+            local(),
+            Location::local(dir.path()),
+            0,
+            Duration::ZERO,
+            TOPE_FILAS,
+        );
         let mut ultimo = Avance::default();
         while let Event::Avance(avance) = handle.rx.recv().expect("termina") {
             ultimo = avance;
@@ -590,6 +817,26 @@ mod tests {
     }
 
     #[test]
+    fn el_precalculo_respeta_el_tope_de_filas() {
+        // `arbol()` tiene 3 hijos de primer nivel y 1 nieto (`grande/hondo`).
+        let dir = arbol();
+        let handle = spawn_con(local(), Location::local(dir.path()), 0, Duration::ZERO, 0);
+        let mut medicion = Medicion::default();
+        while let Ok(evento) = handle.rx.recv() {
+            if let Event::Listo(listo) = evento {
+                medicion = listo;
+                break;
+            }
+        }
+        assert!(medicion.recortado, "con tope 0 no se precacula nada");
+        assert!(medicion.hijos.iter().all(|hijo| hijo.hijos.is_none()));
+        // El total no se pierde: se sumó igual.
+        assert_eq!(medicion.total, 1150);
+        assert_eq!(medicion.hijos[0].bytes, 1000);
+        assert_eq!(medicion.filas, 3, "sólo quedan las filas del primer nivel");
+    }
+
+    #[test]
     fn el_tope_corta_la_medicion_y_lo_dice() {
         let dir = arbol();
         let medicion = medir(&dir, 2);
@@ -599,7 +846,13 @@ mod tests {
     #[test]
     fn informa_el_avance_antes_de_terminar() {
         let dir = arbol();
-        let handle = spawn_every(local(), Location::local(dir.path()), 0, Duration::ZERO);
+        let handle = spawn_con(
+            local(),
+            Location::local(dir.path()),
+            0,
+            Duration::ZERO,
+            TOPE_FILAS,
+        );
         let mut avances = 0;
         while let Event::Avance(_) = handle.rx.recv().expect("termina") {
             avances += 1;
@@ -610,7 +863,13 @@ mod tests {
     #[test]
     fn cancelar_no_entrega_resultado() {
         let dir = arbol();
-        let handle = spawn_every(local(), Location::local(dir.path()), 0, Duration::ZERO);
+        let handle = spawn_con(
+            local(),
+            Location::local(dir.path()),
+            0,
+            Duration::ZERO,
+            TOPE_FILAS,
+        );
         handle.stop();
         let eventos: Vec<Event> = handle.rx.iter().collect();
         assert!(
@@ -650,11 +909,23 @@ mod tests {
         assert_eq!(vista.nivel().medicion.hijos.len(), 3);
         assert_eq!(vista.carpeta().local_path().unwrap(), dir.path());
 
-        // Enter en `grande` (el primero por tamaño).
+        // El segundo nivel ya vino en la misma pasada: `grande` trae `hondo`.
+        let grande = &vista.nivel().medicion.hijos[0];
+        assert_eq!(grande.nombre, "grande");
+        let segundo = grande.hijos.as_ref().expect("segundo nivel precalculado");
+        let hondo = segundo.iter().find(|h| h.nombre == "hondo").unwrap();
+        assert_eq!(hondo.bytes, 700);
+        assert_eq!(hondo.archivos, 1);
+
+        // Enter en `grande`: se baja con lo ya medido, sin tocar el backend.
         let accion = tecla(&mut vista, KeyCode::Enter, &backend, 0);
-        assert!(matches!(accion, Accion::Medir(_)));
-        esperar(&mut vista);
-        assert_eq!(vista.nivel().medicion.hijos.len(), 2, "a.bin y hondo");
+        assert_eq!(
+            accion,
+            Accion::Nada,
+            "el precálculo evita la segunda pasada"
+        );
+        assert!(!vista.escaneando());
+        assert_eq!(vista.nivel().medicion.hijos.len(), 2, "hondo y a.bin");
         assert_eq!(vista.nivel().medicion.total, 1000);
 
         // ← vuelve al nivel de arriba sin volver a medir.
@@ -684,6 +955,41 @@ mod tests {
             Accion::Cerrar
         );
         assert!(vista.cerrada);
+    }
+
+    #[test]
+    fn bajar_desde_el_precalculo_no_gasta_memoria_ni_repite_calculo() {
+        let dir = arbol();
+        let backend = local();
+        let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
+        esperar(&mut vista);
+        // Filas del nivel 1 (3) + segundo nivel de `grande` (2) + de `chico` (1).
+        let antes = vista.filas_cacheadas();
+        assert_eq!(antes, 6);
+
+        tecla(&mut vista, KeyCode::Enter, &backend, 0); // grande, desde caché
+        assert_eq!(
+            vista.filas_cacheadas(),
+            antes,
+            "el nivel cacheado comparte las filas: no suma RAM"
+        );
+    }
+
+    #[test]
+    fn bajar_a_un_nieto_si_necesita_medir() {
+        let dir = arbol();
+        let backend = local();
+        let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
+        esperar(&mut vista);
+        tecla(&mut vista, KeyCode::Enter, &backend, 0); // grande (cacheado)
+                                                        // `hondo` (700) primero, `a.bin` (300) después: el nieto no trae su
+                                                        // propio nivel, así que hay que medirlo.
+        let accion = tecla(&mut vista, KeyCode::Enter, &backend, 0);
+        assert!(matches!(accion, Accion::Medir(_)), "{accion:?}");
+        assert!(vista.escaneando());
+        esperar(&mut vista);
+        assert_eq!(vista.nivel().medicion.hijos.len(), 1, "b.bin");
+        assert_eq!(vista.nivel().medicion.total, 700);
     }
 
     #[test]

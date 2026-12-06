@@ -16,6 +16,7 @@ use ratatui::Frame;
 
 use crate::format::{format_bytes, sanitize, truncate_middle};
 use crate::ui::{zone_block, zone_title};
+use crate::usage::Medicion;
 use crate::usage::VistaUso;
 
 const ETIQUETA: Style = Style::new().fg(Color::DarkGray);
@@ -103,8 +104,34 @@ fn cabecera(vista: &VistaUso, ancho: usize) -> Vec<Line<'static>> {
             Style::new().fg(Color::LightRed),
         ));
     }
+    // Observación de memoria: sólo cuando el precálculo pesa o se recortó.
+    if let Some(nota) = nota_precalculo(&nivel.medicion) {
+        primera.push(nota);
+    }
 
     vec![Line::from(primera), segunda_linea(vista, ancho)]
+}
+
+/// Aviso del precálculo: cuántas filas quedaron guardadas (RAM) o que se
+/// recortó por el tope. En una carpeta chica no se muestra, para no hacer ruido.
+fn nota_precalculo(medicion: &Medicion) -> Option<Span<'static>> {
+    if medicion.recortado {
+        return Some(Span::styled(
+            "  ·  precálculo recortado: al bajar se vuelve a medir",
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    if medicion.filas < 2_000 {
+        return None;
+    }
+    Some(Span::styled(
+        format!(
+            "  ·  precálculo {} filas (≈ {})",
+            medicion.filas,
+            format_bytes(medicion.memoria_estimada() as u64)
+        ),
+        ETIQUETA,
+    ))
 }
 
 /// Segunda línea: la barra de avance mientras mide, o las teclas cuando está

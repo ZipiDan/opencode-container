@@ -280,8 +280,22 @@ de mayor a menor, como `ncdu`:
 - **Navegación**: `↑`/`↓` (o `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), `Enter`/`→`/`l`
   baja a la carpeta del cursor, `←`/`Backspace` sube (el nivel de arriba queda
   medido: volver es instantáneo), `r` vuelve a medir, `Esc`/`q`/`d` sale.
-- **Progreso en vivo**: el recorrido corre en un hilo y la cabecera muestra
-  `Recorriendo… N entradas · X` con la evolución **cada segundo**; `Esc` lo corta.
+- **Progreso en vivo**: el recorrido corre en un hilo y la cabecera muestra una
+  barra de avance real (hijos de primer nivel ya medidos), un indicador que gira
+  y los contadores (`N/M hijos · entradas · bytes · carpetas en cola`),
+  actualizados **cada segundo**; `Esc` lo corta.
+- **Dos niveles en un solo pase**: mientras recorre, además del nivel que estás
+  viendo mide el **segundo** (los hijos de cada carpeta). Bajar a una de ellas
+  es instantáneo: no hay segundo recorrido ni consulta al servidor (medido:
+  ~10 µs frente a un pase completo). El nivel de arriba queda cacheado, así que
+  salir y volver a entrar tampoco recalcula. Al bajar a un nieto sí se mide de
+  nuevo (ese nivel no estaba precalculado).
+- **Memoria**: cada fila guardada son ~100 B retenidos (~170 B de RSS contando
+  el pico, medido con 30 000 filas). Se precalculan como mucho **100 000 filas
+  por nivel** y **200 000 entre todos los niveles** de la pila; pasado el tope
+  se sigue midiendo y mostrando el nivel, pero sin precálculo, y la cabecera lo
+  avisa (`precálculo recortado: al bajar se vuelve a medir`). El nivel que se
+  abre desde el caché **comparte** las filas (`Arc`), no las copia.
 - **En remoto** usa el backend de la zona, es decir la instancia de
   `file_tunnel` del otro extremo: cada carpeta es un `list` por el enlace (el
   mismo camino que la búsqueda profunda `S`). No hay protocolo nuevo.

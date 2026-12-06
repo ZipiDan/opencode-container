@@ -183,6 +183,28 @@ fn limpio(valor: &str) -> Option<String> {
     Some(valor.to_string())
 }
 
+/// Usuario con el que `ssh` entra: el escrito en la zona, el del config
+/// (`ssh -G`, que es el que usa ssh cuando no se escribe ninguno) o el local.
+///
+/// Es el que recibe la bóveda como dueño de la credencial: la clave que se
+/// prueba y la que se guarda tienen que ser la de este usuario.
+pub fn usuario_efectivo(escrito: &EndpointId, resuelto: Option<&Resuelto>) -> Option<String> {
+    escrito
+        .user
+        .clone()
+        .or_else(|| resuelto.and_then(|resuelto| resuelto.usuario().map(str::to_string)))
+        .or_else(usuario_local)
+}
+
+/// `$USER` / `$LOGNAME`: lo que usa `ssh` cuando el config no dice `User`.
+fn usuario_local() -> Option<String> {
+    ["USER", "LOGNAME"].iter().find_map(|variable| {
+        std::env::var(variable)
+            .ok()
+            .filter(|usuario| !usuario.is_empty())
+    })
+}
+
 /// Identificadores del servidor para la bóveda: lo escrito, el hostname del
 /// config y sus IPs. Sirve para encontrar la misma entrada por cualquiera de
 /// las tres formas, que es lo que pide el operador.

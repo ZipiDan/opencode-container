@@ -21,8 +21,9 @@ use std::time::{Duration, Instant, SystemTime};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
+use crate::alta_conexion::Accion;
 use crate::archive;
-use crate::cli::{Config, TransportHint, ZoneSpec};
+use crate::cli::{self, Config, TransportHint, ZoneSpec};
 use crate::deep_scan;
 use crate::delete;
 use crate::format::{coincide, format_bytes, format_eta, sanitize};
@@ -30,8 +31,10 @@ use crate::fs::{self, Entry, EntryKind};
 use crate::remote::backend::{Capability, FsBackend, FsError, LocalBackend};
 use crate::remote::conexion::{self, Opciones};
 use crate::remote::credencial::Secreto;
+use crate::remote::escalada;
 use crate::remote::location::{Location, RemotePath};
-use crate::remote::ssh::SshOptions;
+use crate::remote::ssh::{SshOptions, SshRunner};
+use crate::remote::ssh_config;
 use crate::shell::ShellTarget;
 use crate::transfer::{self, Action, Mode, Outcome, TransferEvent};
 
@@ -42,6 +45,37 @@ pub const TICK: Duration = Duration::from_millis(100);
 /// Cuánto se espera a que el worker cancele y borre su temporal antes de
 /// salir igual (un worker colgado no puede dejar la app sin cerrarse).
 pub const QUIT_GRACE: Duration = Duration::from_secs(5);
+/// Cada cuánto se mira si el enlace de una zona remota sigue vivo.
+pub const CHEQUEO_ENLACE: Duration = Duration::from_secs(2);
+/// Reintentos automáticos de una zona caída antes de dejarla esperando `F3`.
+pub const INTENTOS_ENLACE: u8 = 3;
+/// Espera antes de cada reintento automático: crece entre intento e intento.
+const ESPERAS_ENLACE: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
+
+/// Estado del enlace de un panel, para la cabecera.
+///
+/// Es lo que la zona **muestra**: el motivo se guarda para poder decir por qué
+/// (el `error` de la zona se pierde al reintentar y no siempre está).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EstadoZona {
+    /// Hay enlace (o la zona es local): nada que avisar.
+    Conectada,
+    /// Se cayó y no quedan reintentos pendientes; `F3` lo vuelve a intentar.
+    Perdida { motivo: String },
+    /// Se cayó y hay un reintento automático en curso.
+    Reconectando { intento: u8, motivo: String },
+}
+
+/// Reintento de **una** zona caída. Vive en un hilo: probe, deploy y login
+/// pueden tardar y la TUI no se puede congelar por eso.
+struct Reconexion {
+    /// Intentos lanzados (0 = todavía ninguno).
+    intento: u8,
+    /// Cuándo toca el próximo lanzamiento.
+    proximo: Instant,
+    /// Intento en curso: número y receptor del hilo.
+    en_curso: Option<(u8, std::sync::mpsc::Receiver<Result<Zona, String>>)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -852,6 +886,9 @@ pub struct App {
     /// de la marca `already_compressed` (H04-02): nada se decide por extensión.
     artefactos: Vec<Location>,
     pending_mode: Option<Mode>,
+    /// `d`: uso de disco de la carpeta del panel, estilo `ncdu`. Modal y de
+    /// pantalla completa; la medición corre en su propio hilo.
+    pub vista_uso: Option<crate::usage::VistaUso>,
     /// Panel al que se vuelve al salir de la cola con Tab o Esc.
     queue_return: Option<Focus>,
     /// Inicio de la tanda completa (puede abarcar varias batches seguidas).
@@ -867,6 +904,26 @@ pub struct App {
     /// `v`: vista de la bóveda (`--vault` / a demanda). Modal y de pantalla
     /// completa; mientras está abierta no se ven paneles ni cola.
     pub vista_boveda: Option<crate::vault::vista::VistaBoveda>,
+    /// `Ctrl-R`: formulario de conexión de una zona remota. Modal y de pantalla
+    /// completa; el panel destino queda fijado al abrirlo.
+    pub vista_conexion: Option<crate::alta_conexion::FormConexion>,
+    /// Conexión confirmada en el formulario: el bucle de eventos dibuja el
+    /// aviso y después llama a [`App::aplicar_conexion`] (probe, deploy y login
+    /// pueden tardar y esto es bloqueante a propósito).
+    conexion_pendiente: Option<(usize, crate::alta_conexion::Conexion)>,
+    /// Estado del enlace de cada panel: es lo que la cabecera muestra entre
+    /// paréntesis cuando una zona remota se cae.
+    pub enlace: [EstadoZona; 2],
+    /// Reintento automático en curso, por panel (`None` = no hay).
+    reconexiones: [Option<Reconexion>; 2],
+    /// Última vez que se consultó la salud de los enlaces.
+    ultimo_chequeo: Instant,
+    /// Una tanda de copia quedó cortada por una caída: se retoma cuando el
+    /// enlace vuelve (los `.part` reanudan donde quedaron).
+    reanudar_tanda: Option<Mode>,
+    /// Modo de la última tanda lanzada: es el que se retoma tras una caída,
+    /// aunque el worker ya haya terminado de fallar.
+    ultima_tanda: Option<Mode>,
     /// Bóveda abierta (por `--vault` o por `v`): se conserva entre aperturas
     /// de la vista, así `v` no vuelve a pedir la maestra. Se suelta al salir de
     /// la aplicación (o con `c` dentro de la vista).
@@ -935,22 +992,307 @@ impl App {
     /// que tenga la sesión en este momento.
     pub fn reconectar(&mut self, index: usize) -> io::Result<()> {
         let spec = self.zonas[index].spec.clone();
+        self.abrir_zona(index, spec)
+    }
+
+    /// Reemplaza la zona del panel `index` por `spec` y la carga.
+    ///
+    /// Es el mismo camino que el arranque: un fallo de conexión no es error de
+    /// la app (la zona queda con el motivo en la barra y el panel sin
+    /// entradas), sólo una ruta local inválida sigue siendo fatal.
+    pub fn abrir_zona(&mut self, index: usize, spec: ZoneSpec) -> io::Result<()> {
         let zona = Zona::resolver(spec, &self.remotas)?;
+        let enlace = estado_de_enlace(&zona);
         let cwd = zona.cwd.clone();
         self.zonas[index] = zona;
+        self.enlace[index] = enlace;
         self.panes[index] = Pane::empty(self.panes[index].zone, cwd);
-        // Una zona reconectada no arrastra el mensaje viejo de «sin enlace».
+        // Una zona nueva no arrastra el mensaje viejo de «sin enlace».
         self.message = None;
         self.status_history.clear();
         self.reload_pane(index);
         self.avisar_zonas();
+        if matches!(self.enlace[index], EstadoZona::Perdida { .. }) {
+            self.programar_reintento(index);
+        }
         Ok(())
+    }
+
+    /// `F3`: reintenta ahora la zona con foco, sin esperar el ciclo automático.
+    ///
+    /// Sirve también para una zona que dice estar conectada: re-resolver es la
+    /// forma de «reiniciar» el enlace (y de recoger el deploy nuevo, si lo hay).
+    fn reconectar_ahora(&mut self) {
+        let indice = match self.focus {
+            Focus::Left => 0,
+            Focus::Right => 1,
+            Focus::Queue => {
+                self.set_message("F3 reconecta la zona de un panel: Tab hasta Zona 1 o Zona 2");
+                return;
+            }
+        };
+        let zona = self.panes[indice].zone.title();
+        if self.zonas[indice].spec.is_local() {
+            self.set_message(format!("{zona} es local: no hay enlace que reconectar"));
+            return;
+        }
+        if self.zonas[indice].spec.transport == TransportHint::Direct {
+            // El listener directo pide el token por `stdin`: no se puede pedir
+            // desde la TUI sin comerse el teclado.
+            self.set_message(
+                "el enlace directo pide el token por stdin: reabrilo con Ctrl-R",
+            );
+            return;
+        }
+        if self.reconexiones[indice].is_some() {
+            self.set_message(format!("{zona} ya se está reconectando"));
+            return;
+        }
+        self.reconexiones[indice] = Some(Reconexion {
+            intento: 0,
+            proximo: Instant::now(),
+            en_curso: None,
+        });
+        self.enlace[indice] = EstadoZona::Reconectando {
+            intento: 1,
+            motivo: "reconexión a mano".to_string(),
+        };
+        self.redraw = true;
+    }
+
+    /// Mira si el enlace de cada zona remota sigue vivo.
+    ///
+    /// Es una encuesta barata y no bloqueante (`FsBackend::viva`) cada
+    /// [`CHEQUEO_ENLACE`]: un `ssh` que murió deja la zona marcada sin que el
+    /// operador tenga que apretar una tecla. Los backends sin enlace persistente
+    /// (`exec`, local) responden siempre `true` y su caída se ve en la
+    /// operación.
+    fn vigilar_enlaces(&mut self) {
+        if self.ultimo_chequeo.elapsed() < CHEQUEO_ENLACE {
+            return;
+        }
+        self.ultimo_chequeo = Instant::now();
+        for indice in 0..2 {
+            if self.zonas[indice].spec.is_local() || self.enlace[indice] != EstadoZona::Conectada {
+                continue;
+            }
+            if !self.zonas[indice].backend.viva() {
+                self.marcar_perdida(indice, "el enlace se cerró");
+            }
+        }
+    }
+
+    /// Anota que una zona perdió el enlace y programa el primer reintento.
+    ///
+    /// Si había una copia en curso, la tanda queda marcada para retomarse
+    /// cuando el enlace vuelva (los `.part` reanudan donde quedaron).
+    fn marcar_perdida(&mut self, indice: usize, motivo: impl Into<String>) {
+        if self.enlace[indice] != EstadoZona::Conectada {
+            return;
+        }
+        let motivo = motivo.into();
+        // Si había una tanda copiando, o acaba de fallar (el worker puede haber
+        // terminado antes de que el chequeo viera el enlace muerto), se retoma
+        // cuando el enlace vuelva.
+        if self.reanudar_tanda.is_none() {
+            if let Some(run) = &self.transfer {
+                self.reanudar_tanda = Some(run.mode);
+            } else if self.hay_fallos_recientes() {
+                self.reanudar_tanda = self.ultima_tanda;
+            }
+        }
+        self.enlace[indice] = EstadoZona::Perdida {
+            motivo: motivo.clone(),
+        };
+        let zona = self.panes[indice].zone.title();
+        match self.zonas[indice].spec.transport {
+            TransportHint::Direct => self.set_message(format!(
+                "{zona} sin conexión: {motivo} · el enlace directo se reabre con Ctrl-R"
+            )),
+            _ => self.set_message(format!("{zona} sin conexión: {motivo} · F3 reintenta")),
+        }
+        self.programar_reintento(indice);
+        self.redraw = true;
+    }
+
+    /// Arma el reintento automático de una zona: el primero sale tras la espera
+    /// inicial, así la cabecera llega a mostrar «sin conexión».
+    fn programar_reintento(&mut self, indice: usize) {
+        if self.reconexiones[indice].is_some()
+            || self.zonas[indice].spec.transport == TransportHint::Direct
+        {
+            return;
+        }
+        self.reconexiones[indice] = Some(Reconexion {
+            intento: 0,
+            proximo: Instant::now() + ESPERAS_ENLACE[0],
+            en_curso: None,
+        });
+    }
+
+    fn atender_reconexiones(&mut self) {
+        for indice in 0..2 {
+            self.atender_reconexion(indice);
+        }
+    }
+
+    /// Bombea el reintento de una zona: mira cómo terminó el intento en curso y
+    /// lanza el siguiente cuando toca. El hilo es el que hace el probe/deploy;
+    /// acá sólo se drena, como con cualquier worker.
+    fn atender_reconexion(&mut self, indice: usize) {
+        let Some(mut reconexion) = self.reconexiones[indice].take() else {
+            return;
+        };
+        let mut resultado = None;
+        if let Some((intento, rx)) = &reconexion.en_curso {
+            match rx.try_recv() {
+                Ok(res) => resultado = Some((*intento, res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.reconexiones[indice] = Some(reconexion);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    resultado = Some((
+                        *intento,
+                        Err("el reintento terminó sin avisar".to_string()),
+                    ));
+                }
+            }
+        }
+
+        if let Some((intento, res)) = resultado {
+            reconexion.en_curso = None;
+            match res {
+                Ok(zona) => {
+                    self.reconexion_lograda(indice, zona);
+                    return;
+                }
+                Err(motivo) => {
+                    if intento >= INTENTOS_ENLACE {
+                        // Se deja esperando `F3`: seguir reintentando para
+                        // siempre es ruido y gasta el servidor.
+                        self.enlace[indice] = EstadoZona::Perdida {
+                            motivo: motivo.clone(),
+                        };
+                        self.set_message(format!(
+                            "{}: no volvió tras {INTENTOS_ENLACE} intentos ({motivo}) · F3 reintenta",
+                            self.panes[indice].zone.title()
+                        ));
+                        self.redraw = true;
+                        return;
+                    }
+                    let espera =
+                        ESPERAS_ENLACE[(intento as usize - 1).min(ESPERAS_ENLACE.len() - 1)];
+                    reconexion.proximo = Instant::now() + espera;
+                    self.enlace[indice] = EstadoZona::Perdida { motivo };
+                    self.redraw = true;
+                }
+            }
+        }
+
+        if Instant::now() >= reconexion.proximo {
+            let motivo = match &self.enlace[indice] {
+                EstadoZona::Perdida { motivo }
+                | EstadoZona::Reconectando { motivo, .. } => motivo.clone(),
+                EstadoZona::Conectada => String::new(),
+            };
+            let intento = reconexion.intento + 1;
+            reconexion.intento = intento;
+            reconexion.en_curso = Some((intento, self.lanzar_reintento(indice)));
+            self.enlace[indice] = EstadoZona::Reconectando { intento, motivo };
+            self.redraw = true;
+        }
+        self.reconexiones[indice] = Some(reconexion);
+    }
+
+    /// Lanza la resolución de la zona en un hilo: probe, deploy y login pueden
+    /// tardar y la TUI no se congela por eso.
+    fn lanzar_reintento(&self, indice: usize) -> std::sync::mpsc::Receiver<Result<Zona, String>> {
+        let spec = self.zonas[indice].spec.clone();
+        let opciones = self.remotas.clone();
+        let (envio, recibo) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let resultado = match Zona::resolver(spec, &opciones) {
+                Ok(zona) if zona.error.is_none() && !zona.pide_password => Ok(zona),
+                // Con contraseña pendiente no hay enlace útil y acá no hay
+                // terminal donde pedirla: cuenta como intento fallido.
+                Ok(zona) => Err(zona
+                    .error
+                    .or_else(|| zona.pide_password.then(|| "pide contraseña".to_string()))
+                    .unwrap_or_else(|| "sin enlace".to_string())),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = envio.send(resultado);
+        });
+        recibo
+    }
+
+    /// El enlace volvió: la zona reemplaza a la caída y el panel se recarga.
+    fn reconexion_lograda(&mut self, indice: usize, zona: Zona) {
+        let cwd = zona.cwd.clone();
+        self.zonas[indice] = zona;
+        self.panes[indice] = Pane::empty(self.panes[indice].zone, cwd);
+        self.enlace[indice] = EstadoZona::Conectada;
+        self.status_history.clear();
+        self.reload_pane(indice);
+        self.avisar_zonas();
+        self.set_message(format!(
+            "{}: enlace restablecido",
+            self.panes[indice].zone.title()
+        ));
+    }
+
+    /// ¿Hay elementos que fallaron hace poco? Es la huella de una tanda
+    /// cortada: el enlace se mira cada [`CHEQUEO_ENLACE`] y el worker pudo
+    /// haber terminado de fallar antes.
+    fn hay_fallos_recientes(&self) -> bool {
+        let ahora = SystemTime::now();
+        self.queue.iter().any(|item| {
+            item.state == JobState::Failed
+                && item.finished_at.is_some_and(|at| {
+                    ahora
+                        .duration_since(at)
+                        .is_ok_and(|edad| edad < Duration::from_secs(120))
+                })
+        })
+    }
+
+    /// Con todas las zonas conectadas, retoma la tanda que quedó cortada.
+    ///
+    /// `start_transfer` ya devuelve los fallidos a pendientes y la copia reanuda
+    /// con el `.part`: lo que se pidió es «relanzar desde donde quedó».
+    fn retomar_tanda(&mut self) {
+        let Some(mode) = self.reanudar_tanda else {
+            return;
+        };
+        if self.enlace.iter().any(|estado| *estado != EstadoZona::Conectada) {
+            return;
+        }
+        // El worker anterior puede estar cerrando todavía; se espera.
+        if self.is_busy() {
+            return;
+        }
+        self.reanudar_tanda = None;
+        let quedan = self.queue.iter().any(|item| {
+            matches!(
+                item.state,
+                JobState::Failed | JobState::Cancelled | JobState::Pending | JobState::Running
+            )
+        });
+        if !quedan {
+            return;
+        }
+        self.set_message("el enlace volvió: se retoma la tanda");
+        self.start_transfer(mode);
     }
 
     /// Con las zonas ya resueltas: es el punto de entrada de los tests (un
     /// backend propio por zona) y lo que usa [`App::con_zones`].
     pub fn con_zonas(config: Config, zonas: [Zona; 2]) -> io::Result<Self> {
         let [izquierda, derecha] = zonas;
+        // Una zona que no logró enlace arranca «sin conexión» y con reintento
+        // programado: es lo mismo que una caída, pero al revés.
+        let enlace = [estado_de_enlace(&izquierda), estado_de_enlace(&derecha)];
         let mut app = Self {
             panes: [
                 Pane::empty(Zone::Left, izquierda.cwd.clone()),
@@ -987,12 +1329,21 @@ impl App {
             artefactos: Vec::new(),
             pending_mode: None,
             queue_return: None,
+            vista_uso: None,
             session_started: None,
             session_wall: None,
             session_filter: None,
             status_history: VecDeque::new(),
             status_view: None,
             vista_boveda: None,
+            vista_conexion: None,
+            conexion_pendiente: None,
+            enlace,
+            reconexiones: [None, None],
+            // Así el primer chequeo no sale en el arranque mismo.
+            ultimo_chequeo: Instant::now(),
+            reanudar_tanda: None,
+            ultima_tanda: None,
             boveda_abierta: None,
             quit_after_cancel: None,
             last_status: None,
@@ -1001,6 +1352,11 @@ impl App {
         app.reload_pane(0);
         app.reload_pane(1);
         app.avisar_zonas();
+        for indice in 0..2 {
+            if matches!(app.enlace[indice], EstadoZona::Perdida { .. }) {
+                app.programar_reintento(indice);
+            }
+        }
         Ok(app)
     }
 
@@ -1999,8 +2355,16 @@ impl App {
     /// Espera máxima del bucle antes de volver a mirar el estado. `None`
     /// bloquea hasta que llegue un evento de la terminal.
     pub fn poll_timeout(&self) -> Option<Duration> {
+        if self
+            .vista_uso
+            .as_ref()
+            .is_some_and(crate::usage::VistaUso::escaneando)
+        {
+            return Some(crate::usage::PROGRESO);
+        }
         if self.is_busy()
             || self.deep_scan.is_some()
+            || self.reconexiones.iter().any(Option::is_some)
             || self
                 .vista_boveda
                 .as_ref()
@@ -2008,8 +2372,17 @@ impl App {
         {
             return Some(TICK);
         }
-        let (_, at) = self.message.as_ref()?;
-        Some(MESSAGE_LIFETIME.saturating_sub(at.elapsed()).min(TICK))
+        let mut espera = self
+            .message
+            .as_ref()
+            .map(|(_, at)| MESSAGE_LIFETIME.saturating_sub(at.elapsed()).min(TICK));
+        // Con zonas remotas hay que despertar aunque no pase nada: es lo que
+        // detecta un enlace caído sin esperar a que el operador toque una tecla.
+        if self.zonas.iter().any(|zona| !zona.spec.is_local()) {
+            let chequeo = CHEQUEO_ENLACE.saturating_sub(self.ultimo_chequeo.elapsed());
+            espera = Some(espera.map_or(chequeo, |espera| espera.min(chequeo)));
+        }
+        espera
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -2019,6 +2392,16 @@ impl App {
         // graba si hay cambios.
         if self.vista_boveda.is_some() {
             self.tecla_boveda(key);
+            return;
+        }
+        // El formulario de conexión también es modal: se queda con todo.
+        if self.vista_conexion.is_some() {
+            self.tecla_conexion(key);
+            return;
+        }
+        // El uso de disco (`d`) es una pantalla modal más.
+        if self.vista_uso.is_some() {
+            self.tecla_uso(key);
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -2130,6 +2513,9 @@ impl App {
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_decompress_dialog()
             }
+            KeyCode::Char('d') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.abrir_vista_uso()
+            }
             KeyCode::Char('z') => self.toggle_maximized(),
             KeyCode::Esc => self.escape(),
             KeyCode::Tab | KeyCode::BackTab => self.cycle_focus(),
@@ -2167,6 +2553,10 @@ impl App {
             KeyCode::Char('v') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.abrir_vista_boveda()
             }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.abrir_vista_conexion()
+            }
+            KeyCode::F(3) => self.reconectar_ahora(),
             KeyCode::F(7) => self.open_create_dialog(NewKind::Dir),
             KeyCode::F(8) => {
                 if self.focus == Focus::Queue {
@@ -2252,6 +2642,325 @@ impl App {
                 self.set_message(aviso);
             }
         }
+    }
+
+    /// `d`: uso en disco de la carpeta del panel, al estilo `ncdu`.
+    ///
+    /// La medición usa el backend de la zona: en remoto es la instancia del otro
+    /// extremo, que lista cada carpeta; el recorrido corre en un hilo y la
+    /// pantalla se va llenando mientras tanto.
+    fn abrir_vista_uso(&mut self) {
+        if self.vista_uso.is_some() {
+            return;
+        }
+        let indice = match self.focus {
+            Focus::Left => 0,
+            Focus::Right => 1,
+            Focus::Queue => {
+                self.set_message("el uso de disco se mide desde un panel: Tab hasta Zona 1 o Zona 2");
+                return;
+            }
+        };
+        // Otro recorrido o una copia en curso compite por el mismo canal.
+        if self.is_busy() || self.deep_scan.is_some() {
+            self.set_message("hay una operación en curso: esperá o cancelá con Esc antes de medir");
+            return;
+        }
+        let carpeta = self.panes[indice].cwd.clone();
+        let backend = self.backend_arc(&carpeta);
+        self.vista_uso = Some(crate::usage::VistaUso::nueva(
+            indice,
+            carpeta,
+            backend,
+            self.deep_limit,
+        ));
+        self.redraw = true;
+    }
+
+    /// Teclas de la pantalla de uso de disco (modal).
+    fn tecla_uso(&mut self, key: KeyEvent) {
+        let Some(mut vista) = self.vista_uso.take() else {
+            return;
+        };
+        match vista.tecla(key) {
+            crate::usage::Accion::Nada => self.vista_uso = Some(vista),
+            crate::usage::Accion::Cerrar => {}
+            crate::usage::Accion::Medir(carpeta) => {
+                let backend = self.backend_arc(&carpeta);
+                vista.medir(carpeta, backend, self.deep_limit);
+                self.vista_uso = Some(vista);
+            }
+        }
+        self.redraw = true;
+    }
+
+    /// `Ctrl-R`: formulario de conexión para el panel con foco.
+    ///
+    /// Arma una zona remota con los mismos datos del CLI (y completa con lo que
+    /// ya diga `ssh -G` y la bóveda). Se abre sobre un panel, no sobre la cola,
+    /// y no se permite con una operación en curso: los elementos de la cola
+    /// apuntan a la zona vieja.
+    fn abrir_vista_conexion(&mut self) {
+        if self.vista_conexion.is_some() {
+            return;
+        }
+        let indice = match self.focus {
+            Focus::Left => 0,
+            Focus::Right => 1,
+            Focus::Queue => {
+                self.set_message("la conexión se abre desde un panel: Tab hasta Zona 1 o Zona 2");
+                return;
+            }
+        };
+        if self.is_busy() {
+            self.set_message(
+                "hay una operación en curso: esperá o cancelá con Esc antes de cambiar la conexión",
+            );
+            return;
+        }
+        let spec = self.zonas[indice].spec.clone();
+        let actual = match &spec.location {
+            Location::Local(path) => format!("{} (local)", path.display()),
+            Location::Remote { .. } => {
+                format!("{} · {}", spec.to_uri(), self.zonas[indice].modo)
+            }
+        };
+        self.vista_conexion = Some(crate::alta_conexion::FormConexion::nueva(
+            indice,
+            &spec,
+            actual,
+            crate::remote::ssh_hosts::hosts(),
+            self.boveda_abierta.as_ref(),
+        ));
+        self.redraw = true;
+    }
+
+    /// Teclas del formulario de conexión (modal).
+    fn tecla_conexion(&mut self, key: KeyEvent) {
+        let Some(mut vista) = self.vista_conexion.take() else {
+            return;
+        };
+        match vista.tecla(key) {
+            Accion::Nada => self.vista_conexion = Some(vista),
+            Accion::Cerrar => {}
+            // Resolver el destino es un `ssh -G` (local, con tope): por eso va
+            // al aceptar el alias y no en cada tecla.
+            Accion::Completar => {
+                vista.completar(&SshRunner::new(), self.boveda_abierta.as_ref());
+                self.vista_conexion = Some(vista);
+            }
+            Accion::Conectar => match vista.construir(self.remotas.no_deploy) {
+                Ok(conexion) => {
+                    // El aviso queda puesto antes de bloquear: el bucle dibuja
+                    // una vez y recién después conecta.
+                    self.message = Some((
+                        format!("conectando a {}…", conexion.spec.to_uri()),
+                        Instant::now(),
+                    ));
+                    self.conexion_pendiente = Some((vista.indice, conexion));
+                }
+                Err(motivo) => {
+                    vista.aviso = Some(motivo);
+                    self.vista_conexion = Some(vista);
+                }
+            },
+        }
+        self.redraw = true;
+    }
+
+    /// Conexión confirmada en el formulario, lista para aplicar. El bucle la
+    /// toma después de dibujar el aviso.
+    pub fn tomar_conexion_pendiente(&mut self) -> Option<(usize, crate::alta_conexion::Conexion)> {
+        self.conexion_pendiente.take()
+    }
+
+    /// Aplica una conexión del formulario: resuelve el destino como el
+    /// arranque, guarda la clave, intenta root y reemplaza la zona del panel.
+    pub fn aplicar_conexion(
+        &mut self,
+        indice: usize,
+        mut conexion: crate::alta_conexion::Conexion,
+    ) {
+        let Some(endpoint) = conexion.spec.endpoint().cloned() else {
+            self.set_message("la conexión no tiene un destino remoto");
+            return;
+        };
+        // La misma resolución que hace el arranque: la cabecera muestra
+        // `alias → user@host:puerto` y la bóveda encuentra la entrada por el
+        // hostname o por la IP.
+        cli::resolver_zona(&mut conexion.spec, &SshRunner::new());
+        let resuelto = conexion.spec.resuelto.clone();
+        if let Some(clave) = conexion.clave.clone() {
+            self.remotas.credenciales.guardar(&endpoint, clave);
+        }
+        let root = match conexion.raiz.clone() {
+            Some(comando) => self.escalar(&endpoint, &comando, resuelto.as_ref()),
+            None => None,
+        };
+        if let Err(error) = self.abrir_zona(indice, conexion.spec) {
+            self.set_message(format!("no se pudo abrir la zona: {error}"));
+            return;
+        }
+        // La recolección, como en el arranque: sólo lo que quedó conectado
+        // (sin error y sin contraseña pendiente) vuelve a la bóveda.
+        let conectada = self.zonas[indice].error.is_none() && !self.zonas[indice].pide_password;
+        if conectada {
+            self.recordar_en_boveda(&endpoint, resuelto.as_ref(), root.as_ref());
+        }
+        if self.zonas[indice].pide_password {
+            self.set_message(format!(
+                "{} pide contraseña: escribila en Ctrl-R (campo Clave) o guardala en la bóveda",
+                self.panes[indice].zone.title()
+            ));
+        }
+    }
+
+    /// Escalada a root pedida en el formulario.
+    ///
+    /// Mismo orden de claves que el arranque: la de root de la bóveda (puede
+    /// ser distinta), después la de SSH. Sin ninguna y con un comando que la
+    /// pide, se avisa y la zona se abre sin root: acá no hay terminal donde
+    /// teclear otra.
+    fn escalar(
+        &mut self,
+        endpoint: &crate::remote::EndpointId,
+        comando: &str,
+        resuelto: Option<&crate::remote::Resuelto>,
+    ) -> Option<escalada::Eleccion> {
+        let runner = SshRunner::new();
+        let mut ssh = SshOptions::from_endpoint(endpoint);
+        ssh.no_deploy = self.remotas.no_deploy;
+        ssh.password = self.remotas.credenciales.password(endpoint);
+
+        let mut candidatas = self.claves_de_root(endpoint, resuelto);
+        if candidatas.is_empty() {
+            if !escalada::no_pide_clave(comando) {
+                self.set_message(format!(
+                    "root con «{comando}»: no hay clave de sudo (escribila en el formulario o guardala en la bóveda)"
+                ));
+                return None;
+            }
+            // `sudo -n` no pide clave: se verifica igual y `escalar_con_clave`
+            // ignora esta vacía.
+            candidatas.push(Secreto::nuevo(""));
+        }
+        let mut rechazada = false;
+        for clave in &candidatas {
+            match escalada::escalar_con_clave(&runner, endpoint, &ssh, comando, clave) {
+                Ok(escalada::Intento::Listo(eleccion)) => {
+                    self.remotas.escaladas.guardar(endpoint, eleccion.clone());
+                    self.set_message(format!(
+                        "{}: el servidor remoto corre como root («{comando}»)",
+                        endpoint.host_port()
+                    ));
+                    return Some(eleccion);
+                }
+                Ok(escalada::Intento::ClaveMala) => rechazada = true,
+                Err(error) => {
+                    self.set_message(format!(
+                        "root con «{comando}»: {error}; la zona se abre sin root"
+                    ));
+                    return None;
+                }
+            }
+        }
+        // `sudo -n` no tiene clave que rechazar: si llegó acá, el motivo ya
+        // está en el mensaje de `escalar_con_clave`.
+        if rechazada {
+            self.set_message(format!(
+                "root con «{comando}»: la clave de sudo fue rechazada; la zona se abre sin root"
+            ));
+        }
+        None
+    }
+
+    /// Lo que la conexión dejó verificado vuelve a la bóveda abierta.
+    ///
+    /// La clave se guarda sólo si el enlace quedó establecido (el llamador ya
+    /// lo comprobó) y no era la que la bóveda ya tenía; root, con el comando
+    /// elegido. La entrada se busca por los identificadores resueltos (alias,
+    /// `HostName` e IPs) y el usuario con el que entra `ssh`, igual que el
+    /// arranque: así `Ctrl-R` deja la bóveda al día sin salir de la sesión.
+    fn recordar_en_boveda(
+        &mut self,
+        endpoint: &crate::remote::EndpointId,
+        resuelto: Option<&crate::remote::Resuelto>,
+        root: Option<&escalada::Eleccion>,
+    ) {
+        let Some(boveda) = self.boveda_abierta.as_mut() else {
+            return;
+        };
+        let ids = ssh_config::identificadores(endpoint, resuelto);
+        let usuario = ssh_config::usuario_efectivo(endpoint, resuelto);
+        let clave = self.remotas.credenciales.password(endpoint);
+        let mut avisos: Vec<String> = Vec::new();
+
+        if let Some(clave) = clave {
+            match usuario {
+                // Si la bóveda ya tiene esa clave no se reescribe el archivo
+                // (cada guardado es un Argon2id y una escritura atómica).
+                Some(usuario) => {
+                    let ya_esta = boveda
+                        .credencial(&ids, Some(&usuario))
+                        .is_some_and(|guardada| guardada.clave == clave.as_str());
+                    if !ya_esta {
+                        if let Err(error) = boveda.guardar_credencial(&ids, &usuario, clave.as_str())
+                        {
+                            avisos.push(format!(
+                                "no se pudo guardar la clave en la bóveda: {error}"
+                            ));
+                        }
+                    }
+                }
+                None => avisos.push(
+                    "no sé con qué usuario entró; la clave no se guardó en la bóveda".to_string(),
+                ),
+            }
+        }
+
+        if let Some(root) = root {
+            let de_ssh = self.remotas.credenciales.password(endpoint);
+            let guardado = boveda.recordar_root(
+                &ids,
+                &root.comando,
+                root.password.as_ref().map(Secreto::as_str),
+                de_ssh.as_ref().map(Secreto::as_str),
+            );
+            if let Err(error) = guardado {
+                avisos.push(format!("no se pudo guardar root en la bóveda: {error}"));
+            }
+        }
+
+        if !avisos.is_empty() {
+            self.set_message(avisos.join(" · "));
+        }
+    }
+
+    /// Claves a probar para `sudo`: la de root de la bóveda y la de SSH, sin
+    /// repetir la misma dos veces.
+    fn claves_de_root(
+        &self,
+        endpoint: &crate::remote::EndpointId,
+        resuelto: Option<&crate::remote::Resuelto>,
+    ) -> Vec<Secreto> {
+        let ids = ssh_config::identificadores(endpoint, resuelto);
+        let de_boveda = self
+            .boveda_abierta
+            .as_ref()
+            .and_then(|boveda| boveda.entrada_por(&ids))
+            .and_then(|entrada| entrada.clave_root())
+            .map(Secreto::nuevo);
+        let de_ssh = self.remotas.credenciales.password(endpoint);
+        let mut candidatas: Vec<Secreto> = Vec::new();
+        for clave in [de_boveda, de_ssh].into_iter().flatten() {
+            if !candidatas
+                .iter()
+                .any(|otra| otra.as_str() == clave.as_str())
+            {
+                candidatas.push(clave);
+            }
+        }
+        candidatas
     }
 
     /// `e`: expande la barra de estado al histórico navegable y la colapsa.
@@ -3095,6 +3804,7 @@ impl App {
     }
 
     fn spawn_transfer(&mut self, mode: Mode) {
+        self.ultima_tanda = Some(mode);
         let session_filter = self.session_filter.as_deref();
         let active: Vec<usize> = self
             .queue
@@ -3864,6 +4574,14 @@ impl App {
 
     pub fn tick(&mut self) {
         self.expire_message();
+        self.vigilar_enlaces();
+        self.atender_reconexiones();
+        self.retomar_tanda();
+        if let Some(vista) = &mut self.vista_uso {
+            if vista.tick() {
+                self.redraw = true;
+            }
+        }
         self.poll_deep_scan();
         if let Some(vista) = &mut self.vista_boveda {
             let revelando = vista.revelando();
@@ -4447,6 +5165,16 @@ fn ruta_local(location: &Location) -> &Path {
     location.local_path().unwrap_or_else(|| Path::new(""))
 }
 
+/// Estado de enlace con el que arranca (o se reemplaza) una zona.
+fn estado_de_enlace(zona: &Zona) -> EstadoZona {
+    match &zona.error {
+        Some(motivo) => EstadoZona::Perdida {
+            motivo: motivo.clone(),
+        },
+        None => EstadoZona::Conectada,
+    }
+}
+
 /// Falla del backend como `io::Error`: los caminos de recarga de `app` siguen
 /// siendo `io::Result` (la UI sólo muestra el texto).
 fn io_de(error: FsError) -> io::Error {
@@ -4876,6 +5604,377 @@ mod tests {
             !control_llamado.load(Ordering::SeqCst),
             "el canal de control no debía comprimir"
         );
+    }
+
+    /// Backend remoto de mentira: no habla con nadie y dice si está vivo.
+    struct RemotoCaido {
+        vivo: Arc<AtomicBool>,
+    }
+
+    impl FsBackend for RemotoCaido {
+        fn viva(&self) -> bool {
+            self.vivo.load(Ordering::SeqCst)
+        }
+
+        fn list(&self, _dir: &Location, _hidden: bool) -> Result<Vec<Entry>, FsError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn zona_remota(vivo: Arc<AtomicBool>) -> Zona {
+        use crate::remote::endpoint::EndpointId;
+        use crate::remote::location::RemotePath;
+
+        let endpoint = EndpointId::parse("h").unwrap();
+        let raiz = Location::remote(endpoint, RemotePath::new("/r").unwrap());
+        Zona {
+            spec: ZoneSpec {
+                location: raiz.clone(),
+                transport: TransportHint::Ssh,
+                home: false,
+                resuelto: None,
+            },
+            backend: Arc::new(RemotoCaido { vivo }),
+            bulk: None,
+            bulk_modo: None,
+            modo: "enlace SSH".to_string(),
+            error: None,
+            pide_password: false,
+            usuario_remoto: None,
+            cwd: raiz,
+        }
+    }
+
+    fn zona_local_en(dir: &Path) -> Zona {
+        Zona {
+            spec: ZoneSpec::local(dir),
+            backend: Arc::new(LocalBackend::new()),
+            bulk: None,
+            bulk_modo: None,
+            modo: "local".to_string(),
+            error: None,
+            pide_password: false,
+            usuario_remoto: None,
+            cwd: Location::local(dir),
+        }
+    }
+
+    /// App con la Zona 2 remota y el chequeo de enlaces ya vencido, para que el
+    /// primer `tick` mire el enlace.
+    fn app_con_remoto(vivo: Arc<AtomicBool>) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::con_zonas(
+            config(dir.path(), dir.path()),
+            [zona_local_en(dir.path()), zona_remota(vivo)],
+        )
+        .unwrap();
+        app.ultimo_chequeo = Instant::now() - CHEQUEO_ENLACE;
+        (dir, app)
+    }
+
+    fn pantalla(app: &mut App) -> String {
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, app))
+            .expect("el backend de test no falla");
+        let buffer = terminal.backend().buffer();
+        let mut texto = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                texto.push_str(buffer[(x, y)].symbol());
+            }
+            texto.push('\n');
+        }
+        texto
+    }
+
+    /// Espera a que la vista de uso termine de medir.
+    fn esperar_uso(app: &mut App) {
+        for _ in 0..400 {
+            app.tick();
+            let escaneando = app
+                .vista_uso
+                .as_ref()
+                .is_some_and(crate::usage::VistaUso::escaneando);
+            if !escaneando {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("la medición no terminó");
+    }
+
+    #[test]
+    fn la_d_abre_el_uso_de_disco_y_q_cierra_la_vista_no_la_app() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('d'));
+        let vista = app.vista_uso.as_ref().expect("la vista se abrió");
+        assert_eq!(vista.indice, 0);
+        esperar_uso(&mut app);
+
+        // `q` adentro cierra la pantalla (no la aplicación).
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.vista_uso.is_none());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn desde_la_cola_no_se_abre_el_uso_de_disco() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.vista_uso.is_none());
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|(texto, _)| texto.contains("desde un panel")),
+            "{:?}",
+            app.message
+        );
+    }
+
+    #[test]
+    fn el_uso_de_disco_baja_y_sube_una_carpeta() {
+        let (dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('d'));
+        esperar_uso(&mut app);
+
+        // `izquierda/` tiene `uno.txt` (3 B) y `carpeta/` (vacía): primero el
+        // archivo, después la carpeta.
+        let vista = app.vista_uso.as_ref().unwrap();
+        assert_eq!(vista.nivel().medicion.hijos.len(), 2);
+        assert_eq!(vista.nivel().medicion.hijos[0].nombre, "uno.txt");
+        assert_eq!(vista.nivel().medicion.total, 3);
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        esperar_uso(&mut app);
+        let vista = app.vista_uso.as_ref().unwrap();
+        assert!(
+            vista.carpeta().to_string().ends_with("carpeta"),
+            "{}",
+            vista.carpeta()
+        );
+        assert!(vista.nivel().medicion.hijos.is_empty());
+
+        press(&mut app, KeyCode::Left);
+        let vista = app.vista_uso.as_ref().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(vista.carpeta().local_path().unwrap()).unwrap(),
+            std::fs::canonicalize(dir.path().join("izquierda")).unwrap()
+        );
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.vista_uso.is_none());
+    }
+
+    #[test]
+    fn un_enlace_que_murio_se_marca_y_la_cabecera_lo_dice() {
+        let vivo = Arc::new(AtomicBool::new(false));
+        let (_dir, mut app) = app_con_remoto(Arc::clone(&vivo));
+        assert_eq!(app.enlace[1], EstadoZona::Conectada);
+
+        app.tick();
+        assert!(matches!(app.enlace[1], EstadoZona::Perdida { .. }));
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|(texto, _)| texto.contains("sin conexión")),
+            "la barra no avisó la caída: {:?}",
+            app.message
+        );
+        // El reintento automático quedó armado, pero todavía no salió.
+        let reconexion = app.reconexiones[1].as_ref().expect("reintento armado");
+        assert_eq!(reconexion.intento, 0);
+        assert!(reconexion.proximo > Instant::now());
+
+        let pantalla = pantalla(&mut app);
+        assert!(pantalla.contains("Zona 2"), "{pantalla}");
+        assert!(pantalla.contains("(sin conexión)"), "{pantalla}");
+    }
+
+    #[test]
+    fn una_zona_que_habla_no_se_toca() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(true)));
+        app.tick();
+        assert_eq!(app.enlace[1], EstadoZona::Conectada);
+        assert!(app.reconexiones[1].is_none());
+    }
+
+    #[test]
+    fn un_reintento_que_falla_espera_y_queda_en_la_cabecera() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(false)));
+        app.tick(); // detecta la caída
+
+        // Primer intento lanzado (el receptor es de mentira: no hay red).
+        let (envio, recibo) = std::sync::mpsc::channel();
+        app.reconexiones[1] = Some(Reconexion {
+            intento: 1,
+            proximo: Instant::now(),
+            en_curso: Some((1, recibo)),
+        });
+        envio.send(Err("sin ruta al host".to_string())).unwrap();
+        app.tick();
+
+        assert!(matches!(app.enlace[1], EstadoZona::Perdida { .. }));
+        let reconexion = app.reconexiones[1].as_ref().expect("sigue reintentando");
+        assert!(reconexion.en_curso.is_none(), "el intento terminó");
+        assert!(
+            reconexion.proximo > Instant::now(),
+            "no se espera antes del próximo intento"
+        );
+
+        // Ya en curso, la cabecera lo dice con el número de intento.
+        app.enlace[1] = EstadoZona::Reconectando {
+            intento: 2,
+            motivo: "sin ruta al host".to_string(),
+        };
+        let pantalla = pantalla(&mut app);
+        assert!(pantalla.contains("(reconectando 2/3…)"), "{pantalla}");
+    }
+
+    #[test]
+    fn tras_los_intentos_se_queda_esperando_f3() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(false)));
+        app.tick();
+
+        let (envio, recibo) = std::sync::mpsc::channel();
+        app.reconexiones[1] = Some(Reconexion {
+            intento: INTENTOS_ENLACE,
+            proximo: Instant::now(),
+            en_curso: Some((INTENTOS_ENLACE, recibo)),
+        });
+        envio
+            .send(Err("el servidor no contesta".to_string()))
+            .unwrap();
+        app.tick();
+
+        assert!(matches!(app.enlace[1], EstadoZona::Perdida { .. }));
+        assert!(app.reconexiones[1].is_none(), "no se reintenta para siempre");
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|(texto, _)| texto.contains("F3 reintenta")),
+            "{:?}",
+            app.message
+        );
+    }
+
+    #[test]
+    fn un_reintento_que_anda_reemplaza_la_zona() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(false)));
+        app.tick();
+
+        let (envio, recibo) = std::sync::mpsc::channel();
+        app.reconexiones[1] = Some(Reconexion {
+            intento: 1,
+            proximo: Instant::now(),
+            en_curso: Some((1, recibo)),
+        });
+        envio
+            .send(Ok(zona_remota(Arc::new(AtomicBool::new(true)))))
+            .unwrap();
+        app.tick();
+
+        assert_eq!(app.enlace[1], EstadoZona::Conectada);
+        assert!(app.reconexiones[1].is_none());
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|(texto, _)| texto.contains("restablecido")),
+            "{:?}",
+            app.message
+        );
+    }
+
+    #[test]
+    fn una_tanda_cortada_por_la_caida_se_relanza_al_volver() {
+        let (_dir, mut app) = setup();
+        let origen = app.panes[0].cwd.clone();
+        let destino = app.panes[1].cwd.clone();
+        app.queue.push(QueueItem {
+            source: origen.join("uno.txt").expect("ruta"),
+            target: destino.join("uno.txt").expect("ruta"),
+            is_dir: false,
+            size: 3,
+            files: 1,
+            action: Action::Overwrite,
+            state: JobState::Failed,
+            operation: Operation::Copy,
+            error: Some("el enlace se cerró".to_string()),
+            already_compressed: false,
+            finished_at: Some(SystemTime::now()),
+        });
+        assert!(app.hay_fallos_recientes(), "el fallo es de recién");
+
+        // Con una zona caída no se retoma todavía.
+        app.reanudar_tanda = Some(Mode::Copy);
+        app.enlace[0] = EstadoZona::Perdida {
+            motivo: "el enlace se cerró".to_string(),
+        };
+        app.tick();
+        assert!(app.reanudar_tanda.is_some(), "espera a que vuelva");
+
+        // Vuelve: la tanda se relanza (los `.part` reanudan).
+        app.enlace[0] = EstadoZona::Conectada;
+        app.ultima_tanda = Some(Mode::Copy);
+        app.tick();
+        assert!(app.reanudar_tanda.is_none(), "la tanda se retomó");
+        assert!(
+            app.transfer.is_some() || app.dialog.is_some(),
+            "no arrancó la copia"
+        );
+    }
+
+    #[test]
+    fn un_fallo_viejo_no_relanza_nada() {
+        let (_dir, mut app) = setup();
+        let origen = app.panes[0].cwd.clone();
+        app.queue.push(QueueItem {
+            source: origen.join("uno.txt").expect("ruta"),
+            target: origen.join("copia.txt").expect("ruta"),
+            is_dir: false,
+            size: 3,
+            files: 1,
+            action: Action::Overwrite,
+            state: JobState::Failed,
+            operation: Operation::Copy,
+            error: Some("otra cosa".to_string()),
+            already_compressed: false,
+            finished_at: Some(SystemTime::now() - Duration::from_secs(600)),
+        });
+        assert!(!app.hay_fallos_recientes());
+    }
+
+    #[test]
+    fn f3_avisa_cuando_no_hay_enlace_que_reconectar() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::F(3));
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|(texto, _)| texto.contains("es local")),
+            "{:?}",
+            app.message
+        );
+        assert!(app.reconexiones[0].is_none());
+    }
+
+    #[test]
+    fn f3_fuerza_el_intento_sin_esperar_el_ciclo() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(true)));
+        press(&mut app, KeyCode::Tab); // foco en la Zona 2 (remota)
+        press(&mut app, KeyCode::F(3));
+
+        let reconexion = app.reconexiones[1].as_ref().expect("reintento armado");
+        assert!(reconexion.proximo <= Instant::now(), "F3 no espera");
+        assert!(matches!(
+            app.enlace[1],
+            EstadoZona::Reconectando { intento: 1, .. }
+        ));
+        // Se corta el hilo de verdad antes de que hable con nadie.
+        app.reconexiones[1] = None;
     }
 
     #[test]

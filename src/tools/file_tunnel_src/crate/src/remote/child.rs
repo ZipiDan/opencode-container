@@ -246,6 +246,12 @@ impl FramedTransport for ChildTransport {
         hay_datos(self.salida.as_raw_fd(), limite)
     }
 
+    /// El `ssh` de la zona: si ya terminó, el enlace está muerto aunque nadie
+    /// haya leído el EOF. `try_wait` no bloquea.
+    fn viva(&mut self) -> bool {
+        self.is_running()
+    }
+
     /// Backlog del pipe que va al `ssh`: si `ssh` deja de drenar (enlace
     /// lento), el kernel acumula acá y el ajuste de nivel lo ve.
     fn backlog(&self) -> Option<u64> {

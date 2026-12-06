@@ -49,6 +49,12 @@ pub trait Canal<W: Wire>: Send {
     /// Bytes confirmados por el otro extremo, si el transporte lo informa.
     fn acked(&self) -> Option<u64>;
 
+    /// ¿El enlace sigue vivo? **No bloquea** y no consume tramas: lo consulta
+    /// la cabecera para marcar una zona caída antes de que falle una tecla.
+    fn viva(&mut self) -> bool {
+        true
+    }
+
     /// Tope de espera por lectura (R-1: un peer mudo no cuelga al llamador).
     fn set_read_timeout(&mut self, limite: Option<Duration>) -> Result<(), ProtocolError>;
 
@@ -85,6 +91,10 @@ impl<W: Wire + Limitables + Send, T: FramedTransport + Send> Canal<W> for Framed
 
     fn acked(&self) -> Option<u64> {
         FramedChannel::acked(self)
+    }
+
+    fn viva(&mut self) -> bool {
+        self.transport_mut().viva()
     }
 
     fn set_read_timeout(&mut self, limite: Option<Duration>) -> Result<(), ProtocolError> {

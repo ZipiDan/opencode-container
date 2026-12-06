@@ -204,8 +204,11 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `S` | Búsqueda profunda en subcarpetas (sólo paneles) |
 | `z` | Maximizar / restaurar la zona activa |
 | `Ctrl-Z` / `Ctrl-G` / `Ctrl-I` | Comprimir la cola pendiente en `.tar.zst` / `.tar.gz` / `.zip` |
+| `d` | Uso de disco de la carpeta, estilo `ncdu` (Enter baja, ← sube) |
 | `Ctrl-D` | Descomprimir el archivo bajo el cursor |
 | `Ctrl-S` | Abrir tu shell en la carpeta del panel |
+| `Ctrl-R` | Conectar una zona SSH nueva (o corregir la actual) en el panel con foco |
+| `F3` | Reconectar la zona con foco ahora (si se cayó, la reconexión automática ya la está intentando) |
 | `a` / `Insert` / `Del` | Agregar a la cola / agregar o quitar / quitar |
 | `Enter` | Entrar a la carpeta |
 | `p` | Cola: alternar pendientes / procesados |
@@ -260,6 +263,32 @@ al final.
 `.zip` extraen el contenido; `.gz` y `.zst` sueltos sacan un archivo único. No
 sobrescribe: omite lo que ya existe y te informa. Rechaza rutas con `..` o
 absolutas dentro del archivo (defensa contra *zip slip*).
+
+## Uso de disco (`d`)
+
+`d` abre una pantalla completa con lo que ocupa la carpeta del panel, ordenado
+de mayor a menor, como `ncdu`:
+
+```
+ uso de disco · Zona 1
+ /srv/app  ·  3.6 MB  ·  44 archivos · 4 carpetas
+   2.1 MB ██████████░░░░░░░░  58% ▸ cache/
+   1.0 MB █████░░░░░░░░░░░░░  28%   logs/
+ 300.0 kB █░░░░░░░░░░░░░░░░░   8%   suelto.iso
+```
+
+- **Navegación**: `↑`/`↓` (o `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), `Enter`/`→`/`l`
+  baja a la carpeta del cursor, `←`/`Backspace` sube (el nivel de arriba queda
+  medido: volver es instantáneo), `r` vuelve a medir, `Esc`/`q`/`d` sale.
+- **Progreso en vivo**: el recorrido corre en un hilo y la cabecera muestra
+  `Recorriendo… N entradas · X` con la evolución **cada segundo**; `Esc` lo corta.
+- **En remoto** usa el backend de la zona, es decir la instancia de
+  `file_tunnel` del otro extremo: cada carpeta es un `list` por el enlace (el
+  mismo camino que la búsqueda profunda `S`). No hay protocolo nuevo.
+- Cuenta el tamaño **aparente** (el `st_size` del listado) e incluye los
+  archivos ocultos, que es donde suele estar lo que ocupa. El tope de entradas
+  es el de `--deep-limit` (200 000; `0` = sin tope) y, si se alcanza, la
+  cabecera lo dice.
 
 ## Buscar
 
@@ -532,6 +561,72 @@ el archivo se escribe **una sola vez al cerrar la vista**; la cabecera muestra
 `● sin guardar` mientras haya algo pendiente. Si el guardado falla, la vista no
 se cierra: te muestra el error y podés reintentar. Las claves nunca salen en
 claro salvo con `Ctrl-V`, y `--dump-ui` sólo puede dibujar la máscara.
+
+### Conectar una zona desde la interfaz (`Ctrl-R`)
+
+`Ctrl-R` abre un formulario a pantalla completa para armar una zona remota (o
+corregir la del panel): no hace falta reiniciar con la ruta en la línea de
+comandos. Se aplica al panel con foco y es la **misma** spec del CLI, validada
+con el mismo parser, así que lo que arranca por argumentos también arranca
+desde acá.
+
+| Campo | Qué se pone |
+|---|---|
+| Destino | IP, host o alias. Acepta la zona completa (`user@host:2222:/ruta//via=bastion`, `ssh://…`, `file-tunnel://…`) y la reparte en los campos con `Enter` |
+| Usuario / Puerto | se proponen solos: el puerto es 22 y, al aceptar el destino, `ssh -G` dice usuario y puerto reales del config |
+| Ruta | carpeta donde abrir el panel; vacía = `$HOME` del remoto |
+| Saltos | `a,b` como `--jump` (`ssh -J`) |
+| Clave | la de SSH, enmascarada; si hay bóveda abierta se trae sola |
+| Root | `no`, `sudo -n`, `sudo`, `sudo -u root` o un comando propio (mismas opciones del arranque) |
+
+Arriba de los campos están las dos líneas de contexto: **actual** (qué tiene
+hoy el panel) y **bóveda** (el archivo y cuántas entradas, o que no está
+abierta).
+
+Mientras escribís el destino aparece una lista con los alias del config de `ssh`
+y los nombres de `known_hosts` (más los servidores de la bóveda) que coinciden
+en **cualquier** parte del nombre: `↑`/`↓` la recorren y `Enter` elige. La vista
+previa `Abrirá …` sigue al cursor —lo que escribiste puede ser un patrón que
+coincide con varios— y muestra la URI final, la misma que entrega `Q`; `F2`
+conecta a ese mismo y lo copia al campo. Al aceptar, `ssh -G` resuelve el alias
+y, si la bóveda está abierta, se completan la clave, el comando de root y la
+descripción de esa entrada.
+
+`F2` conecta (probe, deploy y login): mientras corre te digo `conectando…`. Si
+el servidor pide contraseña y no hay clave ni en el formulario ni en la bóveda,
+la zona queda con el motivo en la barra. Con la bóveda abierta, lo que la
+conexión deja **verificado** vuelve a ella: la clave que se usó (si no estaba)
+y el comando de root elegido, así la próxima vez no se vuelve a preguntar. `Esc`
+cancela y `Ctrl-R` no se abre con una operación en curso ni con el foco en la
+cola.
+
+### Si se cae el enlace (`F3` y reintento automático)
+
+Una zona remota se puede caer: se corta la VPN, el servidor reinicia, `ssh`
+muere. `file_tunnel` lo detecta sin que tengas que tocar nada —cada 2 s mira si
+el `ssh` de la zona sigue vivo (`FsBackend::viva`, que en el enlace consulta el
+proceso hijo y el estado del canal)— y lo muestra en la cabecera, antes de la
+ruta:
+
+```
+▸ Zona 1  (sin conexión) /srv/app → origen-read
+  Zona 2  (reconectando 2/3…) /home/yo
+```
+
+- **Automático**: al detectar la caída reintenta solo, hasta 3 veces, con espera
+  creciente (5 s y 15 s) y muestra `(reconectando N/3…)`. El reintento corre en
+  un hilo (`Zona::resolver` otra vez: probe, deploy y login), así que la TUI
+  sigue usable. Si vuelve, la zona se recarga y la barra dice `enlace
+  restablecido`.
+- **A mano**: `F3` reintenta ya la zona con foco, sin esperar el ciclo (también
+  sirve para «reiniciar» una que dice estar conectada).
+- Si no vuelve tras los 3 intentos queda `(sin conexión)` esperando `F3`.
+- **La copia que estaba corriendo se retoma**: los elementos que fallaron vuelven
+  a pendientes y la tanda se relanza cuando el enlace vuelve; los `.part`
+  reanudan desde el último byte bueno.
+- Los backends sin enlace persistente (`exec`) detectan la caída en la
+  operación, no por la encuesta; y un `file-tunnel://` (listener directo) no se
+  reconecta solo porque el token se pide por `stdin`: se reabre con `Ctrl-R`.
 
 ### Escalada a root
 

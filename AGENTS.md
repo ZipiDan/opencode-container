@@ -464,6 +464,8 @@ paso— y viaja en `src/tools/`.
   firma `By Calisto and BJ - Versión: <versión>` y `↑↓ Scroll` a la derecha),
   `Ctrl-S` entrega la terminal al shell del usuario (`$SHELL`) en la carpeta del
   panel y, al salir, recarga los paneles (una búsqueda profunda se conserva),
+  `Ctrl-R` abre el formulario de conexión de una zona remota en el panel con
+  foco (ver abajo),
   `F10`/`q` salen sin cambiar de carpeta, `Q` sale dejando la carpeta de la zona
   en `--cwd-file` para que el wrapper haga `cd` (con una tarea en curso los dos
   piden confirmación en un diálogo, porque salir la cancela; al confirmar se
@@ -559,6 +561,67 @@ paso— y viaja en `src/tools/`.
   suelta con `Ctrl-O` (cambio de archivo) o al salir del programa (zeroize).
   `--vault` la entrega al `App` con `entregar_boveda`. `v` no dispara en
   diálogos ni en campos de texto.
+- **Conexión desde la TUI (`Ctrl-R`)**: `alta_conexion.rs` es la máquina de
+  estados (campos, sugerencias, spec) y `ui/conexion.rs` el dibujo. Lo que se
+  arma **es** la spec del CLI: los campos sólo la guían y el texto compuesto se
+  valida con el mismo `cli::parse_zone`, así el formulario no puede aceptar algo
+  que el arranque rechazaría (mismas URI `ssh://`/`file-tunnel://`, `:/ruta`,
+  `//via=` y `$HOME` remoto con la ruta vacía). Campos: Destino, Usuario,
+  Puerto (propone el 22), Ruta, Saltos, Clave y Root. El destino acepta
+  `[user@]host[:puerto][:/ruta][//via=…]` escrito de una vez y lo reparte en los
+  campos al aceptar (`Enter`), resolviéndolo después con `ssh -G`
+  (`cli::resolver_zona`) para proponer usuario y puerto; escribir filtra la
+  lista de alias del config de `ssh` y de `known_hosts` (`remote::ssh_hosts`)
+  por cualquier parte del nombre, con `↑`/`↓` y `Enter` para elegir. Si hay
+  bóveda abierta (`--vault` o `v`), `Vault::buscar` completa usuario, clave
+  (enmascarada), el comando de root y la descripción con los identificadores
+  resueltos (alias, `HostName` e IPs). La cabecera muestra **actual** y
+  **bóveda** (archivo + `Vault::resumen_entradas`, o «no abierta»). Con la lista
+  abierta la vista previa y `F2` usan el **elemento con el cursor**
+  (`destino_efectivo`), no el patrón escrito, y al confirmar se copia al campo.
+  Root ofrece **la misma lista** del arranque (`escalada::ESCALADAS`) más
+  «comando propio», validado con `escalada::transparencia`. `F2` conecta:
+  `App::aplicar_conexion` resuelve el destino, guarda la clave en
+  `credenciales`, intenta root con `escalada::escalar_con_clave` (clave de root
+  de la bóveda primero, después la de SSH) y reemplaza la zona con
+  `App::abrir_zona` (el mismo camino que `reconectar`). Con el enlace ya
+  establecido (sin error ni contraseña pendiente) y la bóveda abierta, lo
+  verificado vuelve a ella: `guardar_credencial` si la clave no estaba y
+  `Vault::recordar_root` con el comando elegido. Es **bloqueante** a propósito:
+  el bucle de `main` dibuja el aviso antes de conectar. Sin clave y con un
+  servidor que la pide, la zona queda con el motivo en la barra (no hay terminal
+  para teclearla); con una operación en curso o con el foco en la cola no se abre.
+- **Uso de disco (`d`)**: `usage.rs` es la medición y la máquina de estados de
+  la pantalla (sin dibujo) y `ui/uso.rs` el dibujo, estilo `ncdu` (tamaño
+  alineado, barra proporcional, porcentaje, `/` en las carpetas). El recorrido
+  (`usage::spawn`) corre en un hilo con el `FsBackend` de la zona —el mismo
+  `list` por carpeta que `S`, así que en remoto es la instancia del otro extremo
+  y no hay protocolo nuevo— y arma por **hijo directo** bytes, archivos y
+  carpetas; informa `Event::Avance` cada `PROGRESO` (1 s) y `Event::Listo` con
+  la `Medicion` ordenada. `App::tick` drena el handle y, mientras mide,
+  `poll_timeout` despierta cada segundo (eso es lo que se ve actualizar).
+  Navegación con pila de niveles (`VistaUso::niveles`): `Enter`/`→`/`l` baja
+  (`Accion::Medir`, el `App` consigue el backend con `backend_arc`), `←` sube
+  sin volver a medir (el nivel queda cacheado), `r` remide, `Esc`/`q`/`d` sale y
+  cancela. Tope `--deep-limit` (`truncado` en la cabecera), archivos ocultos
+  incluidos y tamaño **aparente** (`st_size`; el protocolo no trae bloques).
+  `d` no se abre desde la cola ni con una operación en curso (comparten canal).
+- **Enlace caído y reconexión (`F3`)**: `FsBackend::viva()` (encuesta **no
+  bloqueante**, por defecto `true`; el enlace la responde con
+  `EnlaceBackend::is_open`, que además de `cerrado` consulta
+  `Canal::viva` → `FramedTransport::viva` → `ChildTransport::is_running`) y
+  `App::vigilar_enlaces` cada `CHEQUEO_ENLACE` (2 s, despertando el bucle con
+  `poll_timeout`) marcan `EstadoZona::{Conectada, Perdida, Reconectando}` por
+  panel; la cabecera (`ui::header::zone_line`) dibuja `(sin conexión)` en rojo o
+  `(reconectando N/3…)` en amarillo **antes** de la ruta. `F3`
+  (`App::reconectar_ahora`) fuerza el intento; si no, `marcar_perdida` programa
+  el automático (3 intentos, esperas de 5 s y 15 s) que corre en un hilo
+  (`lanzar_reintento` → `Zona::resolver`) y se drena en `tick`
+  (`atender_reconexiones`), igual que cualquier worker. Con el enlace caído en
+  medio de una copia, `reanudar_tanda` guarda el modo y `retomar_tanda` la
+  relanza cuando todas las zonas vuelven a estar conectadas (los `.part`
+  reanudan). `exec` (sin enlace persistente) lo detecta en la operación y un
+  `file-tunnel://` no se reconecta solo: el token se pide por `stdin`.
 - **Arquitectura**: `app` (estado + reducer), `fs` (listado, copia, tiempo),
   `transfer` (worker + eventos), `ui` (dibujo puro) y `remote/` (`protocol`,
   `framed`, `canal`, `enlace`, `server`, `listener`, `direct`, `relay`,

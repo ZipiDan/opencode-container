@@ -21,7 +21,6 @@ use file_tunnel_core::remote::escalada::{self, Eleccion};
 use file_tunnel_core::remote::ssh::{SshOptions, SshRunner, ASKPASS_MARCA, ASKPASS_SECRETO};
 use file_tunnel_core::remote::ssh_config;
 use file_tunnel_core::remote::EndpointId;
-use file_tunnel_core::remote::Resuelto;
 use file_tunnel_core::remote::Secreto;
 use file_tunnel_core::shell::{self, ShellTarget};
 use file_tunnel_core::ui;
@@ -541,7 +540,7 @@ fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
                 eprintln!(
                     "file_tunnel: bóveda {} abierta ({}).",
                     ruta.display(),
-                    contar_entradas(boveda.entradas().len())
+                    boveda.resumen_entradas()
                 );
                 return Some(boveda);
             }
@@ -575,18 +574,10 @@ fn crear_boveda_tui(ruta: &Path) -> Option<Vault> {
     }
 }
 
-/// Mensaje de la bóveda abierta, con el singular bien.
-fn contar_entradas(cantidad: usize) -> String {
-    match cantidad {
-        1 => "1 entrada".to_string(),
-        otro => format!("{otro} entradas"),
-    }
-}
-
 /// Clave de la bóveda para la zona `index`, si la hay.
 fn clave_de_boveda(boveda: &Vault, app: &App, index: usize) -> Option<String> {
     let endpoint = app.zonas[index].spec.endpoint()?;
-    let usuario = usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref());
+    let usuario = ssh_config::usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref());
     let ids = identificadores_de(&app.zonas[index].spec);
     let encontrada = boveda
         .buscar(&ids)
@@ -611,29 +602,15 @@ fn identificadores_de(spec: &ZoneSpec) -> Vec<String> {
     }
 }
 
-/// Usuario con el que `ssh` entra: el escrito en la zona, el del config
-/// (`ssh -G`, que es el que usa ssh cuando no se escribe ninguno) o el local.
-fn usuario_efectivo(endpoint: &EndpointId, resuelto: Option<&Resuelto>) -> Option<String> {
-    endpoint
-        .user
-        .clone()
-        .or_else(|| resuelto.and_then(|resuelto| resuelto.usuario().map(str::to_string)))
-        .or_else(|| {
-            ["USER", "LOGNAME"].iter().find_map(|variable| {
-                std::env::var(variable)
-                    .ok()
-                    .filter(|usuario| !usuario.is_empty())
-            })
-        })
-}
-
 /// Guarda la clave que el servidor aceptó. Sin usuario efectivo no se inventa
 /// nada: se avisa y se sigue.
 fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) {
     let Some(endpoint) = app.zonas[index].spec.endpoint() else {
         return;
     };
-    let Some(usuario) = usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref()) else {
+    let Some(usuario) =
+        ssh_config::usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref())
+    else {
         eprintln!(
             "file_tunnel: aviso: no sé con qué usuario entró {}; no se guarda en la bóveda",
             endpoint.host_port()
@@ -655,21 +632,6 @@ fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) 
 fn leer_password(prompt: &str) -> io::Result<Secreto> {
     Ok(Secreto::nuevo(consola::leer_secreto(prompt)?))
 }
-
-/// Comandos de escalada que se le ofrecen al operador.
-///
-/// Sólo los que lanzan el binario tal cual: `sudo` sin banderas ya corre con
-/// `HOME=/root` y no re-parsea el comando. `sudo -i`, `sudo -s` y `sudo su` se
-/// comen las comillas del guion (ver `escalada::transparencia`), así que se
-/// avisa en vez de ofrecerlos.
-const ESCALADAS: [(&str, &str); 3] = [
-    (
-        "sudo -n",
-        "sin contraseña (el servidor debe tener NOPASSWD)",
-    ),
-    ("sudo", "con contraseña; entorno de root"),
-    ("sudo -u root", "lo mismo, usuario explícito"),
-];
 
 /// Ofrece escalar a root en cada zona remota cuyo usuario no lo sea.
 ///
@@ -766,35 +728,18 @@ fn escalar_a_root(
 /// Guarda en la bóveda el comando de root y su clave, si es distinta de la de
 /// SSH (si es la misma, `clave: None` y se reutiliza la del usuario).
 fn recordar_root(boveda: &mut Vault, ids: &[String], eleccion: &Eleccion, ssh: &SshOptions) {
-    let Some(clave) = eleccion.password.as_ref() else {
-        // `sudo -n`: root sin clave, no hay nada que anotar más que el comando.
-        return;
-    };
-    let misma = ssh
-        .password
-        .as_ref()
-        .is_some_and(|password| password.as_str() == clave.as_str());
     let servidor = ids.first().cloned().unwrap_or_default();
-    let guardado = {
-        // Sin entrada no se inventa una: una bóveda no guarda servidores sin
-        // credenciales, y la de SSH se recolecciona en `pedir_passwords`.
-        match boveda.entrada_por_mut(ids) {
-            Some(entrada) => {
-                entrada.root = Some(vault::Root {
-                    comando: eleccion.comando.clone(),
-                    clave: if misma {
-                        None
-                    } else {
-                        Some(clave.as_str().to_string())
-                    },
-                });
-                boveda.guardar()
-            }
-            None => return,
-        }
-    };
+    // Sin entrada no se inventa una: una bóveda no guarda servidores sin
+    // credenciales, y la de SSH se recolecciona en `pedir_passwords`.
+    let guardado = boveda.recordar_root(
+        ids,
+        &eleccion.comando,
+        eleccion.password.as_ref().map(Secreto::as_str),
+        ssh.password.as_ref().map(Secreto::as_str),
+    );
     match guardado {
-        Ok(()) => eprintln!("file_tunnel: root de {servidor} guardado en la bóveda."),
+        Ok(true) => eprintln!("file_tunnel: root de {servidor} guardado en la bóveda."),
+        Ok(false) => {}
         Err(error) => {
             eprintln!("file_tunnel: aviso: no se pudo guardar root en la bóveda: {error}")
         }
@@ -804,7 +749,7 @@ fn recordar_root(boveda: &mut Vault, ids: &[String], eleccion: &Eleccion, ssh: &
 /// Menú de comandos. Los números van 1..=6 y el 7 es el comando propio.
 fn elegir_escalada() -> io::Result<String> {
     eprintln!("file_tunnel: ¿con qué comando pedimos root?");
-    for (numero, (comando, ayuda)) in ESCALADAS.iter().enumerate() {
+    for (numero, (comando, ayuda)) in escalada::ESCALADAS.iter().enumerate() {
         eprintln!("  {}) {comando:12} {ayuda}", numero + 1);
     }
     eprintln!(
@@ -812,20 +757,20 @@ fn elegir_escalada() -> io::Result<String> {
 \
          (sudo -i, sudo -s, sudo su, su - y doas no sirven como prefijo: re-ejecutan el\
          comando con otro shell o piden /dev/tty)",
-        ESCALADAS.len() + 1
+        escalada::ESCALADAS.len() + 1
     );
     for _ in 0..3 {
         let elegido = consola::leer_linea(&format!(
             "Elegí [1-{}] (Enter = sudo): ",
-            ESCALADAS.len() + 1
+            escalada::ESCALADAS.len() + 1
         ))?;
         let elegido = elegido.trim();
         let comando = if elegido.is_empty() {
             "sudo".to_string()
         } else if let Ok(numero) = elegido.parse::<usize>() {
-            if (1..=ESCALADAS.len()).contains(&numero) {
-                ESCALADAS[numero - 1].0.to_string()
-            } else if numero == ESCALADAS.len() + 1 {
+            if (1..=escalada::ESCALADAS.len()).contains(&numero) {
+                escalada::ESCALADAS[numero - 1].0.to_string()
+            } else if numero == escalada::ESCALADAS.len() + 1 {
                 let propio = consola::leer_linea("Comando (se antepone a lo que haya que ejecutar): ")?;
                 let propio = propio.trim().to_string();
                 if propio.is_empty() {
@@ -835,14 +780,14 @@ fn elegir_escalada() -> io::Result<String> {
             } else {
                 eprintln!(
                     "file_tunnel: «{elegido}» no es una opción (1-{})",
-                    ESCALADAS.len() + 1
+                    escalada::ESCALADAS.len() + 1
                 );
                 continue;
             }
         } else {
             eprintln!(
                 "file_tunnel: «{elegido}» no es una opción (1-{})",
-                ESCALADAS.len() + 1
+                escalada::ESCALADAS.len() + 1
             );
             continue;
         };
@@ -865,15 +810,9 @@ fn conseguir_root(
     clave_sudo: Option<Secreto>,
     remotas: &conexion::Opciones,
 ) -> io::Result<Eleccion> {
-    // `sudo -n` no pide nada: el servidor ya está configurado para eso.
-    if comando.split_whitespace().any(|palabra| palabra == "-n") {
-        return probar_sin_password(runner, endpoint, ssh, comando);
-    }
-    if remotas.no_deploy {
-        return Err(io::Error::other(format!(
-            "«{comando}» necesita contraseña y con --no-deploy no hay binario remoto para el \
-             askpass de sudo: usá una opción sin contraseña (sudo -n) o dejá que se despliegue"
-        )));
+    // Antes de molestar con un prompt: hay binario remoto para el askpass?
+    if let Some(motivo) = escalada::falta_binario(comando, remotas.no_deploy) {
+        return Err(io::Error::other(motivo));
     }
 
     // Orden de los intentos: la clave de root de la bóveda (puede ser distinta),
@@ -901,70 +840,19 @@ fn conseguir_root(
         if clave.esta_vacio() {
             return Err(io::Error::other("contraseña de sudo vacía"));
         }
-        match escalada::verificar(runner, endpoint, ssh, comando, &clave) {
-            Ok(true) => {
-                let archivo = escalada::archivo_secreto(endpoint, std::process::id());
-                let dir = escalada::dir_runtime(runner, endpoint, ssh).map_err(io::Error::other)?;
-                let ruta = format!("{dir}/{archivo}");
-                escalada::escribir_secreto(runner, endpoint, ssh, &ruta, &clave).map_err(
-                    |motivo| {
-                        io::Error::other(format!(
-                            "no se pudo guardar la clave en el remoto: {motivo}"
-                        ))
-                    },
-                )?;
-                return Ok(Eleccion {
-                    comando: comando.to_string(),
-                    password: Some(clave),
-                    archivo: Some(ruta),
-                });
-            }
-            Ok(false) => {
+        match escalada::escalar_con_clave(runner, endpoint, ssh, comando, &clave) {
+            Ok(escalada::Intento::Listo(eleccion)) => return Ok(eleccion),
+            Ok(escalada::Intento::ClaveMala) => {
                 ultimo = "la contraseña no es la correcta".to_string();
                 eprintln!("file_tunnel: {ultimo} ({numero}/{INTENTOS_PASSWORD}).");
             }
-            Err(motivo) => {
-                return Err(io::Error::other(format!(
-                    "no se pudo escalar con «{comando}»: {motivo}"
-                )))
-            }
+            Err(motivo) => return Err(io::Error::other(motivo)),
         }
     }
     Err(io::Error::other(format!(
         "no se consiguió root con «{comando}» después de {INTENTOS_PASSWORD} intentos ({ultimo})"
     )))
 }
-
-/// `sudo -n` o un comando que no pide nada: se verifica y listo.
-fn probar_sin_password(
-    runner: &SshRunner,
-    endpoint: &EndpointId,
-    ssh: &SshOptions,
-    comando: &str,
-) -> io::Result<Eleccion> {
-    let guion = format!("{comando} id -u");
-    let salida = runner
-        .run(endpoint, ssh, std::ffi::OsStr::new(&guion))
-        .map_err(|error| {
-            io::Error::other(format!("no se pudo escalar con «{comando}»: {error}"))
-        })?;
-    if !salida.ok() || salida.texto().trim() != "0" {
-        let detalle = if salida.stderr.trim().is_empty() {
-            format!("terminó con {}", salida.status)
-        } else {
-            salida.stderr.trim().to_string()
-        };
-        return Err(io::Error::other(format!(
-            "«{comando}» no dio root: {detalle}"
-        )));
-    }
-    Ok(Eleccion {
-        comando: comando.to_string(),
-        password: None,
-        archivo: None,
-    })
-}
-
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.should_quit {
@@ -993,6 +881,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
                     break;
                 }
             }
+        }
+        // `Ctrl-R`: la conexión se confirma en el formulario y se aplica desde
+        // acá. Se dibuja el aviso **antes** de conectar porque probe, deploy y
+        // login pueden tardar y esta parte es bloqueante a propósito.
+        if let Some((indice, conexion)) = app.tomar_conexion_pendiente() {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            app.aplicar_conexion(indice, conexion);
         }
         // `Ctrl-S`: se le entrega la terminal a la shell y, al salir, se vuelve
         // a entrar a la TUI (la pantalla se redibuja sola).

@@ -232,7 +232,10 @@ fn destino(user: Option<&str>, host: &str, port: Option<u16>) -> String {
 }
 
 /// Un IPv6 se escribe entre corchetes; si no, `::1:22` no se puede releer.
-fn host_con_corchetes(host: &str) -> String {
+///
+/// Público porque el formulario de conexión compone la spec con los campos y
+/// tiene que escribir el host igual que lo lee `ssh`.
+pub fn host_con_corchetes(host: &str) -> String {
     if host.contains(':') {
         format!("[{host}]")
     } else {

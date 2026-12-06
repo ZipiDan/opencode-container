@@ -545,6 +545,15 @@ impl Vault {
         &self.contenido.entradas
     }
 
+    /// «1 entrada» / «N entradas»: el mismo texto en el aviso del arranque y en
+    /// la línea de contexto del formulario de conexión.
+    pub fn resumen_entradas(&self) -> String {
+        match self.contenido.entradas.len() {
+            1 => "1 entrada".to_string(),
+            otras => format!("{otras} entradas"),
+        }
+    }
+
     /// Entrada que contiene alguno de `ids` (alias, hostname o IP).
     pub fn entrada_por(&self, ids: &[String]) -> Option<&Entrada> {
         self.contenido
@@ -776,6 +785,37 @@ impl Vault {
             ips: ips.to_vec(),
         });
         Ok(Some((id, descartados)))
+    }
+
+    /// Anota cómo se consiguió `root` para un servidor ya conocido.
+    ///
+    /// Lo elige el operador al arrancar o desde el formulario de conexión y es
+    /// lo que después se usa sin volver a preguntar. No crea entradas: una
+    /// bóveda no guarda servidores sin credenciales.
+    ///
+    /// La clave de `sudo` sólo se guarda si **difiere** de la del usuario
+    /// conectado; si es la misma se deja `None` y se reutiliza aquélla. Devuelve
+    /// `false` si no había entrada para esos identificadores (no se inventó).
+    pub fn recordar_root(
+        &mut self,
+        ids: &[String],
+        comando: &str,
+        clave_sudo: Option<&str>,
+        clave_ssh: Option<&str>,
+    ) -> Result<bool, VaultError> {
+        let Some(entrada) = self.entrada_por_mut(ids) else {
+            return Ok(false);
+        };
+        let misma = matches!((clave_sudo, clave_ssh), (Some(sudo), Some(ssh)) if sudo == ssh);
+        entrada.root = Some(Root {
+            comando: comando.to_string(),
+            clave: match misma {
+                true => None,
+                false => clave_sudo.map(str::to_string),
+            },
+        });
+        self.guardar()?;
+        Ok(true)
     }
 
     /// Baja. El id no se reutiliza y el `next_id` no retrocede.
@@ -1119,6 +1159,70 @@ mod tests {
             reabierta.credencial(&["otro".to_string()], Some("ana")).unwrap().clave,
             "clave9"
         );
+    }
+
+    #[test]
+    fn recordar_root_guarda_el_comando_y_solo_la_clave_distinta() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("vault.db");
+        let mut vault = crear_rapida(&ruta, "clave maestra larga");
+        let ids = ["host".to_string()];
+
+        // Sin entrada no se inventa una: las credenciales se recoleccionan antes.
+        assert!(!vault
+            .recordar_root(&ids, "sudo", Some("k"), Some("k"))
+            .unwrap());
+
+        vault
+            .insertar(NuevaEntrada {
+                servidores: vec!["host".to_string()],
+                credenciales: vec![Credencial::nueva("calisto", "k")],
+                root: None,
+                descripcion: None,
+                resolucion: None,
+            })
+            .unwrap();
+
+        // La clave de sudo es la misma que la de SSH: se guarda sin clave.
+        assert!(vault
+            .recordar_root(&["HOST".to_string()], "sudo", Some("k"), Some("k"))
+            .unwrap());
+        let reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
+        let root = reabierta.entrada("host").unwrap().root.clone().unwrap();
+        assert_eq!(root.comando, "sudo");
+        assert_eq!(root.clave, None);
+
+        // Distinta: se guarda la de sudo, y el archivo quedó escrito.
+        assert!(vault
+            .recordar_root(&ids, "sudo -u root", Some("otra"), Some("k"))
+            .unwrap());
+        let reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
+        let root = reabierta.entrada("host").unwrap().root.clone().unwrap();
+        assert_eq!(root.comando, "sudo -u root");
+        assert_eq!(root.clave.as_deref(), Some("otra"));
+
+        // `sudo -n` (NOPASSWD): queda el comando para no volver a preguntar.
+        assert!(vault.recordar_root(&ids, "sudo -n", None, Some("k")).unwrap());
+        let reabierta = Vault::abrir(&ruta, "clave maestra larga").unwrap();
+        let root = reabierta.entrada("host").unwrap().root.clone().unwrap();
+        assert_eq!(root.comando, "sudo -n");
+        assert_eq!(root.clave, None);
+    }
+
+    #[test]
+    fn el_resumen_de_entradas_concuerda_en_numero() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("vault.db");
+        let mut vault = crear_rapida(&ruta, "clave maestra larga");
+        assert_eq!(vault.resumen_entradas(), "0 entradas");
+        vault
+            .guardar_credencial(&["uno".to_string()], "u", "k")
+            .unwrap();
+        assert_eq!(vault.resumen_entradas(), "1 entrada");
+        vault
+            .guardar_credencial(&["dos".to_string()], "u", "k")
+            .unwrap();
+        assert_eq!(vault.resumen_entradas(), "2 entradas");
     }
 
     #[test]

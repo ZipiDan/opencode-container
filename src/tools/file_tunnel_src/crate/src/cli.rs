@@ -708,19 +708,26 @@ fn armar_zona(
 /// que falla o vence no es error de arranque: la zona se queda con lo escrito.
 pub fn resolver_zonas(zonas: &mut [ZoneSpec; 2], runner: &SshRunner) {
     for (indice, zona) in zonas.iter_mut().enumerate() {
-        if zona.transport != TransportHint::Ssh {
-            continue;
-        }
-        let Some(endpoint) = zona.endpoint().cloned() else {
-            continue;
-        };
-        zona.resuelto = ssh_config::resolver(runner, &endpoint);
+        resolver_zona(zona, runner);
         crate::traza!(
-            "zona {}: escrito {endpoint} → {:?}",
+            "zona {}: escrito {:?} → {:?}",
             indice + 1,
+            zona.endpoint(),
             zona.resuelto
         );
     }
+}
+
+/// Lo mismo para una zona suelta: el formulario de conexión (`Ctrl-R`) la
+/// resuelve al abrirla, sin pasar por el arranque.
+pub fn resolver_zona(zona: &mut ZoneSpec, runner: &SshRunner) {
+    if zona.transport != TransportHint::Ssh {
+        return;
+    }
+    let Some(endpoint) = zona.endpoint().cloned() else {
+        return;
+    };
+    zona.resuelto = ssh_config::resolver(runner, &endpoint);
 }
 
 /// Percent-encoding de una ruta: se conservan los caracteres no reservados y

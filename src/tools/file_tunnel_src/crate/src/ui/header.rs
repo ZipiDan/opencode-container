@@ -13,7 +13,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, Focus, Pane};
+use crate::app::{App, EstadoZona, Focus, Pane, INTENTOS_ENLACE};
 use crate::format::{sanitize, truncate_middle, truncate_start};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)) {
@@ -33,6 +33,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)
             inner.width,
             app.zonas[0].usuario_remoto.as_deref(),
             app.zonas[0].spec.destino_efectivo().as_deref(),
+            &app.enlace[0],
         ),
         zone_line(
             &app.panes[1],
@@ -40,6 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, progress: (usize, usize)
             inner.width,
             app.zonas[1].usuario_remoto.as_deref(),
             app.zonas[1].spec.destino_efectivo().as_deref(),
+            &app.enlace[1],
         ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -108,17 +110,40 @@ fn render_search(
 /// `destino` es el `alias → user@host:puerto` que resuelve el config de `ssh`:
 /// se muestra sólo cuando cambia algo respecto de lo escrito, porque un alias
 /// que apunta a otro nombre es información que la ruta sola esconde.
+///
+/// `enlace` va **antes** de la ruta y nunca se recorta: `(sin conexión)` o
+/// `(reconectando 2/3…)` es lo primero que hay que ver de una zona caída.
 fn zone_line(
     pane: &Pane,
     is_active: bool,
     width: u16,
     usuario: Option<&str>,
     destino: Option<&str>,
+    enlace: &EstadoZona,
 ) -> Line<'static> {
     let marker = if is_active { "▸" } else { " " };
     let label = format!("{marker} {}  ", pane.zone.title());
-    // ` → destino` se reserva antes de recortar la ruta: si no entra, se
-    // recorta el sufijo (es lo complementario, la ruta es lo principal).
+    // El motivo de la caída va a la barra de estado, no acá: en la cabecera
+    // entra el sello, que es lo que hay que ver de un vistazo.
+    let (sello, sello_style) = match enlace {
+        EstadoZona::Conectada => (String::new(), Style::default()),
+        EstadoZona::Perdida { .. } => (
+            "(sin conexión) ".to_string(),
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ),
+        EstadoZona::Reconectando { intento, .. } => {
+            let texto = match *intento {
+                0 => "(reconectando…) ".to_string(),
+                n => format!("(reconectando {n}/{INTENTOS_ENLACE}…) "),
+            };
+            (texto, Style::default().fg(Color::Yellow))
+        }
+    };
+    // ` → destino` y el sello se reservan antes de recortar la ruta: si no
+    // entra, se recorta el sufijo (es lo complementario, la ruta es lo
+    // principal).
     let sufijo = destino.map(|destino| format!(" → {destino}"));
     let reservado = sufijo
         .as_ref()
@@ -126,6 +151,7 @@ fn zone_line(
         .unwrap_or(0);
     let path_width = (width as usize)
         .saturating_sub(label.len())
+        .saturating_sub(sello.chars().count())
         .saturating_sub(reservado);
     let path = truncate_middle(&sanitize(&pane.cwd.display_como(usuario)), path_width);
 
@@ -144,6 +170,7 @@ fn zone_line(
 
     let mut line = Line::from(vec![
         Span::styled(label, label_style),
+        Span::styled(sello, sello_style),
         Span::styled(path, path_style),
     ]);
     if let Some(sufijo) = sufijo {

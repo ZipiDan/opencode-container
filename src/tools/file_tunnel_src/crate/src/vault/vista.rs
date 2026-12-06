@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::edicion::{editar, Editor, SalidaEditor};
 use crate::format::coincide;
 
 use super::formato::MAGIC;
@@ -188,112 +189,6 @@ impl Confirmacion {
             ),
             Confirmacion::DescartarAlta => "¿Descartar la entrada nueva? (s/n)".to_string(),
         }
-    }
-}
-
-/// Editor de una línea: texto plano y cursor por carácter (no por byte).
-#[derive(Debug, Clone, Default)]
-pub struct Editor {
-    pub texto: String,
-    pub cursor: usize,
-}
-
-impl Editor {
-    fn con(texto: &str) -> Editor {
-        Editor {
-            texto: texto.to_string(),
-            cursor: texto.chars().count(),
-        }
-    }
-
-    fn insertar(&mut self, ch: char) {
-        let posicion = self.byte_del_cursor();
-        self.texto.insert(posicion, ch);
-        self.cursor += 1;
-    }
-
-    fn borrar(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let posicion = self.byte_del_cursor();
-        let anterior = self.texto[..posicion]
-            .chars()
-            .last()
-            .map(|ch| posicion - ch.len_utf8())
-            .unwrap_or(posicion);
-        self.texto.replace_range(anterior..posicion, "");
-        self.cursor -= 1;
-    }
-
-    fn izquierda(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    fn derecha(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.texto.chars().count());
-    }
-
-    fn inicio(&mut self) {
-        self.cursor = 0;
-    }
-
-    fn fin(&mut self) {
-        self.cursor = self.texto.chars().count();
-    }
-
-    fn byte_del_cursor(&self) -> usize {
-        self.texto
-            .char_indices()
-            .nth(self.cursor)
-            .map(|(byte, _)| byte)
-            .unwrap_or(self.texto.len())
-    }
-
-    /// El texto partido en el cursor, para dibujar la barra de inserción.
-    pub fn partes(&self) -> (&str, &str) {
-        let byte = self.byte_del_cursor();
-        (&self.texto[..byte], &self.texto[byte..])
-    }
-}
-
-/// Lo que devuelve una tecla dentro de un editor.
-enum SalidaEditor {
-    Sigue,
-    Confirma(String),
-    Cancela,
-}
-
-/// Aplica una tecla al editor.
-fn editar(editor: &mut Editor, key: KeyEvent) -> SalidaEditor {
-    match key.code {
-        KeyCode::Enter => SalidaEditor::Confirma(editor.texto.clone()),
-        KeyCode::Esc => SalidaEditor::Cancela,
-        KeyCode::Backspace => {
-            editor.borrar();
-            SalidaEditor::Sigue
-        }
-        KeyCode::Left => {
-            editor.izquierda();
-            SalidaEditor::Sigue
-        }
-        KeyCode::Right => {
-            editor.derecha();
-            SalidaEditor::Sigue
-        }
-        KeyCode::Home => {
-            editor.inicio();
-            SalidaEditor::Sigue
-        }
-        KeyCode::End => {
-            editor.fin();
-            SalidaEditor::Sigue
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            editor.insertar(ch);
-            SalidaEditor::Sigue
-        }
-        _ => SalidaEditor::Sigue,
     }
 }
 

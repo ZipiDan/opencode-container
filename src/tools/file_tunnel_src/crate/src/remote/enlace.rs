@@ -364,12 +364,16 @@ impl EnlaceBackend {
             .unwrap_or_default()
     }
 
-    /// ¿El canal sigue usable? Un error de protocolo o de sesión lo cierra.
+    /// ¿El enlace sigue usable? Un error de protocolo o de sesión lo cierra; y
+    /// si el sustrato ya no está (el `ssh` de la zona terminó), también.
+    ///
+    /// No bloquea: `try_wait` sobre el hijo y un candado corto. Lo consulta la
+    /// cabecera para marcar la zona sin esperar a que falle una operación.
     pub fn is_open(&self) -> bool {
-        self.estado
-            .lock()
-            .map(|estado| !estado.cerrado)
-            .unwrap_or(false)
+        match self.estado.lock() {
+            Ok(mut estado) => !estado.cerrado && estado.canal.viva(),
+            Err(_) => false,
+        }
     }
 
     /// Cambia la tasa del endpoint **en caliente** (frame `SetLimit`).
@@ -772,6 +776,10 @@ impl FsBackend for EnlaceBackend {
 
     fn exists(&self, path: &Location) -> bool {
         self.stat(path).is_ok()
+    }
+
+    fn viva(&self) -> bool {
+        self.is_open()
     }
 
     fn can(&self, cap: Capability) -> bool {

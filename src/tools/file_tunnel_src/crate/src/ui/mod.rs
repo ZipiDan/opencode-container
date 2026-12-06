@@ -12,11 +12,13 @@
 //! paneles se ocultan.
 
 pub mod boveda;
+pub mod conexion;
 pub mod dialog;
 pub mod header;
 pub mod pane;
 pub mod queue;
 pub mod status;
+pub mod uso;
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -202,6 +204,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // La bóveda es modal y de pantalla completa: tapa paneles, cola y estado.
     if let Some(vista) = &app.vista_boveda {
         boveda::render(frame, area, vista);
+        return;
+    }
+
+    // El formulario de conexión también es modal y de pantalla completa.
+    if let Some(vista) = &mut app.vista_conexion {
+        conexion::render(frame, area, vista);
+        return;
+    }
+
+    // Uso de disco (`d`): pantalla completa, como `ncdu`.
+    if let Some(vista) = &mut app.vista_uso {
+        uso::render(frame, area, vista);
         return;
     }
 

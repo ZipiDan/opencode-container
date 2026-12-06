@@ -86,6 +86,13 @@ pub trait FramedTransport: Read + Write {
         Ok(true)
     }
 
+    /// ¿El sustrato sigue vivo? Un `ssh` que ya terminó es un enlace muerto
+    /// aunque el framing todavía no lo haya visto (nadie leyó el pipe). Es la
+    /// consulta **no bloqueante** que usa la cabecera para marcar la zona.
+    fn viva(&mut self) -> bool {
+        true
+    }
+
     /// Bytes que el kernel todavía tiene en la cola de salida, si el sustrato
     /// lo informa (`TIOCOUTQ`, que vale para sockets y pipes de Linux).
     ///

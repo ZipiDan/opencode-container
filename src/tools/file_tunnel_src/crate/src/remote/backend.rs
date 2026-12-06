@@ -285,6 +285,14 @@ pub type Backend = std::sync::Arc<dyn FsBackend>;
 /// transferencia copia **al mismo tiempo** con el mismo backend (H04-01). Un
 /// backend que no se pueda compartir entre hilos no puede cumplirlo.
 pub trait FsBackend: Send + Sync {
+    /// ¿El transporte sigue usable? Es una encuesta **no bloqueante** que la
+    /// cabecera hace cada pocos segundos para marcar una zona caída. El local
+    /// y `exec` (un `ssh` por operación, sin enlace persistente) responden
+    /// siempre `true`: ahí la caída se ve en la operación.
+    fn viva(&self) -> bool {
+        true
+    }
+
     fn list(&self, _dir: &Location, _hidden: bool) -> Result<Vec<Entry>, FsError> {
         Err(no_soportado("listar"))
     }

@@ -346,7 +346,7 @@ fn pantalla_alta(frame: &mut Frame, area: Rect, alta: &Alta) {
 
 /// Texto con la barra de inserción en el cursor; las claves se enmascaran.
 fn editor_spans(
-    editor: &crate::vault::vista::Editor,
+    editor: &crate::edicion::Editor,
     es_clave: bool,
     revelado: bool,
 ) -> Vec<Span<'static>> {

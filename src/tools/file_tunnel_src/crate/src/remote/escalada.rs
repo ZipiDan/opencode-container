@@ -31,6 +31,31 @@ use super::ssh::{argv_guion, sanear, SshError, SshOptions, SshRunner};
 /// Nombre del comando que pide root. Lo elige el usuario.
 pub const SUDO: &str = "sudo";
 
+/// Comandos de escalada que se le ofrecen al operador.
+///
+/// Sólo los que lanzan el binario tal cual: `sudo` sin banderas ya corre con
+/// `HOME=/root` y no re-parsea el comando. `sudo -i`, `sudo -s` y `sudo su` se
+/// comen las comillas del guion (ver [`transparencia`]), así que se avisa en
+/// vez de ofrecerlos. La lista la usan el menú del arranque y el formulario de
+/// conexión (`Ctrl-R`): es la misma oferta.
+pub const ESCALADAS: [(&str, &str); 3] = [
+    (
+        "sudo -n",
+        "sin contraseña (el servidor debe tener NOPASSWD)",
+    ),
+    ("sudo", "con contraseña; entorno de root"),
+    ("sudo -u root", "lo mismo, usuario explícito"),
+];
+
+/// Resultado de un intento de escalada con una clave concreta.
+#[derive(Debug, Clone)]
+pub enum Intento {
+    /// Root conseguido y secreto ya escrito en el remoto.
+    Listo(Eleccion),
+    /// La clave no es la de `sudo`: se puede reintentar con otra.
+    ClaveMala,
+}
+
 /// Variables que hacen que `sudo` use el askpass remoto (este mismo binario).
 pub fn env_askpass(askpass: &str, archivo: &str) -> String {
     // La clave se lee del archivo con `$(cat …)`: entra por entorno, no por
@@ -188,6 +213,91 @@ cat > "$1"
 pub fn borrar_secreto(ssh: &SshRunner, id: &EndpointId, opts: &SshOptions, archivo: &str) {
     let comando = format!("rm -f -- '{}'", archivo.replace('\'', r"'\''"));
     let _ = ssh.run(id, opts, std::ffi::OsStr::new(&comando));
+}
+
+/// `sudo -n` o equivalente: no pide contraseña ni necesita askpass.
+pub fn no_pide_clave(comando: &str) -> bool {
+    comando
+        .split_whitespace()
+        .any(|palabra| palabra == "-n" || palabra == "--non-interactive")
+}
+
+/// Con `--no-deploy` no hay binario remoto al que apuntar el askpass de `sudo`:
+/// un comando que pide contraseña no puede funcionar. Devuelve el motivo, para
+/// que el arranque y el formulario de conexión digan lo mismo.
+pub fn falta_binario(comando: &str, no_deploy: bool) -> Option<String> {
+    if !no_deploy || no_pide_clave(comando) {
+        return None;
+    }
+    Some(format!(
+        "«{comando}» necesita contraseña y con --no-deploy no hay binario remoto para el \
+         askpass de sudo: usá una opción sin contraseña (sudo -n) o dejá que se despliegue"
+    ))
+}
+
+/// Intenta root con una clave concreta y, si la acepta, deja el secreto en el
+/// remoto para los canales de datos.
+///
+/// Es el paso no interactivo de la escalada: el arranque le pasa cada clave
+/// que consigue (bóveda, la de SSH y la que teclea el operador) y el
+/// formulario de conexión, la del campo. Quien decide cuántas veces se intenta
+/// es el llamador.
+pub fn escalar_con_clave(
+    ssh: &SshRunner,
+    id: &EndpointId,
+    opts: &SshOptions,
+    comando: &str,
+    clave: &Secreto,
+) -> Result<Intento, String> {
+    // `sudo -n` no pide nada: el servidor ya está configurado para eso.
+    if no_pide_clave(comando) {
+        return Ok(Intento::Listo(sin_password(ssh, id, opts, comando)?));
+    }
+    if let Some(motivo) = falta_binario(comando, opts.no_deploy) {
+        return Err(motivo);
+    }
+    if clave.esta_vacio() {
+        return Err("contraseña de sudo vacía".to_string());
+    }
+    if !verificar(ssh, id, opts, comando, clave)? {
+        return Ok(Intento::ClaveMala);
+    }
+    let archivo = archivo_secreto(id, std::process::id());
+    let dir = dir_runtime(ssh, id, opts)?;
+    let ruta = format!("{dir}/{archivo}");
+    escribir_secreto(ssh, id, opts, &ruta, clave)
+        .map_err(|motivo| format!("no se pudo guardar la clave en el remoto: {motivo}"))?;
+    Ok(Intento::Listo(Eleccion {
+        comando: comando.to_string(),
+        password: Some(clave.clone()),
+        archivo: Some(ruta),
+    }))
+}
+
+/// `sudo -n` o un comando que no pide nada: se verifica y listo.
+pub fn sin_password(
+    ssh: &SshRunner,
+    id: &EndpointId,
+    opts: &SshOptions,
+    comando: &str,
+) -> Result<Eleccion, String> {
+    let guion = format!("{comando} id -u");
+    let salida = ssh
+        .run(id, opts, std::ffi::OsStr::new(&guion))
+        .map_err(|error| format!("no se pudo escalar con «{comando}»: {error}"))?;
+    if !salida.ok() || salida.texto().trim() != "0" {
+        let detalle = if salida.stderr.trim().is_empty() {
+            format!("terminó con {}", salida.status)
+        } else {
+            salida.stderr.trim().to_string()
+        };
+        return Err(format!("«{comando}» no dio root: {detalle}"));
+    }
+    Ok(Eleccion {
+        comando: comando.to_string(),
+        password: None,
+        archivo: None,
+    })
 }
 
 /// Nombre del archivo con la clave, único por endpoint y proceso.
@@ -362,6 +472,17 @@ mod tests {
             "sudo -A -p '' -u root -i"
         );
         assert_eq!(prefijo_verificacion("sudo -i", true), "sudo -S -p '' -i");
+    }
+
+    #[test]
+    fn con_no_deploy_el_comando_con_clave_se_rechaza_antes_de_intentar() {
+        // `sudo -n` no necesita el askpass remoto: sirve igual.
+        assert_eq!(falta_binario("sudo -n", true), None);
+        assert_eq!(falta_binario("sudo --non-interactive", true), None);
+        // Con clave sí, y sin `--no-deploy` no hay nada que objetar.
+        assert!(falta_binario("sudo", true).unwrap().contains("--no-deploy"));
+        assert_eq!(falta_binario("sudo", false), None);
+        assert_eq!(falta_binario("sudo -u root", false), None);
     }
 
     #[test]

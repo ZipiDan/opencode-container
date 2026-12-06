@@ -606,6 +606,18 @@ paso— y viaja en `src/tools/`.
   cancela. Tope `--deep-limit` (`truncado` en la cabecera), archivos ocultos
   incluidos y tamaño **aparente** (`st_size`; el protocolo no trae bloques).
   `d` no se abre desde la cola ni con una operación en curso (comparten canal).
+  **Precálculo de dos niveles**: el mismo pase atribuye cada archivo a su hijo
+  (`Hijo.bytes`) y a su nieto (`segundo[i][g]`, `Option<Arc<Vec<Hijo>>>`), así
+  que bajar un nivel no recorre nada: `Hijo::nivel()` arma la `Medicion` del
+  hijo con el **mismo `Arc`** (no copia filas) y `VistaUso::tecla` devuelve
+  `Nada` en vez de `Accion::Medir`. Un nieto no tiene precálculo y sí mide.
+  RAM: `TOPE_FILAS` (100 000 filas por nivel) y `TOPE_CACHE` (200 000 entre los
+  niveles de la pila, contadas **una vez** por `Arc` en
+  `VistaUso::filas_cacheadas`); pasado el tope se mide sin segundo nivel
+  (`Medicion.recortado`, avisado en la cabecera). Medido con
+  `/proc/self/statm`: ~170 B de RSS por fila con el pico (30 200 filas → 5 MB),
+  ~100 B retenidos. La `Hijo` no guarda `Location` (se rearma con
+  `padre.join(nombre)`) para no clonar el `EndpointId` en cada fila.
 - **Enlace caído y reconexión (`F3`)**: `FsBackend::viva()` (encuesta **no
   bloqueante**, por defecto `true`; el enlace la responde con
   `EnlaceBackend::is_open`, que además de `cerrado` consulta

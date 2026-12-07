@@ -206,7 +206,9 @@ fn fila(vista: &VistaUso, hijo: &crate::usage::Hijo, activo: bool, ancho: usize)
     Line::from(vec![
         Span::styled(tamano, Style::new().fg(Color::Gray)),
         Span::styled(" ", base),
-        Span::styled("█".repeat(llenas), BARRA.patch(base)),
+        // La barra conserva su color aunque el renglón esté elegido: invertirla
+        // con el resalte la apagaba. El resto del renglón se resalta igual.
+        Span::styled("█".repeat(llenas), BARRA),
         Span::styled("░".repeat(vacias), BARRA_FONDO),
         Span::styled(" ", base),
         Span::styled(porcentaje, ETIQUETA),

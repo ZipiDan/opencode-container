@@ -277,9 +277,12 @@ de mayor a menor, como `ncdu`:
  300.0 kB █░░░░░░░░░░░░░░░░░   8%   suelto.iso
 ```
 
-- **Navegación**: `↑`/`↓` (o `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), `Enter`/`→`/`l`
-  baja a la carpeta del cursor, `←`/`Backspace` sube (el nivel de arriba queda
+- **Navegación**: `↑`/`↓` (o `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), `→`/`l`
+  baja dentro de la medición, `←`/`Backspace` sube (el nivel de arriba queda
   medido: volver es instantáneo), `r` vuelve a medir, `Esc`/`q`/`d` sale.
+- **`Enter` elige y sale**: cierra la pantalla y deja el panel **ahí** — en la
+  carpeta del cursor, o en la carpeta con el archivo bajo el cursor. Es la forma
+  de saltar desde el mapa de uso al panel sin buscar la ruta a mano.
 - **Progreso en vivo**: el recorrido corre en un hilo y la cabecera muestra una
   barra de avance real (hijos de primer nivel ya medidos), un indicador que gira
   y los contadores (`N/M hijos · entradas · bytes · carpetas en cola`),

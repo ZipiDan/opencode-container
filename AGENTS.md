@@ -600,12 +600,15 @@ paso— y viaja en `src/tools/`.
   carpetas; informa `Event::Avance` cada `PROGRESO` (1 s) y `Event::Listo` con
   la `Medicion` ordenada. `App::tick` drena el handle y, mientras mide,
   `poll_timeout` despierta cada segundo (eso es lo que se ve actualizar).
-  Navegación con pila de niveles (`VistaUso::niveles`): `Enter`/`→`/`l` baja
+  Navegación con pila de niveles (`VistaUso::niveles`): `→`/`l` baja
   (`Accion::Medir`, el `App` consigue el backend con `backend_arc`), `←` sube
   sin volver a medir (el nivel queda cacheado), `r` remide, `Esc`/`q`/`d` sale y
   cancela. Tope `--deep-limit` (`truncado` en la cabecera), archivos ocultos
   incluidos y tamaño **aparente** (`st_size`; el protocolo no trae bloques).
   `d` no se abre desde la cola ni con una operación en curso (comparten canal).
+  `Enter` no navega: **elige y sale** (`Accion::Elegir { carpeta, nombre }`) y
+  `App::elegir_carpeta` deja el panel en esa carpeta, o en la del archivo con el
+  cursor sobre él.
   **Precálculo de dos niveles**: el mismo pase atribuye cada archivo a su hijo
   (`Hijo.bytes`) y a su nieto (`segundo[i][g]`, `Option<Arc<Vec<Hijo>>>`), así
   que bajar un nivel no recorre nada: `Hijo::nivel()` arma la `Medicion` del

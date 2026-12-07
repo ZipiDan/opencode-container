@@ -268,7 +268,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("Ctrl-z", "comprimir la cola en .tar.zst"),
         ("Ctrl-g", "comprimir la cola en .tar.gz"),
         ("Ctrl-i / Ctrl-p", "comprimir la cola en .zip"),
-        ("d", "uso de disco (ncdu) · Enter baja · ← sube · Esc sale"),
+        ("d", "uso de disco (ncdu) · Enter elige y sale · → baja"),
         ("Ctrl-d", "descomprimir el archivo bajo el cursor"),
         ("Ctrl-r", "conexión SSH nueva en el panel con foco"),
         ("F3", "reconectar la zona con foco · la cabecera avisa"),

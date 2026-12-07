@@ -474,6 +474,12 @@ pub enum Accion {
     Cerrar,
     /// Hay que medir esta carpeta (el `App` consigue el backend de la zona).
     Medir(Location),
+    /// `Enter`: el operador eligió esta carpeta (o este archivo) y la vista
+    /// sale; el panel queda ahí. `nombre` es el archivo a dejar bajo el cursor.
+    Elegir {
+        carpeta: Location,
+        nombre: Option<String>,
+    },
 }
 
 /// Estado de la pantalla de uso de disco. No dibuja (eso es `ui::uso`) y sólo
@@ -657,33 +663,30 @@ impl VistaUso {
             KeyCode::PageDown => self.mover(10),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.nivel().medicion.hijos.len().saturating_sub(1),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+            // `→`/`l` baja un nivel **dentro** de la medición.
+            KeyCode::Right | KeyCode::Char('l') => return self.bajar(),
+            // `Enter` **elige** y sale: el panel queda en la carpeta (o sobre el
+            // archivo) donde estaba el cursor, que es lo que hace útil al `d`.
+            KeyCode::Enter => {
                 let Some(hijo) = self.nivel().medicion.hijos.get(self.cursor).cloned() else {
                     return Accion::Nada;
                 };
-                if !hijo.es_dir {
-                    return Accion::Nada;
-                }
                 let Some(carpeta) = self.nivel().carpeta.join(&hijo.nombre) else {
                     return Accion::Nada;
                 };
+                let actual = self.nivel().carpeta.clone();
                 self.cancelar();
-                self.cursor = 0;
-                self.scroll = 0;
-                // Con el segundo nivel precalculado se baja sin tocar el
-                // backend: el cálculo ya se hizo en la pasada del padre.
-                if let Some(nivel) = hijo.nivel() {
-                    self.niveles.push(Nivel {
+                self.cerrada = true;
+                return match hijo.es_dir {
+                    true => Accion::Elegir {
                         carpeta,
-                        medicion: nivel,
-                    });
-                    return Accion::Nada;
-                }
-                self.niveles.push(Nivel {
-                    carpeta: carpeta.clone(),
-                    medicion: Medicion::default(),
-                });
-                return Accion::Medir(carpeta);
+                        nombre: None,
+                    },
+                    false => Accion::Elegir {
+                        carpeta: actual,
+                        nombre: Some(hijo.nombre),
+                    },
+                };
             }
             KeyCode::Left | KeyCode::Backspace => {
                 if self.niveles.len() > 1 {
@@ -702,6 +705,35 @@ impl VistaUso {
         }
         self.acotar();
         Accion::Nada
+    }
+
+    /// Baja un nivel de la medición: con el segundo nivel precalculado es
+    /// instantáneo (no toca el backend); si no lo hay, pide medir.
+    fn bajar(&mut self) -> Accion {
+        let Some(hijo) = self.nivel().medicion.hijos.get(self.cursor).cloned() else {
+            return Accion::Nada;
+        };
+        if !hijo.es_dir {
+            return Accion::Nada;
+        }
+        let Some(carpeta) = self.nivel().carpeta.join(&hijo.nombre) else {
+            return Accion::Nada;
+        };
+        self.cancelar();
+        self.cursor = 0;
+        self.scroll = 0;
+        if let Some(nivel) = hijo.nivel() {
+            self.niveles.push(Nivel {
+                carpeta,
+                medicion: nivel,
+            });
+            return Accion::Nada;
+        }
+        self.niveles.push(Nivel {
+            carpeta: carpeta.clone(),
+            medicion: Medicion::default(),
+        });
+        Accion::Medir(carpeta)
     }
 
     fn mover(&mut self, delta: isize) {
@@ -917,8 +949,8 @@ mod tests {
         assert_eq!(hondo.bytes, 700);
         assert_eq!(hondo.archivos, 1);
 
-        // Enter en `grande`: se baja con lo ya medido, sin tocar el backend.
-        let accion = tecla(&mut vista, KeyCode::Enter, &backend, 0);
+        // `→` en `grande`: se baja con lo ya medido, sin tocar el backend.
+        let accion = tecla(&mut vista, KeyCode::Right, &backend, 0);
         assert_eq!(
             accion,
             Accion::Nada,
@@ -935,15 +967,54 @@ mod tests {
     }
 
     #[test]
-    fn entrar_en_un_archivo_no_hace_nada() {
+    fn bajar_con_flecha_sobre_un_archivo_no_hace_nada() {
         let dir = arbol();
         let backend = local();
         let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
         esperar(&mut vista);
         vista.cursor = 2; // suelto.txt
-        let accion = tecla(&mut vista, KeyCode::Enter, &backend, 0);
+        let accion = tecla(&mut vista, KeyCode::Right, &backend, 0);
         assert_eq!(accion, Accion::Nada);
         assert_eq!(vista.nivel().medicion.hijos.len(), 3);
+    }
+
+    #[test]
+    fn enter_elige_la_carpeta_y_la_vista_sale() {
+        let dir = arbol();
+        let backend = local();
+        let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
+        esperar(&mut vista);
+        match tecla(&mut vista, KeyCode::Enter, &backend, 0) {
+            Accion::Elegir { carpeta, nombre } => {
+                assert!(carpeta.to_string().ends_with("grande"), "{carpeta}");
+                assert_eq!(nombre, None, "una carpeta no lleva nombre a seleccionar");
+            }
+            otro => panic!("esperaba Elegir, vino {otro:?}"),
+        }
+        assert!(vista.cerrada);
+        assert!(!vista.escaneando());
+        // Elegir no navega adentro de la medición: la vista ya se cerró.
+        assert_eq!(vista.carpeta().local_path().unwrap(), dir.path());
+    }
+
+    #[test]
+    fn enter_sobre_un_archivo_elige_su_carpeta_y_el_nombre() {
+        let dir = arbol();
+        let backend = local();
+        let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
+        esperar(&mut vista);
+        vista.cursor = 2; // suelto.txt (archivo)
+        match tecla(&mut vista, KeyCode::Enter, &backend, 0) {
+            Accion::Elegir { carpeta, nombre } => {
+                assert_eq!(
+                    carpeta.local_path().unwrap(),
+                    dir.path(),
+                    "para un archivo se queda en su carpeta"
+                );
+                assert_eq!(nombre.as_deref(), Some("suelto.txt"));
+            }
+            otro => panic!("esperaba Elegir, vino {otro:?}"),
+        }
     }
 
     #[test]
@@ -967,7 +1038,7 @@ mod tests {
         let antes = vista.filas_cacheadas();
         assert_eq!(antes, 6);
 
-        tecla(&mut vista, KeyCode::Enter, &backend, 0); // grande, desde caché
+        tecla(&mut vista, KeyCode::Right, &backend, 0); // grande, desde caché
         assert_eq!(
             vista.filas_cacheadas(),
             antes,
@@ -981,10 +1052,10 @@ mod tests {
         let backend = local();
         let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
         esperar(&mut vista);
-        tecla(&mut vista, KeyCode::Enter, &backend, 0); // grande (cacheado)
+        tecla(&mut vista, KeyCode::Right, &backend, 0); // grande (cacheado)
                                                         // `hondo` (700) primero, `a.bin` (300) después: el nieto no trae su
                                                         // propio nivel, así que hay que medirlo.
-        let accion = tecla(&mut vista, KeyCode::Enter, &backend, 0);
+        let accion = tecla(&mut vista, KeyCode::Right, &backend, 0);
         assert!(matches!(accion, Accion::Medir(_)), "{accion:?}");
         assert!(vista.escaneando());
         esperar(&mut vista);

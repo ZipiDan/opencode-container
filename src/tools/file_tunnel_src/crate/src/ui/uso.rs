@@ -141,7 +141,7 @@ fn segunda_linea(vista: &VistaUso, ancho: usize) -> Line<'static> {
     if !vista.escaneando() {
         return Line::styled(
             truncate_middle(
-                "Enter/→ baja · ←/Backspace sube · r vuelve a medir · Esc sale",
+                "Enter elige y sale · →/l baja · ← sube · r remide · Esc sale",
                 ancho,
             ),
             ETIQUETA,
@@ -220,7 +220,7 @@ fn pie_lineas(vista: &VistaUso) -> Line<'static> {
     let teclas = if vista.escaneando() {
         "midiendo… · Esc cancela y sale · los resultados aparecen al terminar"
     } else {
-        "↑↓ mover · Enter/→ baja · ←/Backspace sube · r mide de nuevo · Esc sale"
+        "↑↓ mover · Enter elige y sale · →/l baja · ← sube · Esc sale"
     };
     Line::styled(teclas, ETIQUETA)
 }

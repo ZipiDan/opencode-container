@@ -2690,7 +2690,35 @@ impl App {
                 vista.medir(carpeta, backend, self.deep_limit);
                 self.vista_uso = Some(vista);
             }
+            // `Enter`: se elige la carpeta (o el archivo) y la vista sale con el
+            // panel ya puesto ahí.
+            crate::usage::Accion::Elegir { carpeta, nombre } => {
+                self.elegir_carpeta(vista.indice, carpeta, nombre);
+            }
         }
+        self.redraw = true;
+    }
+
+    /// Lleva el panel `indice` a `carpeta` y, si viene, deja el cursor sobre
+    /// `nombre` (es lo que hace `Enter` en la pantalla de uso de disco).
+    fn elegir_carpeta(&mut self, indice: usize, carpeta: Location, nombre: Option<String>) {
+        let show_hidden = self.show_hidden;
+        let backend = self.backend_arc(&carpeta);
+        if let Err(error) = self.panes[indice].change_dir(backend.as_ref(), carpeta, show_hidden) {
+            self.set_message(format!("no se pudo abrir la carpeta: {error}"));
+            self.reload_pane(indice);
+            return;
+        }
+        if let Some(nombre) = nombre {
+            if let Some(posicion) = self.panes[indice]
+                .entries
+                .iter()
+                .position(|entry| entry.name == nombre)
+            {
+                self.panes[indice].cursor = posicion;
+            }
+        }
+        self.panes[indice].scroll = 0;
         self.redraw = true;
     }
 
@@ -5747,8 +5775,9 @@ mod tests {
         assert_eq!(vista.nivel().medicion.hijos[0].nombre, "uno.txt");
         assert_eq!(vista.nivel().medicion.total, 3);
 
+        // `→` baja un nivel de la medición (Enter, en cambio, elige y sale).
         press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Right);
         esperar_uso(&mut app);
         let vista = app.vista_uso.as_ref().unwrap();
         assert!(
@@ -5767,6 +5796,40 @@ mod tests {
 
         press(&mut app, KeyCode::Esc);
         assert!(app.vista_uso.is_none());
+    }
+
+    #[test]
+    fn enter_en_el_uso_de_disco_deja_el_panel_en_la_carpeta() {
+        let (dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('d'));
+        esperar_uso(&mut app);
+        // Cursor en `carpeta/` (el archivo `uno.txt` es el primero por tamaño).
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.vista_uso.is_none(), "Enter sale de la pantalla");
+        assert_eq!(
+            std::fs::canonicalize(local(&app.panes[0].cwd)).unwrap(),
+            std::fs::canonicalize(dir.path().join("izquierda").join("carpeta")).unwrap()
+        );
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn enter_sobre_un_archivo_del_uso_de_disco_lo_deja_seleccionado() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('d'));
+        esperar_uso(&mut app);
+        // El primero por tamaño es `uno.txt`: Enter lo elige y sale.
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.vista_uso.is_none());
+        assert_eq!(app.panes[0].cwd, app.panes[0].cwd.clone());
+        assert_eq!(
+            app.panes[0].entries[app.panes[0].cursor].name,
+            "uno.txt",
+            "el cursor queda sobre el archivo elegido"
+        );
     }
 
     #[test]

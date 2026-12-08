@@ -244,7 +244,7 @@ impl Log {
         if nivel > self.nivel {
             return;
         }
-        let linea = format!("file_tunnel: {}: {mensaje}\n", nivel.texto());
+        let linea = format!("filetunnel: {}: {mensaje}\n", nivel.texto());
         // Un log que falla no puede tumbar al servidor.
         match &mut self.destino {
             Destino::Stderr => {
@@ -2918,6 +2918,6 @@ mod tests {
         let (salida, _) = correr(&[], &sin_senal);
         let bytes = tramas(&salida);
         let texto = String::from_utf8_lossy(&bytes);
-        assert!(!texto.contains("file_tunnel:"), "{texto}");
+        assert!(!texto.contains("filetunnel:"), "{texto}");
     }
 }

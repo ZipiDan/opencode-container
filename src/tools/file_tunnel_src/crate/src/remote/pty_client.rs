@@ -88,7 +88,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if let Err(motivo) = self.restaurar() {
             // No se puede hacer más: se informa y la TUI sigue.
-            eprintln!("file_tunnel: terminal: {motivo}");
+            eprintln!("filetunnel: terminal: {motivo}");
         }
     }
 }

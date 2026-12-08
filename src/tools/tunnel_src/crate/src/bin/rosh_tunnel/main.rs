@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! `rosh_tunnel` — canal autenticado por token de un solo uso para ejecutar
+//! `roshtunnel` — canal autenticado por token de un solo uso para ejecutar
 //! comandos bajo `landlock_rosh`, sin configurar SSH ni VPN.
 //!
 //! El túnel es un sobre: autentica, cifra y transporta; la política de
@@ -52,7 +52,7 @@ fn main() {
             0
         }
         Ok(cli::Action::Version) => {
-            println!("rosh_tunnel {VERSION}");
+            println!("roshtunnel {VERSION}");
             0
         }
         Ok(cli::Action::Server(cfg)) => {
@@ -68,7 +68,7 @@ fn main() {
             agent::run(cfg)
         }
         Err(e) => {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             2
         }
     };
@@ -77,13 +77,13 @@ fn main() {
 
 fn print_help() {
     println!(
-        "rosh_tunnel {VERSION} — ejecutar comandos bajo landlock_rosh por un canal autenticado"
+        "roshtunnel {VERSION} — ejecutar comandos bajo landlock_rosh por un canal autenticado"
     );
     println!();
     println!("USO:");
-    println!("  rosh_tunnel --server [opciones] [-- <args de landlock_rosh>]");
-    println!("  rosh_tunnel --agent --endpoint host:puerto --token-file <ruta> [opciones]");
-    println!("  rosh_tunnel --client --endpoint host:puerto [opciones] -- \"comando\"");
+    println!("  roshtunnel --server [opciones] [-- <args de landlock_rosh>]");
+    println!("  roshtunnel --agent --endpoint host:puerto --token-file <ruta> [opciones]");
+    println!("  roshtunnel --client --endpoint host:puerto [opciones] -- \"comando\"");
     println!();
     println!("La credencial NO se guarda en disco: el ticket que devuelve el WELCOME vive");
     println!("en RAM del agent. Si el agent muere hay que reiniciar el server para obtener");

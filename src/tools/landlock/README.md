@@ -176,7 +176,7 @@ campo `client=` **inmediatamente después** de `src=`:
 
 - `src=` sale de `SSH_CONNECTION`; `src=local` en TTY/consola.
 - `client=` sale de `LANDLOCK_CLIENT_ID` (hex de 16 bytes que fija el launcher
-  del túnel, p. ej. `rosh_tunnel`). Sólo se anota **sin** `SSH_CONNECTION`:
+  del túnel, p. ej. `roshtunnel`). Sólo se anota **sin** `SSH_CONNECTION`:
   con SSH el `src` ya identifica el origen y la línea queda igual que siempre.
   Un valor con otro formato (espacios, `|`, no hex) se descarta en vez de
   entrar al log.

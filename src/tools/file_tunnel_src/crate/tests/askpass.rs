@@ -8,7 +8,7 @@
 
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_file_tunnel");
+const BIN: &str = env!("CARGO_BIN_EXE_filetunnel");
 const MARCA: &str = "FILE_TUNNEL_ASKPASS";
 const SECRETO: &str = "FILE_TUNNEL_ASKPASS_SECRETO";
 
@@ -39,7 +39,7 @@ fn sin_la_marca_es_el_programa_de_siempre() {
         .output()
         .expect("no se pudo ejecutar el binario");
     let texto = String::from_utf8_lossy(&salida.stdout);
-    assert!(texto.starts_with("file_tunnel "), "{texto:?}");
+    assert!(texto.starts_with("filetunnel "), "{texto:?}");
     assert!(!texto.contains("no-debe-salir"), "{texto:?}");
 }
 

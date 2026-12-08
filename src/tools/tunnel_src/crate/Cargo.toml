@@ -6,19 +6,19 @@ name = "tunnel_suite"
 version = "0.5.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "Núcleo compartido y binarios rosh_tunnel/port_tunnel: canales autenticados por token de un solo uso"
-default-run = "rosh_tunnel"
+description = "Núcleo compartido y binarios roshtunnel/porttunnel: canales autenticados por token de un solo uso"
+default-run = "roshtunnel"
 
 [lib]
 name = "tunnel_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rosh_tunnel"
+name = "roshtunnel"
 path = "src/bin/rosh_tunnel/main.rs"
 
 [[bin]]
-name = "port_tunnel"
+name = "porttunnel"
 path = "src/bin/port_tunnel/main.rs"
 
 [dependencies]

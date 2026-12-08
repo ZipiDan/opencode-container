@@ -13,7 +13,7 @@ name = "file_tunnel_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "file_tunnel"
+name = "filetunnel"
 path = "src/main.rs"
 
 [dependencies]

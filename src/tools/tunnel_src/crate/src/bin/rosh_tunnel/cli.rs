@@ -405,7 +405,7 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
     };
     if cfg.command.trim().is_empty() {
         return Err(
-            "falta el comando: rosh_tunnel --client … -- \"df -h\" (o usá --download/--upload)"
+            "falta el comando: roshtunnel --client … -- \"df -h\" (o usá --download/--upload)"
                 .to_string(),
         );
     }

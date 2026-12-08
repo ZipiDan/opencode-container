@@ -44,7 +44,7 @@ fi
 
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$AQUI/../crate" && pwd)"
-BINARIO="$CRATE/../../file_tunnel"
+BINARIO="$CRATE/../../filetunnel"
 if [ ! -x "$BINARIO" ]; then
     echo "e2e_dos_contenedores: falta el binario estático; corré build_static.sh:" >&2
     echo "  bash $CRATE/build_static.sh" >&2
@@ -69,8 +69,8 @@ echo "== red interna y contenedores"
 for nombre in "$SERVIDOR" "$CLIENTE"; do
     "$PODMAN" run -d --name "$nombre" --network "$RED" \
         --entrypoint /bin/sh "$IMAGEN" -c 'sleep 600' >/dev/null
-    "$PODMAN" cp "$BINARIO" "$nombre:/usr/local/bin/file_tunnel" >/dev/null
-    "$PODMAN" exec "$nombre" chmod 755 /usr/local/bin/file_tunnel
+    "$PODMAN" cp "$BINARIO" "$nombre:/usr/local/bin/filetunnel" >/dev/null
+    "$PODMAN" exec "$nombre" chmod 755 /usr/local/bin/filetunnel
 done
 
 echo "== árbol de prueba en el servidor"
@@ -83,7 +83,7 @@ HASH_ORIGEN="$("$PODMAN" exec "$SERVIDOR" sha256sum /datos/origen/grande.bin | c
 
 echo "== servidor: serve --listen 0.0.0.0:$PUERTO (token en su terminal)"
 "$PODMAN" exec -d "$SERVIDOR" /bin/sh -c \
-    "file_tunnel serve --listen 0.0.0.0:$PUERTO --session-lifetime 120s --log-level info \
+    "filetunnel serve --listen 0.0.0.0:$PUERTO --session-lifetime 120s --log-level info \
      >/tmp/serve.out 2>/tmp/serve.log"
 TOKEN=""
 for _ in $(seq 1 50); do
@@ -111,7 +111,7 @@ echo "== cliente del otro contenedor: token por stdin + Noise + listado"
 # una `q` para salir. La pantalla se captura para verificar modo y listado.
 "$PODMAN" exec -i "$CLIENTE" sh -c "
     { printf '%s\n' '$TOKEN'; sleep 2; printf 'q'; } | script -qec \
-      'stty rows 24 cols 100; file_tunnel file-tunnel://$SERVIDOR:$PUERTO/datos/origen' \
+      'stty rows 24 cols 100; filetunnel file-tunnel://$SERVIDOR:$PUERTO/datos/origen' \
       /dev/null
 " >"$TMP/pantalla.txt" 2>&1 || true
 

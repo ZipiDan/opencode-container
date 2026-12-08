@@ -70,6 +70,14 @@ impl Credenciales {
             mapa.insert(id.clone(), secreto);
         }
     }
+
+    /// Descarta la contraseña del endpoint (p. ej. después de que el servidor
+    /// la rechazó): no se reintenta con una clave que ya no sirve.
+    pub fn olvidar(&self, id: &EndpointId) {
+        if let Ok(mut mapa) = self.por_endpoint.lock() {
+            mapa.remove(id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +108,17 @@ mod tests {
         credenciales.guardar(&endpoint(), secreto);
         assert!(!format!("{credenciales:?}").contains("clave-secreta"));
         assert!(!format!("{:?}", Secreto::nuevo("x")).is_empty());
+    }
+
+    #[test]
+    fn olvidar_descarta_la_clave_del_endpoint() {
+        let credenciales = Credenciales::nuevas();
+        let endpoint = endpoint();
+        credenciales.guardar(&endpoint, Secreto::nuevo("clave"));
+        credenciales.olvidar(&endpoint);
+        assert!(credenciales.password(&endpoint).is_none());
+        // Olvidar un endpoint sin clave no rompe nada.
+        credenciales.olvidar(&endpoint);
     }
 
     #[test]

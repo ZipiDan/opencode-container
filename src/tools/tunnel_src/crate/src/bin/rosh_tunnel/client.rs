@@ -45,7 +45,7 @@ impl CanalRosh {
         nucleo::verificar_socket(ruta)?;
         let local = UnixStream::connect(ruta).map_err(|e| {
             format!(
-                "no pude hablar con el agent en {}: {e}. ¿Lo levantaste (`rosh_tunnel --agent …`)?",
+                "no pude hablar con el agent en {}: {e}. ¿Lo levantaste (`roshtunnel --agent …`)?",
                 ruta.display()
             )
         })?;
@@ -99,7 +99,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
     let ruta = match nucleo::ruta_socket(&ROSH, &cfg.endpoint, cfg.socket.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             return 2;
         }
     };
@@ -110,7 +110,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
         Some(Transfer::Upload { local, .. }) => match Source::file(Path::new(local)) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("[rosh_tunnel] {e}");
+                eprintln!("[roshtunnel] {e}");
                 return 2;
             }
         },
@@ -120,7 +120,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
     let (mut chan, client_id) = match CanalRosh::conectar(&ruta, &cfg.endpoint) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             return 2;
         }
     };
@@ -138,7 +138,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
         Some(Transfer::Download { local, force, .. }) => match Sink::file(Path::new(local), *force) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[rosh_tunnel] {e}");
+                eprintln!("[roshtunnel] {e}");
                 // El `start` ya se escribió: cerrarlo para no dejar un
                 // registro colgado (O-36).
                 log.event(Event::End {
@@ -162,7 +162,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
     }
 
     if let Err(e) = chan.escribir(&Frame::Exec(cfg.command.clone())) {
-        eprintln!("[rosh_tunnel] {e}");
+        eprintln!("[roshtunnel] {e}");
         sink.abort();
         return 2;
     }
@@ -180,7 +180,7 @@ pub fn run(cfg: ClientConfig) -> i32 {
     let code = ejecutar(&mut chan, source, &mut sink, medidor.as_mut());
     if code == 0 {
         if let Err(e) = sink.finish() {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             return 2;
         }
     } else {
@@ -224,7 +224,7 @@ fn ejecutar(
             let _ = tx.send(None);
         });
     } else if let Err(e) = chan.escribir(&Frame::StdinEof) {
-        eprintln!("[rosh_tunnel] {e}");
+        eprintln!("[roshtunnel] {e}");
         return 2;
     }
 
@@ -238,7 +238,7 @@ fn ejecutar(
                 match rx.try_recv() {
                     Ok(Some(d)) => {
                         if let Err(e) = chan.escribir(&Frame::Stdin(d)) {
-                            eprintln!("[rosh_tunnel] {e}");
+                            eprintln!("[roshtunnel] {e}");
                             return 2;
                         }
                         if let Some(m) = medidor.as_deref_mut() {
@@ -267,7 +267,7 @@ fn ejecutar(
         match chan.leer() {
             Ok(Some(Frame::Stdout(d))) => {
                 if let Err(e) = sink.write(&d) {
-                    eprintln!("[rosh_tunnel] {e}");
+                    eprintln!("[roshtunnel] {e}");
                     return 2;
                 }
             }
@@ -277,17 +277,17 @@ fn ejecutar(
             }
             Ok(Some(Frame::Exit(code))) => return code,
             Ok(Some(Frame::Error(m))) => {
-                eprintln!("[rosh_tunnel] {m}");
+                eprintln!("[roshtunnel] {m}");
                 return 2;
             }
             Ok(Some(_)) => {}
             Ok(None) => {}
             Err(e) if e == net::CLOSED => {
-                eprintln!("[rosh_tunnel] la conexión con el agent se cerró sin EXIT");
+                eprintln!("[roshtunnel] la conexión con el agent se cerró sin EXIT");
                 return 2;
             }
             Err(e) => {
-                eprintln!("[rosh_tunnel] {e}");
+                eprintln!("[roshtunnel] {e}");
                 return 2;
             }
         }

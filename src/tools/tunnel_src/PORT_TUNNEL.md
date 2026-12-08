@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `port_tunnel` 0.2.0 — bypass TCP o ejecución por paquete
+# `porttunnel` 0.2.0 — bypass TCP o ejecución por paquete
 
-`port_tunnel` es la extensión genérica de `rosh_tunnel`. Comparte con él el
+`porttunnel` es la extensión genérica de `roshtunnel`. Comparte con él el
 núcleo `tunnel_core` (handshake Noise `NNpsk0`, token de un solo uso, ticket de
 sesión, canal cifrado con compresión adaptativa, filtro de origen y helpers de
 proceso), pero **no ejecuta `landlock_rosh`**.
@@ -43,20 +43,20 @@ puerto extra.
 
 ```bash
 # servidor: entrega al PostgreSQL local
-port_tunnel --server --port 4599 --target 127.0.0.1:5432
+porttunnel --server --port 4599 --target 127.0.0.1:5432
 
 # cliente: publica el puerto 15432 y lo manda por el túnel
-port_tunnel --client --endpoint 10.0.0.5:4599 --listen 127.0.0.1:15432
+porttunnel --client --endpoint 10.0.0.5:4599 --listen 127.0.0.1:15432
 ```
 
 ### Servidor → cliente (equivalente a `ssh -R`)
 
 ```bash
 # servidor: publica el puerto 8080
-port_tunnel --server --port 4599 --listen 127.0.0.1:8080
+porttunnel --server --port 4599 --listen 127.0.0.1:8080
 
 # cliente: entrega al servicio que corre de su lado
-port_tunnel --client --endpoint 10.0.0.5:4599 --target 127.0.0.1:3000
+porttunnel --client --endpoint 10.0.0.5:4599 --target 127.0.0.1:3000
 ```
 
 ### Simétrico
@@ -65,8 +65,8 @@ Con `--listen` y `--target` en ambos lados, los dos pueden iniciar conexiones
 sobre el mismo túnel:
 
 ```bash
-port_tunnel --server --port 4599 --listen 127.0.0.1:8080 --target 127.0.0.1:5432
-port_tunnel --client --endpoint 10.0.0.5:4599 --listen 127.0.0.1:15432 --target 127.0.0.1:3000
+porttunnel --server --port 4599 --listen 127.0.0.1:8080 --target 127.0.0.1:5432
+porttunnel --client --endpoint 10.0.0.5:4599 --listen 127.0.0.1:15432 --target 127.0.0.1:3000
 ```
 
 Transporte: tramas `STREAM_OPEN/OK/ERR`, `STREAM_DATA`, `STREAM_FIN` y
@@ -84,15 +84,15 @@ Hay **dos piezas**: el agent (dueño de la credencial) y el cliente efímero.
 
 ```bash
 # servidor: cada paquete ejecuta este comando con el dato como último argumento
-port_tunnel --server --port 4599 --exec "/usr/local/bin/notificar --canal ops"
+porttunnel --server --port 4599 --exec "/usr/local/bin/notificar --canal ops"
 
 # agent: hace el handshake una sola vez con el token y abre su socket local
-port_tunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
+porttunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
 # imprime el socket y deja:  export PORT_TUNNEL_AGENT=<ruta>
 
 # cliente: un paquete, una instancia (habla con el agent, no con el server)
-port_tunnel --client --endpoint 10.0.0.5:4599 --data "disco 91% en /srv"
-printf 'linea1\nlinea2\n' | port_tunnel --client --endpoint 10.0.0.5:4599 --stdin
+porttunnel --client --endpoint 10.0.0.5:4599 --data "disco 91% en /srv"
+printf 'linea1\nlinea2\n' | porttunnel --client --endpoint 10.0.0.5:4599 --stdin
 ```
 
 ### El agent
@@ -149,14 +149,14 @@ argumento en Linux. El comando corre en su propio grupo de procesos, con
 ## Autenticación y dominios
 
 ```bash
-port_tunnel --server --port 4599 --target 127.0.0.1:5432
+porttunnel --server --port 4599 --target 127.0.0.1:5432
 # imprime un token de un solo uso y, opcionalmente, lo guarda con --token-out
 
 # modo puerto: el cliente se autentica con el token y el ticket queda en RAM
-port_tunnel --client --endpoint 10.0.0.5:4599 --token-file ./token --listen 127.0.0.1:15432
+porttunnel --client --endpoint 10.0.0.5:4599 --token-file ./token --listen 127.0.0.1:15432
 
 # modo exec: el token se le pasa al agent, no al cliente
-port_tunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
+porttunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
 ```
 
 - Token de un solo uso. El ticket de sesión **no rota**: se fija al enrolar y
@@ -168,8 +168,8 @@ port_tunnel --agent --endpoint 10.0.0.5:4599 --token-file ./token
 - Después del `WELCOME`, el cliente manda `HELLO` con el modo; si no coincide con
   el del servidor, se corta antes de ejecutar o reenviar nada.
 - Dominio propio (`PTN1`, `port_tunnel/0.1`, `port_tunnel/resume/v1`,
-  `port_tunnel/` en `XDG_RUNTIME_DIR`): una credencial de `port_tunnel` no
-  autentica contra un server de `rosh_tunnel` ni al revés.
+  `port_tunnel/` en `XDG_RUNTIME_DIR`): una credencial de `porttunnel` no
+  autentica contra un server de `roshtunnel` ni al revés.
 - En modo puerto hay **una sola sesión activa** por servidor: el `--listen` es un
   recurso único.
 - En modo exec el servidor sigue vivo entre clientes.
@@ -187,7 +187,7 @@ CARGO_TARGET_DIR=/tmp/opencode/rt-target bash tests/e2e.sh            # regresi�
 ```
 
 `build_static.sh` compila los dos binarios estáticos y los deja en
-`src/tools/rosh_tunnel` y `src/tools/port_tunnel`.
+`src/tools/roshtunnel` y `src/tools/porttunnel`.
 
 ---
 
@@ -195,7 +195,7 @@ CARGO_TARGET_DIR=/tmp/opencode/rt-target bash tests/e2e.sh            # regresi�
 
 - No es un proxy SOCKS: el destino está fijado por el operador de cada extremo.
 - No reemplaza a `landlock_rosh`: en modo exec el comando corre con los permisos
-  del usuario del servidor. Si hace falta jaula, se usa `rosh_tunnel`.
+  del usuario del servidor. Si hace falta jaula, se usa `roshtunnel`.
 - No multiplexa varios túneles concurrentes por servidor en modo puerto.
 - No hay un agent por defecto ni servicio: se levanta a mano (o con una unidad
   `systemd --user`) y vive lo que viva el proceso.

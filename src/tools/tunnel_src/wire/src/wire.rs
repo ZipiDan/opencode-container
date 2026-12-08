@@ -6,7 +6,7 @@
 //!
 //! El núcleo no conoce las tramas de cada binario: `Channel<W>` sólo pide
 //! codificar/decodificar, identificar el payload comprimible y producir la
-//! variante comprimida. `rosh_tunnel` y `port_tunnel` implementan `Wire` con
+//! variante comprimida. `roshtunnel` y `porttunnel` implementan `Wire` con
 //! sus propios tipos y bytes.
 
 /// Tope de payload por trama.

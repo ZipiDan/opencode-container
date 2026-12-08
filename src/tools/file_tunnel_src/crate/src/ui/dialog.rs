@@ -18,7 +18,8 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{zone_block, zone_title};
-use crate::app::{App, CompressFocus, Dialog, NewKind, PathCompletion};
+use crate::app::{App, CompressFocus, Dialog, NewKind, PathCompletion, INTENTOS_PASSWORD};
+use crate::edicion::Editor;
 use crate::format::{format_bytes, sanitize, truncate_middle};
 use crate::remote::location::Location;
 
@@ -191,6 +192,7 @@ fn title_and_cap(dialog: &Dialog) -> (&'static str, u16) {
         Dialog::ConfirmBulkDelete { .. } => ("Eliminar archivos", 78),
         Dialog::ConfirmQuit { .. } => ("Salir con una tarea en curso", 78),
         Dialog::Conflict { .. } => ("Conflicto de destino", 82),
+        Dialog::Password { .. } => ("Contraseña", 74),
         Dialog::Error { .. } => ("Error", 78),
     }
 }
@@ -223,6 +225,13 @@ fn body(dialog: &Dialog, app: &App, width: usize, rows: usize) -> Vec<Line<'stat
         } => bulk_delete_lines(*items, *files, *bytes),
         Dialog::Conflict { indexes, pos } => conflict_lines(app, indexes, *pos, width),
         Dialog::ConfirmQuit { .. } => confirm_quit_lines(app, width),
+        Dialog::Password {
+            index,
+            input,
+            error,
+            intento,
+            ..
+        } => password_lines(app, *index, input, error, *intento, width),
         Dialog::Error { title, lines } => error_lines(title, lines, width),
     }
 }
@@ -296,7 +305,7 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn create_lines(
     kind: NewKind,
-    input: &str,
+    input: &Editor,
     error: &Option<String>,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -304,12 +313,12 @@ fn create_lines(
         NewKind::File => "Nombre del archivo nuevo:",
         NewKind::Dir => "Nombre de la carpeta nueva:",
     };
-    text_input_lines(prompt, input, error, "Enter crea · Esc cancela", width)
+    text_input_lines(prompt, input, error, "Enter crea · ←/→ cursor · Esc cancela", width)
 }
 
 fn rename_lines(
     path: &Location,
-    input: &str,
+    input: &Editor,
     error: &Option<String>,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -318,7 +327,7 @@ fn rename_lines(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let prompt = format!("Renombrar «{}»:", fit(&sanitize(&current), width));
-    text_input_lines(&prompt, input, error, "Enter renombra · Esc cancela", width)
+    text_input_lines(&prompt, input, error, "Enter renombra · ←/→ cursor · Esc cancela", width)
 }
 
 /// Editor de la ruta de una zona: ruta actual, entrada, opciones y pie.
@@ -326,7 +335,7 @@ fn rename_lines(
 fn path_lines(
     app: &App,
     zone: usize,
-    input: &str,
+    input: &Editor,
     error: &Option<String>,
     completion: Option<&PathCompletion>,
     width: usize,
@@ -342,13 +351,7 @@ fn path_lines(
             Style::default().fg(Color::DarkGray),
         ),
         Line::from(""),
-        Line::from(vec![
-            Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!(
-                "{}▏",
-                fit(&sanitize(input), width.saturating_sub(2))
-            )),
-        ]),
+        editor_line(input, true, width),
         Line::from(""),
     ];
     if let Some(error) = error {
@@ -380,16 +383,73 @@ fn path_lines(
     let footer = if completion.is_some() {
         "↑↓ elegir · Enter usa la carpeta · Ctrl-h ocultos · Esc cierra"
     } else {
-        "Enter acepta · Tab completa · Ctrl-u limpia · Esc cancela"
+        "Enter acepta · Tab completa · ←/→ cursor · Ctrl-u limpia · Esc cancela"
     };
-    lines.push(Line::styled(footer, Style::default().fg(Color::DarkGray)));
+    lines.push(Line::styled(
+        fit(footer, width),
+        Style::default().fg(Color::DarkGray),
+    ));
     lines
+}
+
+/// Línea de un editor: `> texto` con la barra en la posición real del cursor.
+///
+/// Recorta una ventana alrededor del cursor si el texto no entra, así una
+/// ruta larga no hace wrap y la barra sigue visible.
+fn editor_line(editor: &Editor, activo: bool, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled("> ", Style::default().fg(Color::Cyan))];
+    let ancho = width.saturating_sub(2).max(8);
+    if !activo {
+        spans.push(Span::raw(fit(&sanitize(&editor.texto), ancho)));
+        return Line::from(spans);
+    }
+    let total = editor.texto.chars().count();
+    let cursor = editor.cursor.min(total);
+    let (inicio, fin) = if total <= ancho {
+        (0, total)
+    } else {
+        let inicio = cursor.saturating_sub(ancho / 2).min(total - ancho);
+        (inicio, inicio + ancho)
+    };
+    let visibles: Vec<char> = editor
+        .texto
+        .chars()
+        .skip(inicio)
+        .take(fin - inicio)
+        .collect();
+    let rel = cursor - inicio;
+    let antes: String = visibles[..rel].iter().collect();
+    let despues: String = visibles[rel..].iter().collect();
+    spans.push(Span::raw(sanitize(&antes)));
+    spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
+    spans.push(Span::raw(sanitize(&despues)));
+    Line::from(spans)
+}
+
+/// Igual que [`editor_line`] para un secreto: un `*` por carácter, con la barra
+/// en la posición real (el largo se ve, el contenido no).
+fn password_line(editor: &Editor, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled("> ", Style::default().fg(Color::Cyan))];
+    let ancho = width.saturating_sub(2).max(8);
+    let total = editor.texto.chars().count();
+    let cursor = editor.cursor.min(total);
+    let (inicio, fin) = if total <= ancho {
+        (0, total)
+    } else {
+        let inicio = cursor.saturating_sub(ancho / 2).min(total - ancho);
+        (inicio, inicio + ancho)
+    };
+    let rel = cursor - inicio;
+    spans.push(Span::raw("*".repeat(rel)));
+    spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
+    spans.push(Span::raw("*".repeat((fin - inicio).saturating_sub(rel))));
+    Line::from(spans)
 }
 
 /// Diálogo de un solo campo: pregunta, entrada con cursor, error y pie.
 fn text_input_lines(
     prompt: &str,
-    input: &str,
+    input: &Editor,
     error: &Option<String>,
     footer: &str,
     width: usize,
@@ -397,13 +457,7 @@ fn text_input_lines(
     let mut lines = vec![
         Line::from(sanitize(prompt)),
         Line::from(""),
-        Line::from(vec![
-            Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!(
-                "{}▏",
-                fit(&sanitize(input), width.saturating_sub(2))
-            )),
-        ]),
+        editor_line(input, true, width),
         Line::from(""),
     ];
     if let Some(error) = error {
@@ -413,7 +467,7 @@ fn text_input_lines(
         ));
     }
     lines.push(Line::styled(
-        footer.to_string(),
+        fit(footer, width),
         Style::default().fg(Color::DarkGray),
     ));
     lines
@@ -423,44 +477,18 @@ fn text_input_lines(
 fn compress_lines(
     app: &App,
     format: crate::archive::Format,
-    input: &str,
+    input: &Editor,
     focus: CompressFocus,
     level: i32,
     error: &Option<String>,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let final_name = crate::archive::output_name(input, format);
+    let final_name = crate::archive::output_name(&input.texto, format);
     let mut lines = vec![
-        Line::from("Nombre del archivo (vacío usa el sugerido):"),
+        Line::from("Nombre del archivo (vacío = sugerido):"),
         Line::from(""),
+        editor_line(input, focus == CompressFocus::Name, width),
     ];
-
-    let name_style = if focus == CompressFocus::Name {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
-    let cursor = if focus == CompressFocus::Name {
-        "▏"
-    } else {
-        ""
-    };
-    lines.push(Line::from(vec![
-        Span::styled(
-            if focus == CompressFocus::Name {
-                "> "
-            } else {
-                "  "
-            },
-            name_style,
-        ),
-        Span::styled(
-            format!("{}{cursor}", fit(&sanitize(input), width.saturating_sub(3))),
-            name_style,
-        ),
-    ]));
     lines.push(Line::styled(
         fit(&format!("Se creará: {final_name}"), width),
         Style::default().fg(Color::DarkGray),
@@ -530,11 +558,15 @@ fn compress_lines(
             Style::default().fg(Color::Red),
         ));
     } else {
+        let ayuda = match focus {
+            CompressFocus::Name => {
+                "Enter siguiente · ←/→ cursor · Backspace/Delete borra · Esc cancela"
+            }
+            CompressFocus::Level => "←/→ nivel · Enter siguiente · Esc cancela",
+            CompressFocus::Zone => "1/2 elige la zona · Enter siguiente · Esc cancela",
+        };
         lines.push(Line::styled(
-            fit(
-                "Enter cambia de campo · ←/→ nivel · 1/2 zona · Esc cancela",
-                width,
-            ),
+            fit(ayuda, width),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -718,4 +750,58 @@ fn error_lines(title: &str, lines: &[String], width: usize) -> Vec<Line<'static>
             .map(|line| Line::from(fit(&sanitize(line), width))),
     );
     out
+}
+
+/// Contraseña de una zona remota: la pide `Ctrl-R` cuando el servidor la
+/// necesita y el formulario no la traía.
+///
+/// El valor nunca se dibuja: se muestran `*` (uno por carácter) mientras haya
+/// algo escrito, para que el largo se vea.
+fn password_lines(
+    app: &App,
+    index: usize,
+    input: &Editor,
+    error: &Option<String>,
+    intento: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let destino = app
+        .zonas
+        .get(index)
+        .and_then(|zona| zona.spec.endpoint().map(|endpoint| endpoint.host_port()))
+        .unwrap_or_else(|| format!("Zona {}", index + 1));
+    let mut lines = vec![
+        Line::from(fit(
+            &format!("Zona {} · {destino} pide contraseña.", index + 1),
+            width,
+        )),
+        Line::from(""),
+        password_line(input, width),
+        Line::from(""),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            fit(&sanitize(error), width),
+            Style::default().fg(Color::Red),
+        ));
+    } else if intento > 0 {
+        lines.push(Line::styled(
+            format!("intento {intento} de {INTENTOS_PASSWORD}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    lines.push(Line::styled(
+        "Enter conecta · ←/→ cursor · Esc cancela (queda sin enlace)",
+        Style::default().fg(Color::DarkGray),
+    ));
+    if app.tiene_boveda_abierta() {
+        lines.push(Line::styled(
+            fit(
+                "Si el servidor la acepta, la clave queda en la bóveda abierta.",
+                width,
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines
 }

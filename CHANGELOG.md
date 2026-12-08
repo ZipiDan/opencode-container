@@ -13,7 +13,7 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 1.0.0 y núcleo `tunnel_core` 0.5.0
+## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 2.1.0 y núcleo `tunnel_core` 0.5.0
 
 ### Fixed
 
@@ -28,13 +28,38 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 - **`file_tunnel` — `a`**: ya no bloquea el encolado con validaciones de
   copia/movimiento (se evalúan al arrancar `F5`/`F6`) y no duplica un path que
   ya está pendiente.
+- **`file_tunnel` — contraseña SSH y `ssh://` sin puerto**: si el servidor
+  rechaza la llave y admite `password`, el arranque la pide en la terminal (eco
+  apagado, 3 intentos) con `BatchMode=no` + `SSH_ASKPASS` del propio binario; la
+  clave vive sólo en RAM, por endpoint. `ssh://host/ruta` ya no exige el puerto.
+- **`file_tunnel` — ayuda, rutas y barra**: la ayuda se recorre con las flechas y
+  deja la firma fija al pie; `ssh//host` sin los dos puntos se detecta como error
+  de tipeo (antes se leía como usuario y `ssh` contestaba «Permission denied»);
+  el editor de ruta cuelga de la cabecera de su zona y la barra de estado deja la
+  etiqueta fija a la izquierda.
+- **`file_tunnel` — compresión y `d`**: el temporal de compresión no queda
+  huérfano si se cancela o el hilo muere, y al salir se espera al worker (5 s).
+  En el uso de disco, la barra del renglón elegido conserva su color (2.0.1) y la
+  línea de contexto ya no oculta la barra de avance.
+- **`file_tunnel` — comando de root guardado en la bóveda**: se valida con
+  `transparencia` al guardarlo (`--vault-ins/-upd`) y al usarlo, además de en el
+  menú del arranque y en el formulario `Ctrl-R`. Un `sudo -i` (que re-ejecuta el
+  comando con el shell de root y se come las comillas del guion del servidor)
+  dejaba la zona «sin conexión» sin decir por qué; ahora se rechaza con el motivo
+  y, en el arranque, se ofrece elegir el comando a mano. En el formulario el
+  comando propio se valida mientras se escribe.
 
 ### Added
 
+- **`filetunnel` — diálogos de texto con cursor**: crear, renombrar, ruta,
+  compresión y contraseña usan `edicion::Editor`: `←`/`→`/`Home`/`End` mueven el
+  cursor, `Backspace`/`Delete` borran en esa posición y se puede insertar en el
+  medio sin reescribir el nombre. El diálogo de compresión arranca con el nombre
+  sugerido (`backup-AAAA-MM-DD.<sufijo>`) ya cargado y editable.
 - **`file_tunnel` — bóveda de credenciales local (`--vault`)**: archivo cifrado
   (Argon2id + ChaCha20-Poly1305, cabecera autenticada) con una entrada por
-  servidor (`servidor`, `credenciales[{usuario, clave}]`, `root {comando,
-  clave?}`, `descripcion`), administrable con `--vault-list[-pass]`,
+  servidor (`servidor`, `credenciales[{usuario, clave}]`,
+  `root {comando, clave?}`, `descripcion`), administrable con `--vault-list[-pass]`,
   `--vault-ins`, `--vault-upd <id>` y `--vault-del <id>`. Nunca viaja al remoto:
   se abre local, se descifra en RAM y se consulta sólo cuando una zona pide
   contraseña; la clave que el servidor acepta se guarda sola. Guardado atómico
@@ -92,6 +117,53 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   conexiones atómico (G3-07), `finish` con `#[must_use]` (G3-12), `O_NOFOLLOW`
   en `OpenWrite` (G3-10) y plazo de silencio en el lector de `exec` (G3-11).
   E2E real 4/4 el 2026-11-29 (`documents/reports/e2e-2026-11-29.md`).
+- **`file_tunnel` 1.1.0 / 1.2.0 — histórico de estados (`e`) y salida segura**:
+  la barra se expande a una lista navegable con lo que mostró (mensajes y el
+  resumen de cada operación); salir con una tarea en curso pide confirmación,
+  cancela y espera a que el worker borre su temporal.
+- **`file_tunnel` 1.5.0 — escalada a root del servidor remoto**: si el usuario del
+  login no es root se ofrece correr el servidor como root con `sudo -n`, `sudo`,
+  `sudo -u root` o un comando propio; `id -u == 0` se verifica de verdad y el
+  canal se abre con `sudo -A` + `SUDO_ASKPASS` (el propio binario). La clave vive
+  en un archivo `0600` de tmpfs del remoto y se borra al salir. `sudo -i/-s/su`,
+  `su` y `doas` se rechazan con motivo (re-parsean el comando o piden
+  `/dev/tty`). La cabecera y la barra muestran `root@host:puerto:/ruta`.
+- **`file_tunnel` 1.6.0 + 1.9.0 — la bóveda en la TUI (`v`)**: selector de
+  archivo, alta, edición, borrado y cambio de maestra sin salir de la sesión;
+  `Ctrl-V` revela las claves 60 s y el resto del tiempo se dibuja la máscara. Los
+  cambios se aplican en memoria y el archivo se escribe **una vez al cerrar**.
+  La bóveda queda abierta para el próximo `v` y **se alimenta sola**: la clave
+  que el servidor acepta y el comando de root elegido se guardan solos.
+- **`file_tunnel` 1.7.0 — alias de `~/.ssh/config` y autocompletado de shell**:
+  `alias:/ruta` y `ssh://alias/ruta` heredan `HostName`/`User`/`Port`/
+  `ProxyJump`/`Include` (se resuelven con `ssh -G`, sin parsear el config a mano)
+  y la cabecera muestra `alias → user@host:puerto` cuando difiere.
+  `--completions bash|zsh`, `--complete-hosts` (los mismos nombres que
+  `ssh <Tab>`), `--completions-install [--rc]` y `--completions-check`; el de
+  bash se instala solo al abrir la TUI. `FILE_TUNNEL_DEBUG=1` deja una traza sin
+  secretos (args, `ssh -G` y su resultado, zona, transporte elegido y motivo del
+  fallo).
+- **`file_tunnel` 2.0.0 — `Ctrl-R`: conectar una zona desde la TUI**: formulario
+  con destino (IP, alias o la zona completa del CLI), usuario, puerto (22
+  propuesto, `ssh -G` lo corrige), ruta, saltos, clave y root. Los alias del
+  config y de `known_hosts` se ofrecen en una lista que coincide **en cualquier
+  parte** del nombre (`↑`/`↓` + `Enter`); la vista previa y `F2` usan el elemento
+  con el cursor. Con la bóveda abierta se completan clave, root y descripción; al
+  conectar, lo verificado vuelve a la bóveda. La cabecera del formulario muestra
+  `actual` y `bóveda` (archivo y entradas).
+- **`file_tunnel` 2.0.0 — enlace caído y reconexión (`F3`)**: la cabecera muestra
+  `(sin conexión)` o `(reconectando N/3…)` antes de la ruta (se mira el proceso
+  `ssh` y el estado del canal cada 2 s), reintenta sola hasta 3 veces en segundo
+  plano y, al volver, **retoma la tanda** de copia cortada (los `.part`
+  reanudan). `F3` fuerza el intento sin esperar el ciclo.
+- **`file_tunnel` 2.0.0 / 2.1.0 — uso de disco (`d`)**: pantalla estilo `ncdu`
+  con lo que ocupa cada carpeta, barra proporcional, porcentaje y una barra de
+  avance con contadores actualizada cada segundo. El **precálculo de dos niveles
+  sale del mismo pase**, así que bajar a una carpeta es instantáneo (~10 µs) y el
+  nivel cacheado comparte las filas (`Arc`); RAM acotada (100 000 filas por nivel
+  y 200 000 por pila, avisada en la cabecera). En remoto usa el `list` de la
+  instancia del otro extremo. `Enter` deja el panel en la carpeta (o sobre el
+  archivo) elegido.
 - **`tunnel_core`**: `src/tools/tunnel_src/crate` pasa a un paquete con lib
   compartida (`auth`, `net`, `ticket`, `compress`, `bindaddr`, `log`, `proc`,
   `codec`, `wire`) y dos bins. `rosh_tunnel` conserva versión, CLI, tramas,
@@ -130,10 +202,20 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Changed
 
+- **Binarios sin guión bajo**: `file_tunnel` → `filetunnel`, `rosh_tunnel` →
+  `roshtunnel`, `port_tunnel` → `porttunnel` (y el banco `roshtunnelbench`).
+  Cambian los `[[bin]]` de Cargo, los artefactos de `src/tools/`, el
+  `Containerfile`, los tests (`CARGO_BIN_EXE_*`), el autocompletado y las docs.
+  Se mantienen las carpetas, los nombres de crate/paquete, los dominios de
+  protocolo (`file_tunnel/0.1`, `port_tunnel/0.1`), los `state_dir` y las
+  variables `*_TUNNEL_*`.
 - **Versiones**: `rosh_tunnel` 0.4.0 y `port_tunnel` 0.2.0 (ambas CLI son
   incompatibles: `--state`/`--forget` salen, `--agent` entra, `--session-lifetime`
-  pasa a sin vencimiento por defecto) y `tunnel_core` 0.5.0 (el trait `Wire` gana
-  `welcome`/`como_welcome`/`codigo_salida` y aparece el módulo `agent`).
+  pasa a sin vencimiento por defecto), `tunnel_core` 0.5.0 (el trait `Wire` gana
+  `welcome`/`como_welcome`/`codigo_salida` y aparece el módulo `agent`) y
+  **`file_tunnel` 2.1.0** (su CLI no se rompe: suma `--vault*`, `--jump`,
+  `file-tunnel://`, `--completions*` y `FILE_TUNNEL_DEBUG`; el binario musl pasa
+  de 1,7 MB a 3,0 MB y el protocolo `FT/1` va de VERSION 7 a 8 con `Compress`).
 - **`rosh_tunnel`: la credencial ya no se escribe a disco.** `rosh_tunnel` es un
   caso particular de "un comando por pedido", así que ahora usa el mismo esquema
   que `port_tunnel`: modo `--agent` (hace el handshake una vez con el token,
@@ -277,10 +359,13 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Tests
 
-- `file_tunnel`: 574 tests (unitarios, integración con `ssh` falso, buffers y
+- `file_tunnel`: **800 tests** (unitarios, integración con `ssh` falso, buffers y
   `sshd` real, humo de UI con `TestBackend` y CLI), más 4 E2E opt-in con
   `#[ignore]` (sshd efímero: enlace directo, corte/reanudación, GC y `ssh -J`) y
-  `--no-default-features` sin `snow`.
+  `--no-default-features` sin `snow`. Cubren además lo nuevo: el formulario de
+  conexión (spec compuesta con el parser del CLI, sugerencias, root, bóveda), la
+  reconexión (estado de enlace, intentos, retomar la tanda) y el uso de disco
+  (medición, precálculo, topes de memoria, navegación y `Enter`).
   (`--dump-ui` para revisar la geometría) y prueba manual en PTY de copia,
   conflicto con renombrado y movimiento con `--verify`.
 - `cargo test` + `tests/e2e.sh` (regresión rosh) + `tests/e2e_port.sh` (puerto:

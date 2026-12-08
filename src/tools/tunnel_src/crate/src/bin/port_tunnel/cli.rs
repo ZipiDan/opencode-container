@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Parseo de argumentos de `port_tunnel`.
+//! Parseo de argumentos de `porttunnel`.
 //!
 //! Dos modos mutuamente excluyentes, inferidos de los flags salvo que se pase
 //! `--mode`:
@@ -271,7 +271,7 @@ pub fn parse(raw: &[String]) -> Result<Action, String> {
     }
     if raw.iter().any(|a| a == "--") {
         return Err(
-            "port_tunnel no acepta argumentos después de '--': usá --exec \"cmd args\"".to_string(),
+            "porttunnel no acepta argumentos después de '--': usá --exec \"cmd args\"".to_string(),
         );
     }
     match (
@@ -641,7 +641,7 @@ fn parse_client(raw: &[String]) -> Result<ClientConfig, String> {
         if cfg.token.is_some() {
             return Err(
                 "modo exec no usa --token/--token-file: el token se le pasa al agent \
-                 (port_tunnel --agent --endpoint ... --token-file ...)"
+                 (porttunnel --agent --endpoint ... --token-file ...)"
                     .to_string(),
             );
         }

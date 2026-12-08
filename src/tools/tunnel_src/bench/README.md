@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# Banco de pruebas de compresión — `rosh_tunnel`
+# Banco de pruebas de compresión — `roshtunnel`
 
 Crate **independiente** del túnel (no se compila con `cargo test` ni entra en el
 binario). Mide el costo de comprimir **por trama**, que es el escenario real:

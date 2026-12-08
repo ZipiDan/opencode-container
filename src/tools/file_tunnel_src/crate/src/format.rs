@@ -148,6 +148,15 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
+/// Máscara de un secreto: un `*` por carácter, sin pasar del ancho disponible.
+///
+/// La usan las dos pantallas que muestran una clave (campo `Clave` del
+/// formulario y diálogo de contraseña): el valor nunca se dibuja, pero el largo
+/// se ve.
+pub fn mascara_de(texto: &str, ancho: usize) -> String {
+    "*".repeat(texto.chars().count().min(ancho))
+}
+
 fn take_prefix(text: &str, max_width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
@@ -195,6 +204,16 @@ mod tests {
         assert_eq!(format_rate(118_000_000.0), "118.0 MB/s (944.0 Mb/s)");
         assert_eq!(format_rate(1_500_000.0), "1.5 MB/s (12.0 Mb/s)");
         assert_eq!(format_rate(0.0), "0 B/s (0 b/s)");
+    }
+
+    #[test]
+    fn la_mascara_tiene_un_asterisco_por_caracter() {
+        assert_eq!(mascara_de("", 20), "");
+        assert_eq!(mascara_de("abc", 20), "***");
+        // El largo se mide en caracteres, no en bytes.
+        assert_eq!(mascara_de("añ", 20), "**");
+        // Nunca desborda el ancho disponible.
+        assert_eq!(mascara_de("123456", 4), "****");
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn endpoint(env: &Entorno) -> EndpointId {
 
 /// El binario estático del repo (`build_static.sh`).
 fn binario_estatico() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../file_tunnel")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../filetunnel")
 }
 
 #[test]

@@ -1,13 +1,13 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# `rosh_tunnel` 0.4.0 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
+# `roshtunnel` 0.4.0 — canal autenticado para ejecutar comandos bajo `landlock_rosh`
 
-> Este directorio también aloja **`port_tunnel` 0.2.0** (bypass TCP simétrico y
+> Este directorio también aloja **`porttunnel` 0.2.0** (bypass TCP simétrico y
 > exec por paquete) sobre el mismo núcleo `tunnel_core`. Ver
 > [`PORT_TUNNEL.md`](PORT_TUNNEL.md).
 
-`rosh_tunnel` abre un canal punto a punto, **autenticado por un token de un solo
+`roshtunnel` abre un canal punto a punto, **autenticado por un token de un solo
 uso**, para ejecutar comandos de shell en el otro extremo. Cada comando lo corre
 `landlock_rosh`, que aplica la jaula read-only de Landlock + seccomp.
 
@@ -26,7 +26,7 @@ red que configurar. Se levanta a mano, dura lo que dura, y se corta con Ctrl+C.
 ```
    cliente                          servidor
 ┌────────────┐   token/ticket   ┌──────────────┐   fork+exec   ┌────────────────┐
-│ rosh_tunnel│ ───────────────► │ rosh_tunnel  │ ────────────► │ landlock_rosh  │
+│ roshtunnel  │ ───────────────► │ roshtunnel  │ ────────────► │ landlock_rosh  │
 │  --client  │ ◄─────────────── │   --server   │ ◄──────────── │  -c "<comando>"│
 └────────────┘  Noise + tramas  └──────────────┘  pipes        └────────────────┘
                                    no ejecuta         jaula por proceso
@@ -47,11 +47,11 @@ acumulado entre comandos. La conexión se reutiliza; el proceso no.
 En el extremo que va a **ejecutar** (por ejemplo el host):
 
 ```bash
-rosh_tunnel --server --bind 10.1.2.14
+roshtunnel --server --bind 10.1.2.14
 ```
 
 ```
-rosh_tunnel 0.4.0 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
+roshtunnel 0.4.0 — landlock_rosh: /usr/local/bin/landlock_rosh (sha256 0fe3…9465c)
   pre-flight: OK (jaula operativa)
 
 escuchando en 10.1.2.14:4599   origen permitido: 10.1.2.14   max=10
@@ -59,7 +59,7 @@ token de un solo uso (vence en 300s):
   AN0Z-BMYB-95KQ-4X5J-4D90-EBT1-1FCD-EQVK-SK79-GN36-2ZFC-RP9B-FDSG
 
 en el otro extremo:
-  rosh_tunnel --client --endpoint 10.1.2.14:4599 --token-file <archivo> -- "df -h"
+  roshtunnel --client --endpoint 10.1.2.14:4599 --token-file <archivo> -- "df -h"
 Ctrl+C para cortar.
 
 14:45:12  ENROLL    fb62c3c0  ticket  127.0.0.1:33938
@@ -73,12 +73,12 @@ En el otro extremo:
 
 ```bash
 # el agent hace el handshake una vez con el token y se queda con la credencial
-rosh_tunnel --agent --endpoint 10.1.2.14:4599 --token-file ./token
+roshtunnel --agent --endpoint 10.1.2.14:4599 --token-file ./token
 export ROSH_TUNNEL_AGENT=/run/user/1000/rosh_tunnel/10.1.2.14_4599.sock
 
 # cada comando es un proceso nuevo que habla con el agent por su socket
-rosh_tunnel --client --endpoint 10.1.2.14:4599 -- "df -h"
-rosh_tunnel --client --endpoint 10.1.2.14:4599 -- "gluster volume status"
+roshtunnel --client --endpoint 10.1.2.14:4599 -- "df -h"
+roshtunnel --client --endpoint 10.1.2.14:4599 -- "gluster volume status"
 ```
 
 El cliente devuelve **el exit code del comando remoto** y separa stdout de
@@ -219,7 +219,7 @@ ancho de banda.
   efímeros X25519 del handshake, no del secreto.
 - **El ticket es un secreto portador, no un factor poseído**: quien tenga una
   copia entra mientras el server viva. `--session-lifetime` (default 1 h en
-  `rosh_tunnel`, `0` en `port_tunnel`) pone el corte; la revocación real es
+  `roshtunnel`, `0` en `porttunnel`) pone el corte; la revocación real es
   cortar el server.
 - **No hay archivo de ticket**: cada comando es un proceso nuevo, así que la
   credencial la guarda el **agent** (`--agent`) en RAM y la entrega a cada
@@ -337,10 +337,10 @@ Dos formas, sin espejar el catálogo de `landlock_rosh`:
 
 ```bash
 # prefijo: --lrosh-<flag> (booleano) o --lrosh-<flag>=<valor>
-rosh_tunnel --server --lrosh-no-log --lrosh-rwdir=/srv
+roshtunnel --server --lrosh-no-log --lrosh-rwdir=/srv
 
 # verbatim, después de -- (escape hatch)
-rosh_tunnel --server -- --no-log --rwdir /srv
+roshtunnel --server -- --no-log --rwdir /srv
 ```
 
 Reglas: el prefijo se traduce a `--<flag> [valor]`; **no se infiere** si un flag
@@ -450,7 +450,7 @@ Eventos: `listen`, `enroll`, `start`, `end`, `close`, `reject`, `error`,
 - `cmd=` es el **último** campo del `start`: un comando largo sólo desborda el
   final de la línea y los saltos de línea se escapan (`\n`).
 
-Y la atribución viaja al log de `landlock_rosh`: `rosh_tunnel` exporta
+Y la atribución viaja al log de `landlock_rosh`: `roshtunnel` exporta
 `LANDLOCK_CLIENT_ID` al hijo, así que su auditoría (journald o archivo) agrega
 `client=<id>`. Con SSH ese campo no aparece: la línea queda como siempre.
 
@@ -473,7 +473,7 @@ Y la atribución viaja al log de `landlock_rosh`: `rosh_tunnel` exporta
 
 | Pieza | Requisito |
 |---|---|
-| Canal (`rosh_tunnel`) | Cualquier Linux con sockets TCP: piso real ≥ 3.2, recomendado ≥ 4.4. Cripto 100% userspace |
+| Canal (`roshtunnel`) | Cualquier Linux con sockets TCP: piso real ≥ 3.2, recomendado ≥ 4.4. Cripto 100% userspace |
 | Jaula (`landlock_rosh`) | Landlock ABI ≥ 1 (kernel ≥ 5.13) o `bwrap` instalado |
 | Arquitectura | `x86_64` (binario estático musl, sin dependencias en el target) |
 | Puerto | `4599/tcp` (o el que elijas) entre los dos extremos |
@@ -487,7 +487,7 @@ versión de la libc ni el kernel moderno.
 
 ```bash
 cd src/tools/tunnel_src/crate
-./build_static.sh            # -> src/tools/{rosh_tunnel,port_tunnel} (static-pie)
+./build_static.sh            # -> src/tools/{roshtunnel,porttunnel} (static-pie)
 cargo test                   # 134 tests unitarios (73 núcleo + 21 port + 40 rosh)
 bash tests/e2e.sh            # extremo a extremo con un stub de landlock_rosh
 bash tests/e2e_port.sh       # puerto + exec con agent

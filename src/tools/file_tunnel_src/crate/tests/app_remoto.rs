@@ -574,7 +574,10 @@ fn el_editor_de_ruta_edita_y_completa_en_remoto() {
     press(&mut app, KeyCode::Char('1'));
     match &app.dialog {
         Some(Dialog::Path { input, .. }) => {
-            assert_eq!(input.trim_end_matches('/'), remoto.path().to_str().unwrap());
+            assert_eq!(
+                input.texto.trim_end_matches('/'),
+                remoto.path().to_str().unwrap()
+            );
         }
         _ => panic!("esperaba el editor de ruta"),
     }

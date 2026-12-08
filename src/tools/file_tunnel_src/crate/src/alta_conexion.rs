@@ -97,6 +97,36 @@ pub struct Sugerencia {
     pub origen: Origen,
 }
 
+/// Qué campos llenó el formulario solo (resolución de `ssh`, bóveda o la
+/// propia spec) y no el operador.
+///
+/// Sirve para no arrastrar los datos de un servidor al siguiente: al cambiar
+/// el destino se descartan los derivados y se conserva lo escrito a mano.
+#[derive(Debug, Default, Clone, Copy)]
+struct Derivado {
+    usuario: bool,
+    puerto: bool,
+    ruta: bool,
+    saltos: bool,
+    clave: bool,
+    root: bool,
+}
+
+impl Derivado {
+    /// Marca (o desmarca) el flag que corresponde a `campo`.
+    fn poner(&mut self, campo: Campo, valor: bool) {
+        match campo {
+            Campo::Usuario => self.usuario = valor,
+            Campo::Puerto => self.puerto = valor,
+            Campo::Ruta => self.ruta = valor,
+            Campo::Saltos => self.saltos = valor,
+            Campo::Clave => self.clave = valor,
+            Campo::Root | Campo::ComandoRoot => self.root = valor,
+            Campo::Destino => {}
+        }
+    }
+}
+
 /// Qué pide una tecla al `App`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accion {
@@ -151,6 +181,12 @@ pub struct FormConexion {
     /// La lista se oculta con `Esc` y vuelve al escribir.
     pub lista_visible: bool,
 
+    /// Host con el que se completaron los campos derivados. Si el destino
+    /// aceptado pasa a ser otro, esos campos se descartan.
+    destino_base: Option<String>,
+    /// Qué campos son derivados (y no escritos a mano).
+    derivado: Derivado,
+
     pub aviso: Option<String>,
     /// Lo que la bóveda sabe de este servidor (id, nombre, descripción).
     pub info: Option<String>,
@@ -196,10 +232,15 @@ impl FormConexion {
             lista_cursor: 0,
             lista_scroll: 0,
             lista_visible: false,
+            destino_base: None,
+            derivado: Derivado::default(),
             aviso: None,
             info: None,
         };
         vista.desde_spec(spec);
+        // La base es la zona actual: mientras no se acepte otro destino, sus
+        // datos (usuario, puerto, ruta…) son los de este formulario.
+        vista.destino_base = Some(vista.host_de_entrada());
         vista.cargar_sugerencias(hosts, boveda);
         vista.completar_boveda(boveda, spec);
         vista
@@ -220,6 +261,11 @@ impl FormConexion {
             }
         }
         self.transporte = spec.transport;
+        // Son datos del host actual: los puso la zona, no el operador.
+        self.derivado.usuario = true;
+        self.derivado.puerto = true;
+        self.derivado.saltos = !self.saltos.texto.is_empty();
+        self.derivado.ruta = !self.ruta.texto.is_empty();
     }
 
     /// Sugerencias = alias de `ssh` + servidores de la bóveda que no estén ya.
@@ -347,18 +393,92 @@ impl FormConexion {
         };
         if let Some(usuario) = endpoint.user.as_deref() {
             self.usuario = Editor::con(usuario);
+            self.derivado.usuario = true;
         }
         self.puerto = Editor::con(&endpoint.port.to_string());
+        self.derivado.puerto = true;
         if !endpoint.jump.is_empty() {
             self.saltos = Editor::con(&salto_texto(&endpoint.jump));
+            self.derivado.saltos = true;
         }
         if !spec.home {
             if let Some(ruta) = spec.location.remote_path() {
                 self.ruta = Editor::con(&ruta.to_string());
+                self.derivado.ruta = true;
             }
         }
         self.destino = Editor::con(&host_con_corchetes(&endpoint.host));
         self.transporte = spec.transport;
+    }
+
+    /// Host que representa lo escrito en `Destino`, sin completar nada.
+    ///
+    /// Un alias pelado es el host tal cual; un `user@host:puerto:/ruta` o una
+    /// URI se parsean para quedarse con el nombre. Es lo que decide si el
+    /// formulario sigue hablando del mismo servidor o de otro.
+    fn host_de_entrada(&self) -> String {
+        let texto = self.destino.texto.trim();
+        if !texto.contains('@') && !texto.contains(':') {
+            return host_escrito(texto);
+        }
+        match cli::parse_zone(texto, &[]) {
+            Ok(spec) => spec
+                .endpoint()
+                .map(|endpoint| endpoint.host.clone())
+                .unwrap_or_else(|| texto.to_string()),
+            Err(_) => texto.to_string(),
+        }
+    }
+
+    /// Deja el formulario listo para el destino escrito: si es otro servidor,
+    /// primero borra lo que se había derivado para el anterior.
+    ///
+    /// Se llama al completar (`Enter` sobre una sugerencia) y al construir
+    /// (`F2`), así que también cubre el caso de escribir un host a mano
+    /// después de haber elegido otro de la lista.
+    fn preparar(&mut self) {
+        let host = self.host_de_entrada();
+        if self.destino_base.as_deref() != Some(host.as_str()) {
+            self.limpiar_derivados();
+            self.destino_base = Some(host);
+        }
+        self.repartir();
+    }
+
+    /// Descarta lo que puso la resolución, la bóveda o la spec anterior.
+    ///
+    /// Lo escrito a mano se conserva: si el operador fijó un usuario o un
+    /// puerto, eso manda sobre lo que diga el servidor nuevo.
+    fn limpiar_derivados(&mut self) {
+        if self.derivado.usuario {
+            self.usuario = Editor::default();
+            self.derivado.usuario = false;
+        }
+        if self.derivado.puerto {
+            self.puerto = Editor::con(&PORT_DEFAULT.to_string());
+            self.derivado.puerto = false;
+        }
+        if self.derivado.ruta {
+            self.ruta = Editor::default();
+            self.derivado.ruta = false;
+        }
+        if self.derivado.saltos {
+            self.saltos = Editor::default();
+            self.derivado.saltos = false;
+        }
+        if self.derivado.clave {
+            self.clave.texto.zeroize();
+            self.clave = Editor::default();
+            self.derivado.clave = false;
+        }
+        if self.derivado.root {
+            self.opcion_raiz = SIN_ROOT;
+            self.raiz = Editor::default();
+            self.derivado.root = false;
+        }
+        self.info = None;
+        // El modo directo venía de una URI escrita para el servidor anterior.
+        self.transporte = TransportHint::Ssh;
     }
 
     /// Normaliza lo escrito y propone usuario, puerto y lo que la bóveda sepa.
@@ -367,7 +487,9 @@ impl FormConexion {
     /// por eso se hace al aceptar el destino (Enter), no en cada tecla.
     pub fn completar(&mut self, runner: &SshRunner, boveda: Option<&Vault>) {
         self.aviso = None;
-        self.repartir();
+        // Si el destino aceptado es otro servidor, se descarta lo que se había
+        // completado para el anterior antes de volver a resolver.
+        self.preparar();
         let Ok(mut spec) = cli::parse_zone(&self.texto(), &[]) else {
             self.info = None;
             return;
@@ -380,6 +502,7 @@ impl FormConexion {
             if self.usuario.texto.trim().is_empty() {
                 if let Some(usuario) = resuelto.usuario() {
                     self.usuario = Editor::con(usuario);
+                    self.derivado.usuario = true;
                 }
             }
             // Sólo se pisa el puerto si sigue siendo el de `ssh`: lo que el
@@ -387,6 +510,7 @@ impl FormConexion {
             let puerto = self.puerto_efectivo();
             if puerto == PORT_DEFAULT.to_string() {
                 self.puerto = Editor::con(&resuelto.puerto().to_string());
+                self.derivado.puerto = true;
             }
         }
         self.completar_boveda(boveda, &spec);
@@ -415,9 +539,11 @@ impl FormConexion {
         if let Some(credencial) = entrada.credencial(usuario.as_deref()) {
             if self.usuario.texto.trim().is_empty() {
                 self.usuario = Editor::con(&credencial.usuario);
+                self.derivado.usuario = true;
             }
             if self.clave.texto.is_empty() {
                 self.clave = Editor::con(&credencial.clave);
+                self.derivado.clave = true;
             }
         }
         if let Some(root) = entrada.root.as_ref() {
@@ -448,6 +574,7 @@ impl FormConexion {
                 self.raiz = Editor::con(comando);
             }
         }
+        self.derivado.root = true;
     }
 
     /// Comando de escalada elegido; `None` si no se quiere root.
@@ -486,7 +613,7 @@ impl FormConexion {
             self.destino = Editor::con(&elegido);
             self.lista_visible = false;
         }
-        self.repartir();
+        self.preparar();
         let spec = cli::parse_zone(&self.texto(), &[])?;
         if spec.is_local() {
             return Err(format!("«{}» no es un destino remoto", self.texto()));
@@ -596,6 +723,8 @@ impl FormConexion {
     fn mover_root(&mut self, delta: isize) {
         let total = OPCIONES_ROOT as isize;
         self.opcion_raiz = (self.opcion_raiz as isize + delta).rem_euclid(total) as usize;
+        // La elección es del operador: no se descarta al cambiar de servidor.
+        self.derivado.root = false;
         if self.opcion_raiz == ROOT_PROPIO && self.campo == Campo::Root {
             self.campo = Campo::ComandoRoot;
         } else if self.campo == Campo::ComandoRoot && self.opcion_raiz != ROOT_PROPIO {
@@ -675,8 +804,18 @@ impl FormConexion {
         };
         match editar(editor, key) {
             SalidaEditor::Sigue => {
+                // Lo que el operador escribe deja de ser un dato derivado: si
+                // después elige otro servidor, esto se conserva.
+                if es_edicion(key) {
+                    self.derivado.poner(campo, false);
+                }
                 if campo == Campo::Destino {
                     self.filtrar();
+                }
+                // El comando propio se valida mientras se escribe: `sudo -i` no
+                // sirve de prefijo y conviene saberlo antes de `F2`.
+                if campo == Campo::ComandoRoot {
+                    self.aviso = escalada::transparencia(self.raiz.texto.trim()).err();
                 }
             }
             // `Enter`/`Esc` ya se resolvieron arriba; llegar acá sería un
@@ -703,6 +842,19 @@ fn salto_texto(jump: &[crate::remote::endpoint::Hop]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// ¿La tecla cambia el texto del editor (y no sólo el cursor)?
+///
+/// Es lo que distingue lo que escribió el operador de lo que completó el
+/// formulario.
+fn es_edicion(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace => true,
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+        KeyCode::Char(_) => !key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
 }
 
 /// Host tal como se compone la spec: sin corchetes de más si ya se escribieron
@@ -922,6 +1074,25 @@ mod tests {
     }
 
     #[test]
+    fn el_comando_propio_se_valida_mientras_se_escribe() {
+        let mut vista = form("host.invalid");
+        vista.campo = Campo::Root;
+        for _ in 0..OPCIONES_ROOT - 1 {
+            tecla(&mut vista, KeyCode::Right);
+        }
+        assert_eq!(vista.campo, Campo::ComandoRoot);
+
+        escribir(&mut vista, "sudo -i");
+        let aviso = vista.aviso.as_deref().expect("avisó antes de confirmar");
+        assert!(aviso.contains("sudo -i"), "{aviso}");
+
+        // Con un prefijo transparente el aviso desaparece.
+        vista.raiz = Editor::con("sudo");
+        tecla(&mut vista, KeyCode::Char('x'));
+        assert!(vista.aviso.is_none(), "{:?}", vista.aviso);
+    }
+
+    #[test]
     fn con_no_deploy_un_root_con_clave_se_rechaza_antes_de_conectar() {
         let mut vista = form("host.invalid");
         vista.campo = Campo::Root;
@@ -1036,5 +1207,99 @@ mod tests {
         assert_eq!(vista.usuario.texto, "git");
         assert_eq!(vista.puerto.texto, "2200");
         assert_eq!(vista.ruta.texto, "/srv/app");
+    }
+
+    /// Deja el formulario como si se hubiera elegido `host-a` y completado.
+    fn con_datos_del_servidor_anterior(vista: &mut FormConexion) {
+        vista.destino = Editor::con("host-a");
+        vista.destino_base = Some("host-a".to_string());
+        vista.usuario = Editor::con("ana");
+        vista.derivado.usuario = true;
+        vista.puerto = Editor::con("2222");
+        vista.derivado.puerto = true;
+        vista.ruta = Editor::con("/srv/a");
+        vista.derivado.ruta = true;
+        vista.saltos = Editor::con("bastion");
+        vista.derivado.saltos = true;
+        vista.clave = Editor::con("secreta");
+        vista.derivado.clave = true;
+        vista.opcion_raiz = 1;
+        vista.derivado.root = true;
+        vista.transporte = TransportHint::Direct;
+    }
+
+    #[test]
+    fn al_elegir_otro_servidor_no_quedan_los_datos_del_anterior() {
+        let hosts = vec!["host-a".to_string(), "host-b".to_string()];
+        let mut vista = FormConexion::nueva(
+            0,
+            &ZoneSpec::local("/tmp"),
+            "local".to_string(),
+            hosts,
+            None,
+        );
+        con_datos_del_servidor_anterior(&mut vista);
+
+        // La segunda búsqueda: se elige host-b y se confirma con Enter.
+        vista.destino = Editor::con("host-b");
+        vista.lista_visible = false;
+        vista.preparar();
+
+        assert_eq!(vista.usuario.texto, "", "el usuario era de host-a");
+        assert_eq!(vista.puerto.texto, "22", "el puerto era de host-a");
+        assert_eq!(vista.ruta.texto, "", "la ruta era de host-a");
+        assert_eq!(vista.saltos.texto, "", "los saltos eran de host-a");
+        assert_eq!(vista.clave.texto, "", "la clave era de host-a");
+        assert_eq!(vista.opcion_raiz, SIN_ROOT, "root era de host-a");
+        assert_eq!(vista.transporte, TransportHint::Ssh);
+        assert_eq!(vista.destino_base.as_deref(), Some("host-b"));
+    }
+
+    #[test]
+    fn lo_escrito_a_mano_sobrevive_al_cambio_de_servidor() {
+        let mut vista = FormConexion::nueva(
+            0,
+            &ZoneSpec::local("/tmp"),
+            "local".to_string(),
+            Vec::new(),
+            None,
+        );
+        con_datos_del_servidor_anterior(&mut vista);
+
+        // El operador corrige el usuario y el puerto con el teclado.
+        vista.campo = Campo::Usuario;
+        escribir(&mut vista, "x");
+        vista.campo = Campo::Puerto;
+        escribir(&mut vista, "9");
+        assert!(!vista.derivado.usuario, "editado a mano");
+        assert!(!vista.derivado.puerto, "editado a mano");
+
+        vista.destino = Editor::con("host-b");
+        vista.preparar();
+        assert_eq!(vista.usuario.texto, "anax");
+        assert_eq!(vista.puerto.texto, "22229");
+    }
+
+    #[test]
+    fn un_destino_completo_reemplaza_lo_del_servidor_anterior() {
+        let hosts = vec!["host-a".to_string()];
+        let mut vista = FormConexion::nueva(
+            0,
+            &ZoneSpec::local("/tmp"),
+            "local".to_string(),
+            hosts,
+            None,
+        );
+        con_datos_del_servidor_anterior(&mut vista);
+
+        // Se escribe una zona entera a mano (sin lista) y se conecta con F2.
+        vista.destino = Editor::con("git@host-b:2200:/srv/b");
+        let conexion = vista.construir(false).unwrap();
+        assert_eq!(vista.usuario.texto, "git");
+        assert_eq!(vista.puerto.texto, "2200");
+        assert_eq!(vista.ruta.texto, "/srv/b");
+        assert_eq!(vista.saltos.texto, "", "los saltos de host-a no viajan");
+        assert_eq!(vista.clave.texto, "", "la clave de host-a no viaja");
+        assert_eq!(conexion.spec.endpoint().unwrap().host, "host-b");
     }
 }

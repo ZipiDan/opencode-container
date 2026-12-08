@@ -6,7 +6,7 @@
 //! Mide una carpeta y devuelve, por **hijo directo**, cuánto ocupa, para poder
 //! bajar nivel a nivel. El recorrido corre en un hilo y usa el [`FsBackend`] de
 //! la zona, así que es el mismo código para un panel local y para uno remoto:
-//! en remoto cada carpeta es un `list` contra la instancia de `file_tunnel` del
+//! en remoto cada carpeta es un `list` contra la instancia de `filetunnel` del
 //! otro extremo (es lo mismo que ya hace la búsqueda profunda `S`).
 //!
 //! El avance se informa cada [`PROGRESO`] (un segundo): la pantalla muestra la
@@ -227,7 +227,7 @@ fn spawn_con(
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     std::thread::Builder::new()
-        .name("file_tunnel-uso".to_string())
+        .name("filetunnel-uso".to_string())
         .spawn(move || {
             run(
                 backend.as_ref(),

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! `file_tunnel` — gestor de transferencia de archivos en dos paneles.
+//! `filetunnel` — gestor de transferencia de archivos en dos paneles.
 //!
 //! Etapa local: dos paneles sobre el filesystem, cola de selección y motor de
 //! copia/movimiento. La etapa cliente-servidor reutilizará `tunnel_core` con
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
-use file_tunnel_core::app::App;
+use file_tunnel_core::app::{App, INTENTOS_PASSWORD};
 use file_tunnel_core::traza;
 use file_tunnel_core::cli::{self, Action, Config, ZoneSpec};
 use file_tunnel_core::consola;
@@ -34,9 +34,6 @@ use ratatui::crossterm::terminal::{Clear, ClearType};
 use ratatui::Terminal;
 use zeroize::Zeroize;
 
-/// Intentos de contraseña por zona antes de dejarla sin enlace.
-const INTENTOS_PASSWORD: usize = 3;
-
 fn main() {
     // Modo askpass: lo invoca el propio `ssh` (SSH_ASKPASS) para obtener la
     // contraseña sin terminal. Tiene que salir antes que todo lo demás: no hay
@@ -54,8 +51,8 @@ fn main() {
     let action = match cli::parse(&args) {
         Ok(action) => action,
         Err(message) => {
-            eprintln!("file_tunnel: {message}");
-            eprintln!("probá `file_tunnel --help`");
+            eprintln!("filetunnel: {message}");
+            eprintln!("probá `filetunnel --help`");
             std::process::exit(2);
         }
     };
@@ -66,13 +63,13 @@ fn main() {
             0
         }
         Action::Version => {
-            println!("file_tunnel {}", env!("CARGO_PKG_VERSION"));
+            println!("filetunnel {}", env!("CARGO_PKG_VERSION"));
             0
         }
         Action::Dump { width, height } => match dump_ui(width, height) {
             Ok(()) => 0,
             Err(err) => {
-                eprintln!("file_tunnel: {err}");
+                eprintln!("filetunnel: {err}");
                 2
             }
         },
@@ -83,13 +80,13 @@ fn main() {
         Action::Probe { json } => run_probe(json),
         // `exec` (el modo interno de H02-03) todavía no se implementa.
         Action::Exec { .. } => {
-            eprintln!("file_tunnel: exec no implementado todavía (llega en H02)");
+            eprintln!("filetunnel: exec no implementado todavía (llega en H02)");
             2
         }
         Action::Vault(accion) => match vault::comandos::ejecutar(accion) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("file_tunnel: {error}");
+                eprintln!("filetunnel: {error}");
                 2
             }
         },
@@ -114,7 +111,7 @@ fn main() {
                 0
             }
             Err(error) => {
-                eprintln!("file_tunnel: {error}");
+                eprintln!("filetunnel: {error}");
                 2
             }
         },
@@ -136,7 +133,7 @@ fn run_probe(json: bool) -> i32 {
         // Orden y claves fijos: `parse_probe` busca las claves de primer nivel.
         println!(r#"{{"ver":"{ver}","arch":"{arch}","os":"{os}","features":0}}"#);
     } else {
-        println!("file_tunnel {ver} ({os}/{arch})");
+        println!("filetunnel {ver} ({os}/{arch})");
     }
     0
 }
@@ -152,7 +149,7 @@ fn run_serve(config: cli::ServeConfig) -> i32 {
         Some(path) => match server::Log::a_archivo(path, config.log_level) {
             Ok(log) => log,
             Err(err) => {
-                eprintln!("file_tunnel: no se pudo abrir {}: {err}", path.display());
+                eprintln!("filetunnel: no se pudo abrir {}: {err}", path.display());
                 return 2;
             }
         },
@@ -187,7 +184,7 @@ fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerC
     use file_tunnel_core::remote::{listener, server, token};
 
     if let Err(error) = server::instalar_senales() {
-        eprintln!("file_tunnel: {error}");
+        eprintln!("filetunnel: {error}");
         return 2;
     }
 
@@ -196,7 +193,7 @@ fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerC
         Some(direccion) => match listener::escuchar(Some(direccion)) {
             Ok(escucha) => Some(escucha),
             Err(error) => {
-                eprintln!("file_tunnel: {error}");
+                eprintln!("filetunnel: {error}");
                 return 2;
             }
         },
@@ -212,7 +209,7 @@ fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerC
         // puerta es el token; esto es el aviso al operador.
         if !listener::es_loopback(&addr) {
             eprintln!(
-                "file_tunnel: aviso: el listener escucha en {addr} (fuera de loopback): \
+                "filetunnel: aviso: el listener escucha en {addr} (fuera de loopback): \
                  expone archivos y shell a quien tenga el token"
             );
         }
@@ -222,11 +219,11 @@ fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerC
             match token::generar() {
                 Ok(t) => {
                     cfg.tokens.fijar(t);
-                    eprintln!("file_tunnel: copiá este token en el cliente:");
+                    eprintln!("filetunnel: copiá este token en el cliente:");
                     eprintln!("  {}", t.a_hex());
                 }
                 Err(error) => {
-                    eprintln!("file_tunnel: {error}");
+                    eprintln!("filetunnel: {error}");
                     return 2;
                 }
             }
@@ -263,7 +260,7 @@ fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerC
 fn arrancar(config: cli::ServeConfig, mut cfg: file_tunnel_core::remote::ServerConfig) -> i32 {
     if config.listen.is_some() {
         eprintln!(
-            "file_tunnel: {}",
+            "filetunnel: {}",
             file_tunnel_core::remote::conexion::SIN_DIRECTO
         );
         return 2;
@@ -296,7 +293,7 @@ fn cerrar(
 /// igual); sólo un error local de ruta sigue siendo fatal.
 fn start_tui(run: cli::RunConfig) -> i32 {
     for aviso in &run.warnings {
-        eprintln!("file_tunnel: aviso: {aviso}");
+        eprintln!("filetunnel: aviso: {aviso}");
     }
     // Si el completado de bash no está instalado, se crea (un archivo nuestro) y
     // se avisa; para zsh sólo se indica el comando, sin tocar la rc.
@@ -325,7 +322,7 @@ fn start_tui(run: cli::RunConfig) -> i32 {
     match run_tui(run.app, zones, &remotas, run.vault) {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("file_tunnel: {err}");
+            eprintln!("filetunnel: {err}");
             2
         }
     }
@@ -368,7 +365,7 @@ fn run_tui(
                 std::fs::write(&file, format!("{uri}\n"))?;
             }
             None => {
-                println!("file_tunnel: Q eligió {uri} (usá --cwd-file para integrar con el shell)")
+                println!("filetunnel: Q eligió {uri} (usá --cwd-file para integrar con el shell)")
             }
         }
     }
@@ -400,22 +397,22 @@ fn refrescar_boveda(boveda: &mut Vault, app: &App) {
         match boveda.refrescar(&ids, Some(host), &ips) {
             Ok(Some((id, descartados))) => {
                 cambios += 1;
-                eprintln!("file_tunnel: bóveda: entrada {id} al día con el destino actual.");
+                eprintln!("filetunnel: bóveda: entrada {id} al día con el destino actual.");
                 for valor in descartados {
                     eprintln!(
-                        "file_tunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó"
+                        "filetunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó"
                     );
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("file_tunnel: aviso: no se pudo refrescar la bóveda: {error}")
+                eprintln!("filetunnel: aviso: no se pudo refrescar la bóveda: {error}")
             }
         }
     }
     if cambios > 0 {
         if let Err(error) = boveda.guardar() {
-            eprintln!("file_tunnel: aviso: no se pudo guardar la bóveda: {error}");
+            eprintln!("filetunnel: aviso: no se pudo guardar la bóveda: {error}");
         }
     }
 }
@@ -459,22 +456,22 @@ fn pedir_passwords(app: &mut App, mut boveda: Option<&mut Vault>) -> io::Result<
         // 1) La bóveda primero: si tiene la clave del servidor, no se molesta.
         if let Some(boveda) = boveda.as_deref_mut() {
             if let Some(clave) = clave_de_boveda(boveda, app, index) {
-                eprintln!("file_tunnel: Zona {zona} ({destino}): probando la clave de la bóveda.");
+                eprintln!("filetunnel: Zona {zona} ({destino}): probando la clave de la bóveda.");
                 app.reconectar_con_password(index, Secreto::nuevo(clave))?;
                 if !app.zonas[index].pide_password {
                     continue;
                 }
-                eprintln!("file_tunnel: la bóveda tenía una clave para {destino} y fue rechazada.");
+                eprintln!("filetunnel: la bóveda tenía una clave para {destino} y fue rechazada.");
             }
         }
 
         // 2) A mano, como siempre.
         let mut usada: Option<Secreto> = None;
         for intento in 1..=INTENTOS_PASSWORD {
-            eprintln!("file_tunnel: Zona {zona} ({destino}) pide contraseña.");
+            eprintln!("filetunnel: Zona {zona} ({destino}) pide contraseña.");
             if intento > 1 {
                 eprintln!(
-                    "file_tunnel: contraseña rechazada, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
+                    "filetunnel: contraseña rechazada, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
                 );
             }
             let secreto = match leer_password("Contraseña: ") {
@@ -482,7 +479,7 @@ fn pedir_passwords(app: &mut App, mut boveda: Option<&mut Vault>) -> io::Result<
                 // Vacío o sin terminal: se deja la zona como está y no se insiste.
                 Ok(_) => break,
                 Err(err) => {
-                    eprintln!("file_tunnel: no se pudo leer la contraseña: {err}");
+                    eprintln!("filetunnel: no se pudo leer la contraseña: {err}");
                     break;
                 }
             };
@@ -520,13 +517,13 @@ fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
     for intento in 1..=INTENTOS_PASSWORD {
         if intento > 1 {
             eprintln!(
-                "file_tunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
+                "filetunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS_PASSWORD})."
             );
         }
         let mut maestra = match consola::leer_secreto("Clave maestra: ") {
             Ok(maestra) => maestra,
             Err(error) => {
-                eprintln!("file_tunnel: {error}");
+                eprintln!("filetunnel: {error}");
                 return None;
             }
         };
@@ -535,10 +532,10 @@ fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
         match abierto {
             Ok(boveda) => {
                 if let Some(aviso) = boveda.aviso_fs() {
-                    eprintln!("file_tunnel: aviso: {aviso}");
+                    eprintln!("filetunnel: aviso: {aviso}");
                 }
                 eprintln!(
-                    "file_tunnel: bóveda {} abierta ({}).",
+                    "filetunnel: bóveda {} abierta ({}).",
                     ruta.display(),
                     boveda.resumen_entradas()
                 );
@@ -546,12 +543,12 @@ fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
             }
             Err(VaultError::Clave) => continue,
             Err(error) => {
-                eprintln!("file_tunnel: aviso: no se pudo abrir la bóveda: {error}");
+                eprintln!("filetunnel: aviso: no se pudo abrir la bóveda: {error}");
                 return None;
             }
         }
     }
-    eprintln!("file_tunnel: aviso: no se abrió la bóveda; se sigue sin ella.");
+    eprintln!("filetunnel: aviso: no se abrió la bóveda; se sigue sin ella.");
     None
 }
 
@@ -560,15 +557,15 @@ fn abrir_boveda_tui(ruta: Option<&Path>, app: &App) -> Option<Vault> {
 /// Se nombra la ruta en el aviso porque `--vault=<otra ruta>` mal escrita
 /// crearía una bóveda distinta: ahí no van a estar las claves de siempre.
 fn crear_boveda_tui(ruta: &Path) -> Option<Vault> {
-    eprintln!("file_tunnel: aviso: no existe la bóveda {}", ruta.display());
+    eprintln!("filetunnel: aviso: no existe la bóveda {}", ruta.display());
     eprintln!(
-        "file_tunnel: se crea ahora con una clave maestra nueva \
+        "filetunnel: se crea ahora con una clave maestra nueva \
          (Enter vacío para salir sin crearla)."
     );
     match vault::comandos::crear_boveda(ruta) {
         Ok(boveda) => Some(boveda),
         Err(error) => {
-            eprintln!("file_tunnel: aviso: no se creó la bóveda ({error}); se sigue sin ella.");
+            eprintln!("filetunnel: aviso: no se creó la bóveda ({error}); se sigue sin ella.");
             None
         }
     }
@@ -612,7 +609,7 @@ fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) 
         ssh_config::usuario_efectivo(endpoint, app.zonas[index].spec.resuelto.as_ref())
     else {
         eprintln!(
-            "file_tunnel: aviso: no sé con qué usuario entró {}; no se guarda en la bóveda",
+            "filetunnel: aviso: no sé con qué usuario entró {}; no se guarda en la bóveda",
             endpoint.host_port()
         );
         return;
@@ -621,9 +618,9 @@ fn recordar_clave(boveda: &mut Vault, app: &App, index: usize, clave: &Secreto) 
     let servidor = ids.first().cloned().unwrap_or_default();
     traza!("bóveda: guardo la clave aceptada de {usuario} para {ids:?}");
     match boveda.guardar_credencial(&ids, &usuario, clave.as_str()) {
-        Ok(()) => eprintln!("file_tunnel: clave de {servidor} guardada en la bóveda."),
+        Ok(()) => eprintln!("filetunnel: clave de {servidor} guardada en la bóveda."),
         Err(error) => eprintln!(
-            "file_tunnel: aviso: no se pudo guardar la clave en la bóveda: {error}"
+            "filetunnel: aviso: no se pudo guardar la clave en la bóveda: {error}"
         ),
     }
 }
@@ -664,7 +661,7 @@ fn escalar_a_root(
             // su propio problema.
             Err(motivo) => {
                 eprintln!(
-                    "file_tunnel: aviso: no se pudo consultar el usuario remoto en {}: {motivo}",
+                    "filetunnel: aviso: no se pudo consultar el usuario remoto en {}: {motivo}",
                     endpoint.host_port()
                 );
                 continue;
@@ -675,7 +672,7 @@ fn escalar_a_root(
         }
         let zona = index + 1;
         if !consola::confirmar(&format!(
-            "file_tunnel: Zona {zona} ({}) entra como usuario {uid}, no root.\n\
+            "filetunnel: Zona {zona} ({}) entra como usuario {uid}, no root.\n\
              ¿Ejecutar el servidor remoto como root? [s/N]: ",
             endpoint.host_port()
         ))? {
@@ -692,7 +689,7 @@ fn escalar_a_root(
         let (comando, clave_sudo) = match &conocido {
             Some(root) => {
                 eprintln!(
-                    "file_tunnel: Zona {zona}: la bóveda ya sabe cómo: «{}» en {}.",
+                    "filetunnel: Zona {zona}: la bóveda ya sabe cómo: «{}» en {}.",
                     root.comando,
                     endpoint.host_port()
                 );
@@ -706,8 +703,8 @@ fn escalar_a_root(
                 // La bóveda decía un comando que no dio root (sin NOPASSWD,
                 // clave rechazada, binario sin desplegar): recién ahí se pregunta.
                 Err(error) if conocido.is_some() => {
-                    eprintln!("file_tunnel: {error}");
-                    eprintln!("file_tunnel: la bóveda no alcanzó; elegí el comando a mano.");
+                    eprintln!("filetunnel: {error}");
+                    eprintln!("filetunnel: la bóveda no alcanzó; elegí el comando a mano.");
                     let elegido = elegir_escalada()?;
                     let eleccion =
                         conseguir_root(&runner, &endpoint, &ssh, &elegido, None, remotas)?;
@@ -720,7 +717,7 @@ fn escalar_a_root(
         }
         remotas.escaladas.guardar(&endpoint, eleccion);
         app.reconectar(index)?;
-        eprintln!("file_tunnel: Zona {zona}: el servidor remoto corre como root ({comando}).");
+        eprintln!("filetunnel: Zona {zona}: el servidor remoto corre como root ({comando}).");
     }
     Ok(())
 }
@@ -738,17 +735,17 @@ fn recordar_root(boveda: &mut Vault, ids: &[String], eleccion: &Eleccion, ssh: &
         ssh.password.as_ref().map(Secreto::as_str),
     );
     match guardado {
-        Ok(true) => eprintln!("file_tunnel: root de {servidor} guardado en la bóveda."),
+        Ok(true) => eprintln!("filetunnel: root de {servidor} guardado en la bóveda."),
         Ok(false) => {}
         Err(error) => {
-            eprintln!("file_tunnel: aviso: no se pudo guardar root en la bóveda: {error}")
+            eprintln!("filetunnel: aviso: no se pudo guardar root en la bóveda: {error}")
         }
     }
 }
 
 /// Menú de comandos. Los números van 1..=6 y el 7 es el comando propio.
 fn elegir_escalada() -> io::Result<String> {
-    eprintln!("file_tunnel: ¿con qué comando pedimos root?");
+    eprintln!("filetunnel: ¿con qué comando pedimos root?");
     for (numero, (comando, ayuda)) in escalada::ESCALADAS.iter().enumerate() {
         eprintln!("  {}) {comando:12} {ayuda}", numero + 1);
     }
@@ -779,21 +776,21 @@ fn elegir_escalada() -> io::Result<String> {
                 propio
             } else {
                 eprintln!(
-                    "file_tunnel: «{elegido}» no es una opción (1-{})",
+                    "filetunnel: «{elegido}» no es una opción (1-{})",
                     escalada::ESCALADAS.len() + 1
                 );
                 continue;
             }
         } else {
             eprintln!(
-                "file_tunnel: «{elegido}» no es una opción (1-{})",
+                "filetunnel: «{elegido}» no es una opción (1-{})",
                 escalada::ESCALADAS.len() + 1
             );
             continue;
         };
         match escalada::transparencia(&comando) {
             Ok(()) => return Ok(comando),
-            Err(motivo) => eprintln!("file_tunnel: {motivo}"),
+            Err(motivo) => eprintln!("filetunnel: {motivo}"),
         }
     }
     Err(io::Error::other(
@@ -844,7 +841,7 @@ fn conseguir_root(
             Ok(escalada::Intento::Listo(eleccion)) => return Ok(eleccion),
             Ok(escalada::Intento::ClaveMala) => {
                 ultimo = "la contraseña no es la correcta".to_string();
-                eprintln!("file_tunnel: {ultimo} ({numero}/{INTENTOS_PASSWORD}).");
+                eprintln!("filetunnel: {ultimo} ({numero}/{INTENTOS_PASSWORD}).");
             }
             Err(motivo) => return Err(io::Error::other(motivo)),
         }
@@ -888,6 +885,12 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
         if let Some((indice, conexion)) = app.tomar_conexion_pendiente() {
             terminal.draw(|frame| ui::draw(frame, app))?;
             app.aplicar_conexion(indice, conexion);
+        }
+        // Diálogo de contraseña de `Ctrl-R`: el aviso ya se dibujó y ahora se
+        // prueba la clave (login bloqueante), igual que la conexión.
+        if let Some((indice, secreto)) = app.tomar_password_pendiente() {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            app.probar_password(indice, secreto);
         }
         // `Ctrl-S`: se le entrega la terminal a la shell y, al salir, se vuelve
         // a entrar a la TUI (la pantalla se redibuja sola).
@@ -950,7 +953,7 @@ fn open_shell(
 }
 
 /// Render sin terminal real: sirve para revisar la geometría y para los tests
-/// de humo (`file_tunnel --dump-ui 100x30`).
+/// de humo (`filetunnel --dump-ui 100x30`).
 fn dump_ui(width: u16, height: u16) -> io::Result<()> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("el backend de test no falla");

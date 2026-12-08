@@ -188,14 +188,14 @@ Note: with v2, copying `auth.json` only helps **before** the first v2 start of a
 
 The canonical copies of the custom agents live in `src/agents/<agent>/` — one subfolder per agent (even multi-file agents such as `investigador`, which also ships subagents) — each `.md` carrying an integer `version:` in its frontmatter. `agents_update.sh` applies a **hybrid layout** to the host's global config: the owner file (`<agent>/<agent>.md` or a root file) deploys flat (`~/.config/opencode/agents/<agent>.md`) and any other file in an agent folder (subagent) keeps its path (`~/.config/opencode/agents/<agent>/<subagent>.md`). This is decided by **file role, not by `mode:`** (an owner can be `primary` or `all`). OpenCode V2 derives each ID from the relative path and **ignores the `name:` frontmatter field**, so owners get clean IDs (`investigador`) and subagents keep the ownership prefix (`investigador/investigador-en`). Old nested owner files are backed up and removed during migration. OpenCode scans `{agent,agents}/**/*.md` recursively — no registry entry needed in `opencode.json`. Since v2.7.0-pre1 `agent-builder` also supports **local scope**: agents/skills/commands developed in `/tmp` and, after approval, copied to `<proyecto>/.opencode/` (`/workspace/.opencode/...` inside container) — primary at `.opencode/agents/<agent>.md`, subagents under `.opencode/agents/<agent>/` — versioned in the project's git. Global remains default; local is per-project and does not go through `agents_update.sh`.
 
-`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`, `port_tunnel`, `file_tunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
+`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
 
 | Stage | Source (repo) | Destino (global) | Detección de cambios |
 |-------|---------------|------------------|----------------------|
 | agents | `src/agents/**/*.md` | `~/.config/opencode/agents/<agent>.md` (primary) / `<agent>/<subagent>.md` | `version:` (frontmatter) + `sha256sum` |
 | skills | `src/agents/*/skills/<nombre>/**` + `src/skills/<nombre>/**` | `~/.config/opencode/skills/<nombre>/` | `sha256sum` |
 | styles | `src/tools/css-styles/**` | `~/.config/opencode/css-styles/` | `sha256sum` |
-| tools | `src/tools/*` (raíz, p. ej. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`) | `~/.local/bin` (solo con `--install-tools`) | `sha256sum` |
+| tools | `src/tools/*` (raíz, p. ej. `md2pdf.py`, `landlock_rosh`, `roshtunnel`) | `~/.local/bin` (solo con `--install-tools`) | `sha256sum` |
 | commands | `src/commands/*.md` | `~/.config/opencode/commands/` | `sha256sum` |
 
 Since v2.7.0-pre1 local scope (`<proyecto>/.opencode/{agents,skills,commands}/`, `/workspace/.opencode/...` in container) is handled directly by `agent-builder` (copy from `/tmp` after approval, no `agents_update.sh`). Global is default; `setup_project_gitignore()` now creates the exception `!/.opencode/{agents,skills,commands}/` so local agents are git-tracked while `.opencode/data|state|python|node_modules` stay ignored.
@@ -212,11 +212,11 @@ For agents it scans recursively, skips README files, and rejects duplicate agent
 
 `src/agents/sysadmin/` vendoriza el ruleset de [`wintermeyer/heinzel`](https://github.com/wintermeyer/heinzel): el agente `sysadmin.md` (cerebro adaptado a opencode, memoria 100% por proyecto en `<proyecto>/documents/memory/`), sus 5 skills heinzel en `skills/` y la biblioteca de reglas `skills/heinzel-rules/references/`. Además lleva el add-on **`calisto-landlock`** (de Calisto, no de heinzel) para el acceso read-only por kernel con `landlock_rosh`. **No hay flag `--download`**: la actualización desde upstream sigue el procedimiento guiado `src/agents/sysadmin/upgrade-heinzel.md` (fetch → diff → re-vendorizar con mapa de reescrituras Claude-Code→opencode → plegar cambios a `sysadmin.md` y bumpear `version:` → validación → deploy con `agents_update.sh`). El add-on se declara en `src/agents/sysadmin/ADDONS.md` y **no se borra ni se sobrescribe** en el re-vendorizado (Paso 3b del procedimiento).
 
-### Add-on `rosh_tunnel` y `port_tunnel`
+### Add-on `roshtunnel` y `porttunnel`
 
 `src/tools/tunnel_src/` es la fuente compartida (`tunnel_core` + dos bins) y
-`src/tools/rosh_tunnel` / `src/tools/port_tunnel` son los binarios estáticos que
-viajan en la imagen (`/usr/local/bin/...`). `rosh_tunnel` es el canal para
+`src/tools/roshtunnel` / `src/tools/porttunnel` son los binarios estáticos que
+viajan en la imagen (`/usr/local/bin/...`). `roshtunnel` es el canal para
 ejecutar comandos bajo `landlock_rosh`
 sin configurar SSH ni VPN: un binario estático con `--server`/`--client`,
 autenticado por un **token de un solo uso** (Noise `NNpsk0`, `snow`) y con un
@@ -232,7 +232,7 @@ declara el **origen autorizado** (no la dirección local): de ahí se deriva dó
 escuchar y el filtro de peer se aplica tras `accept()`. `--lrosh-<flag>[=valor]`
 y `--` reenvían flags a `landlock_rosh` sin espejar su catálogo; `--lrosh-c` se
 rechaza. La credencial no toca el disco: el **agent** (`--agent`, mismo modelo que
-`port_tunnel`) hace el handshake una vez, guarda el ticket en RAM y atiende a los
+`porttunnel`) hace el handshake una vez, guarda el ticket en RAM y atiende a los
 clientes efímeros por un socket Unix (`--agent-socket` > `$ROSH_TUNNEL_AGENT` >
 `$XDG_RUNTIME_DIR/rosh_tunnel/<endpoint>.sock`); el cliente devuelve el exit code
 remoto. El plumbing del agent (socket, permisos, saludo, `CredencialRam` y relay
@@ -244,7 +244,7 @@ puente con la auditoría de `landlock_rosh`. `landlock_rosh` sigue siendo
 `libc`-only y ~590 KB; los dos túneles son los únicos que arrastran cripto y
 zstd, en un paquete compartido (static-pie, ~1.2 MB cada uno).
 
-`port_tunnel` (v0.2.0) es la extensión genérica sobre el mismo `tunnel_core`:
+`porttunnel` (v0.2.0) es la extensión genérica sobre el mismo `tunnel_core`:
 mismo token/ticket, Noise y compresión, pero **sin** `landlock_rosh` ni
 `--lrosh-*`. Tres modos de primer nivel (`--server`, `--client`, `--agent`):
 **puerto** (`--listen [ip:]puerto` y `--target [ip:]puerto`, bypass TCP simétrico
@@ -276,14 +276,14 @@ El banco de compresión por trama (ratio, CPU por GB, throughput efectivo de
 gzip/lz4/zstd a 8/32/64 KiB, AEAD y decoder puro Rust) vive en
 `src/tools/tunnel_src/bench/` como crate aparte: `./run.sh`.
 
-### `file_tunnel` (transferencia en dos paneles)
+### `filetunnel` (transferencia en dos paneles)
 
 `src/tools/file_tunnel_src/` es un programa propio (Rust + ratatui) para copiar
 y mover archivos con una TUI de dos paneles. **v1.0.0: modo local + modo
 remoto estable** (H01–H09; gates G1 aprobado, G2 aprobado con notas y G3
 aprobado con los fixes de G3-01…G3-12; el E2E real está registrado en
 `documents/reports/e2e-2026-11-29.md`). El servidor es el **mismo binario**
-(`file_tunnel serve`) y el enlace
+(`filetunnel serve`) y el enlace
 propio `FT/1` (VERSION **8**) corre sobre SSH (`stdin`/`stdout` del `ssh`) o
 sobre **Noise/TCP** reusando `tunnel_core` con un **dominio propio** (`FTN1`,
 `file_tunnel/0.1`), para que una credencial no cruce de programa. El binario
@@ -309,8 +309,8 @@ paso— y viaja en `src/tools/`.
   (`traza!`): args, entorno, la línea de `ssh -G` con su resultado y tiempo,
   la resolución de cada zona, el transporte elegido y el motivo del fallo. Va
   sólo a `stderr` y no imprime claves, contraseñas ni `ProxyCommand`.
-- **Autocompletado**: `file_tunnel --completions bash|zsh` imprime el script
-  (`eval`/`source`) y `file_tunnel --complete-hosts` los nombres del config
+- **Autocompletado**: `filetunnel --completions bash|zsh` imprime el script
+  (`eval`/`source`) y `filetunnel --complete-hosts` los nombres del config
   (`remote::ssh_hosts`: alias del config + hosts de `known_hosts`, igual que
   `ssh <Tab>`; sigue los `Include`, descarta patrones y hasheados, y lee el
   config del home de **`passwd`**, como `ssh`, no `$HOME`). `agents_update.sh
@@ -330,7 +330,7 @@ paso— y viaja en `src/tools/`.
 - **Zonas remotas**: `[user@]host[:puerto][:/ruta]`, `ssh://…` (puerto SSH) y
   `file-tunnel://host:puerto/ruta` (puerto del **listener**; 22 es error). El
   transporte se elige solo y es invisible para la UI: **enlace SSH** (`ssh host
-  -- file_tunnel serve --stdio`, `FT/1` + zstd por trama) → **directo** (Noise
+  -- filetunnel serve --stdio`, `FT/1` + zstd por trama) → **directo** (Noise
   sobre TCP contra `serve --listen`/`--both`) → **`exec`** (un `ssh` por
   operación) como red de seguridad, con un aviso de una línea en la barra. Un
   fallo de conexión no aborta el arranque: la zona queda vacía con el motivo.
@@ -386,7 +386,11 @@ paso— y viaja en `src/tools/`.
   remota; `pedir_passwords` prueba su clave antes de preguntar y **guarda la que
   el servidor acepta** (y la de root si difiere) con el enlace ya establecido.
   El `root.comando` guardado se usa **sin menú**; el menú y la actualización
-  quedan para cuando no hay dato o el comando no consigue root.
+  quedan para cuando no hay dato o el comando no consigue root. Ese comando se
+  valida con `escalada::transparencia` **al guardarlo** (`--vault-ins/-upd`,
+  `comandos::comando_root`) y **al usarlo** (`escalar_con_clave`), porque uno que
+  re-ejecuta el shell (`sudo -i`, `-s`, `su`) se come las comillas del guion del
+  servidor y deja la zona «sin conexión».
   `Credencial`/`Root`/`Vault` tienen `Debug` redactado y `Vault::drop` borra
   clave y contraseñas con `zeroize`. Deps: `argon2` (default-features off +
   `alloc`; arrastra `password-hash`/`base64ct` que el linker descarta) y
@@ -522,7 +526,11 @@ paso— y viaja en `src/tools/`.
 - **Compresión `Ctrl-Z`/`Ctrl-G`/`Ctrl-I`**: empaqueta los pendientes en
   `.tar.zst` (zstd), `.tar.gz` (gzip) o `.zip` (deflate, crate `zip`) con nivel
   configurable (6 por defecto) y nombre y
-  Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona); corre en
+  Zona 1/2 elegidos en un diálogo (Enter alterna foco, 1/2 elige zona). El
+  nombre arranca con el sugerido (`backup-AAAA-MM-DD.<sufijo>`) en un `Editor`:
+  `←`/`→`/`Home`/`End` mueven el cursor, `Backspace`/`Delete` borran en esa
+  posición y se puede insertar en el medio; los diálogos de crear, renombrar,
+  ruta y contraseña usan el mismo `edicion::Editor`. Corre en
   un hilo aparte con progreso, cancela con Esc y escribe con temporal `O_EXCL` +
   rename. El origen se lee **en streaming** (`archive/source.rs` abstrae el árbol
   local/remoto): un origen de un endpoint se empaqueta a medida que llega por el
@@ -580,17 +588,25 @@ paso— y viaja en `src/tools/`.
   abierta la vista previa y `F2` usan el **elemento con el cursor**
   (`destino_efectivo`), no el patrón escrito, y al confirmar se copia al campo.
   Root ofrece **la misma lista** del arranque (`escalada::ESCALADAS`) más
-  «comando propio», validado con `escalada::transparencia`. `F2` conecta:
-  `App::aplicar_conexion` resuelve el destino, guarda la clave en
-  `credenciales`, intenta root con `escalada::escalar_con_clave` (clave de root
-  de la bóveda primero, después la de SSH) y reemplaza la zona con
-  `App::abrir_zona` (el mismo camino que `reconectar`). Con el enlace ya
+  «comando propio», validado con `escalada::transparencia`. Al aceptar un
+  destino **distinto** se descartan los campos derivados del anterior (usuario,
+  puerto, ruta, saltos, clave y root) y se vuelven a resolver con `ssh -G` y la
+  bóveda; lo escrito a mano se conserva (`Derivado` en `alta_conexion.rs`). `F2`
+  conecta: `App::aplicar_conexion` resuelve el destino, guarda en
+  `credenciales` la clave del formulario o, si vino vacía, la que la bóveda
+  tenga para ese servidor, intenta root con `escalada::escalar_con_clave`
+  (clave de root de la bóveda primero, después la de SSH) y reemplaza la zona
+  con `App::abrir_zona` (el mismo camino que `reconectar`). Con el enlace ya
   establecido (sin error ni contraseña pendiente) y la bóveda abierta, lo
   verificado vuelve a ella: `guardar_credencial` si la clave no estaba y
-  `Vault::recordar_root` con el comando elegido. Es **bloqueante** a propósito:
-  el bucle de `main` dibuja el aviso antes de conectar. Sin clave y con un
-  servidor que la pide, la zona queda con el motivo en la barra (no hay terminal
-  para teclearla); con una operación en curso o con el foco en la cola no se abre.
+  `Vault::recordar_root` con el comando elegido. Si el servidor pide contraseña
+  se abre el diálogo modal `Dialog::Password` (campo enmascarado, hasta 3
+  intentos, `Ctrl-u` limpia y `Esc` cancela); el bucle de `main` dibuja antes de
+  llamar a `App::probar_password`, que reconecta y, con la clave aceptada,
+  guarda la credencial en la bóveda y reintenta la escalada a root si se había
+  pedido. Mientras una zona `pide_password` no se programan reintentos
+  automáticos (fallarían igual). Sigue siendo **bloqueante** a propósito; con
+  una operación en curso o con el foco en la cola no se abre.
 - **Uso de disco (`d`)**: `usage.rs` es la medición y la máquina de estados de
   la pantalla (sin dibujo) y `ui/uso.rs` el dibujo, estilo `ncdu` (tamaño
   alineado, barra proporcional, porcentaje, `/` en las carpetas). El recorrido
@@ -654,7 +670,7 @@ paso— y viaja en `src/tools/`.
 - **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (735: unitarios,
   integración con `ssh` falso/`sshd` y buffers, humo de UI con `TestBackend`),
   `cargo clippy --all-targets -- -D warnings`, `cargo build
-  --no-default-features` (SSH-only, sin `snow`) y `file_tunnel --dump-ui 100x30`
+  --no-default-features` (SSH-only, sin `snow`) y `filetunnel --dump-ui 100x30`
   para la geometría sin terminal. E2E **opt-in** con `#[ignore]`:
   `tests/e2e_directo.rs` (sshd efímero + enlace directo + corte/reanudación +
   `ssh -J`, con `FT_E2E_SSHD`/`FT_E2E_IP`), `tests/e2e_sshd.rs` (deploy/exec con
@@ -679,7 +695,7 @@ paso— y viaja en `src/tools/`.
 
 Custom commands are deployed to `~/.config/opencode/commands/` (e.g. the `/md2pdf` PDF converter) and custom tools to `~/.config/opencode/scripts/` (e.g. `md2pdf.py`). Because `~/.config/opencode/` is bind-mounted into every container (`opencode.sh` mounts it at `/home/opencode/.config/opencode/`), both commands and tools are available inside the container **and** on any host opencode install, keeping behavior consistent across environments.
 
-The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `rosh_tunnel`, `port_tunnel`, `file_tunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
+The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
 
 ### Agente `arquitecto` (software architect)
 

@@ -271,7 +271,7 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
     let paragraph = Paragraph::new(message)
         .alignment(Alignment::Center)
         .block(zone_block(
-            zone_title(" file_tunnel ".to_string(), false),
+            zone_title(" filetunnel ".to_string(), false),
             false,
         ));
     frame.render_widget(paragraph, area);

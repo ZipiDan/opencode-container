@@ -5,7 +5,7 @@
 //! para hijos, espera sin recolectar, muerte del grupo, exit code, hash de
 //! binarios y escritura de secretos.
 //!
-//! `rosh_tunnel` las usa para lanzar `landlock_rosh`; `port_tunnel`, para los
+//! `roshtunnel` las usa para lanzar `landlock_rosh`; `porttunnel`, para los
 //! comandos de `--exec`. La política de entorno por defecto es la misma: el
 //! hijo no hereda credenciales ni `SSH_AUTH_SOCK`.
 
@@ -35,12 +35,12 @@ const BASELINE: &[&str] = &[
 pub struct EnvPolicy {
     pub pass: Vec<String>,
     pub all: bool,
-    /// `rosh_tunnel` propaga los `LANDLOCK_*` del operador; `port_tunnel` no.
+    /// `roshtunnel` propaga los `LANDLOCK_*` del operador; `porttunnel` no.
     pub include_landlock: bool,
 }
 
 impl EnvPolicy {
-    /// `client_id` sólo se inyecta si el llamador lo pide (`rosh_tunnel`).
+    /// `client_id` sólo se inyecta si el llamador lo pide (`roshtunnel`).
     pub fn env_for(
         &self,
         parent: &[(String, String)],

@@ -4,7 +4,7 @@
 //! Autenticación del server: token de un solo uso y tickets de sesión.
 //!
 //! La lógica vive acá y no en cada binario porque es la misma para
-//! `rosh_tunnel` y `port_tunnel`, y es la parte donde un error se paga caro:
+//! `roshtunnel` y `porttunnel`, y es la parte donde un error se paga caro:
 //! el token se prueba **sin mutar estado** y se consume con un CAS después del
 //! handshake, así un peer sin credencial no puede dejarlo tomado.
 //!

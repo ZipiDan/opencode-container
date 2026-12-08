@@ -84,13 +84,13 @@ pub fn run(cfg: ServerConfig) -> i32 {
     {
         Ok(ll) => ll,
         Err(e) => {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     };
     let sha = proc::sha256_file(&landlock.path).unwrap_or_else(|_| "desconocido".to_string());
     println!(
-        "rosh_tunnel {} — landlock_rosh: {} (sha256 {})",
+        "roshtunnel {} — landlock_rosh: {} (sha256 {})",
         crate::VERSION,
         landlock.path.display(),
         sha
@@ -108,14 +108,14 @@ pub fn run(cfg: ServerConfig) -> i32 {
     let ll_sin_log = landlock.args.iter().any(|a| a == "--no-log");
     if cfg.quiet && cfg.log_path.is_none() && ll_sin_log {
         eprintln!(
-            "[rosh_tunnel] AVISO: sin traza en ningún lado (consola muda, sin --log y \\
+            "[roshtunnel] AVISO: sin traza en ningún lado (consola muda, sin --log y \\
              landlock_rosh con --no-log)."
         );
     }
 
     if cfg.env_all {
         eprintln!(
-            "[rosh_tunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
+            "[roshtunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
              (credenciales y ssh-agent incluidos)."
         );
     }
@@ -124,7 +124,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
         match exec::probe(&landlock) {
             Ok(()) => println!("  pre-flight: OK (jaula operativa)"),
             Err(e) => {
-                eprintln!("[rosh_tunnel] FATAL: {e}");
+                eprintln!("[roshtunnel] FATAL: {e}");
                 return 1;
             }
         }
@@ -133,25 +133,25 @@ pub fn run(cfg: ServerConfig) -> i32 {
     let resolved = match bindaddr::resolve_listen_addr(&cfg.origin, cfg.port) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     };
     if let Some(w) = &resolved.warning {
-        eprintln!("[rosh_tunnel] aviso: {w}");
+        eprintln!("[roshtunnel] aviso: {w}");
     }
     let listener = match TcpListener::bind(resolved.listen) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
-                "[rosh_tunnel] FATAL: no pude escuchar en {}: {e}",
+                "[roshtunnel] FATAL: no pude escuchar en {}: {e}",
                 resolved.listen
             );
             return 2;
         }
     };
     if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("[rosh_tunnel] FATAL: {e}");
+        eprintln!("[roshtunnel] FATAL: {e}");
         return 2;
     }
     // Con --port 0 el puerto lo elige el kernel: se lee del listener.
@@ -160,14 +160,14 @@ pub fn run(cfg: ServerConfig) -> i32 {
     let token = match codec::random_32() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     };
     let token_texto = codec::token_display(&token);
     if let Some(path) = &cfg.token_out {
         if let Err(e) = proc::write_secret_file(path, &token_texto) {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     }
@@ -654,11 +654,11 @@ fn pump_stdin(stdin: Option<ChildStdin>, rx: Receiver<Vec<u8>>) {
 fn avisar_downgrades(ll: &Landlock) {
     if ll.args.iter().any(|a| a == "--log-only") {
         eprintln!(
-            "[rosh_tunnel] AVISO: --log-only viaja a landlock_rosh: NO hay jaula, sólo traza."
+            "[roshtunnel] AVISO: --log-only viaja a landlock_rosh: NO hay jaula, sólo traza."
         );
     }
     if ll.args.iter().any(|a| a == "--rwdir" || a == "--rwfile") {
-        eprintln!("[rosh_tunnel] AVISO: hay excepciones de escritura: el cliente podrá escribir en ellas.");
+        eprintln!("[roshtunnel] AVISO: hay excepciones de escritura: el cliente podrá escribir en ellas.");
     }
 }
 
@@ -679,7 +679,7 @@ fn imprimir_banner(listen: &SocketAddr, cfg: &ServerConfig, token: &str) {
     }
     println!();
     println!("en el otro extremo:");
-    println!("  rosh_tunnel --client --endpoint {listen} --token-file <archivo> -- \"df -h\"");
+    println!("  roshtunnel --client --endpoint {listen} --token-file <archivo> -- \"df -h\"");
     println!("Ctrl+C para cortar.");
     println!();
 }

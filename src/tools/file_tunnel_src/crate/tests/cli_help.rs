@@ -7,7 +7,7 @@
 use std::process::Command;
 
 fn help() -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_file_tunnel"))
+    let output = Command::new(env!("CARGO_BIN_EXE_filetunnel"))
         .arg("--help")
         .output()
         .expect("no se pudo ejecutar --help");

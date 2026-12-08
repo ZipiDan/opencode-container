@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# file_tunnel — dos paneles y cero `scp` a mano
+# filetunnel — dos paneles y cero `scp` a mano
 
 Soy un gestor de archivos de dos paneles que corre en la terminal. Te dejo
 copiar, mover, comprimir y explorar archivos **locales y de otros servidores**
@@ -12,7 +12,7 @@ arreglás cada vez que cambia un host.
 - **Modo local**: los dos paneles ven tu disco, como cualquier *commander*.
 - **Modo remoto**: una zona puede ser otro servidor, por **SSH** o por un
   **enlace directo cifrado** (Noise sobre TCP). El servidor soy yo mismo
-  (`file_tunnel serve`), así que no hay que instalar nada a mano: me copio solo.
+  (`filetunnel serve`), así que no hay que instalar nada a mano: me copio solo.
 - **Dos zonas remotas a la vez**: puedo pasar datos de un servidor a otro sin que
   queden en tu disco.
 
@@ -32,10 +32,10 @@ los días. Con el completado instalado, `Tab` te completa:
   `known_hosts`, exactamente la misma lista que te ofrece `ssh <Tab>`.
 
 ```bash
-file_tunnel we<TAB>                 # wekan:            (con «:»: un host suelto sería una ruta local)
-file_tunnel ssh://we<TAB>           # ssh://wekan       (conserva esquema y usuario@)
-file_tunnel file-tunnel://we<TAB>   # file-tunnel://wekan
-file_tunnel wekan:/sr<TAB>          # (nada: ya es una ruta remota)
+filetunnel we<TAB>                 # wekan:            (con «:»: un host suelto sería una ruta local)
+filetunnel ssh://we<TAB>           # ssh://wekan       (conserva esquema y usuario@)
+filetunnel file-tunnel://we<TAB>   # file-tunnel://wekan
+filetunnel wekan:/sr<TAB>          # (nada: ya es una ruta remota)
 ```
 
 Las rutas **remotas** no se completan desde la shell a propósito: cada `Tab`
@@ -45,7 +45,7 @@ completa contra el servidor ya conectado.
 ### Instalación
 
 Si ya corrés en el contenedor de este repo, ya estoy en
-`/usr/local/bin/file_tunnel` y no hay nada que hacer. En un host propio:
+`/usr/local/bin/filetunnel` y no hay nada que hacer. En un host propio:
 
 ```bash
 # instala el binario + los dos scripts de completado (bash-completion y ~/.zfunc)
@@ -58,11 +58,11 @@ Si ya corrés en el contenedor de este repo, ya estoy en
 A mano, sin instalar nada:
 
 ```bash
-eval "$(file_tunnel --completions bash)"     # bash
-source <(file_tunnel --completions zsh)      # zsh, después de compinit
+eval "$(filetunnel --completions bash)"     # bash
+source <(filetunnel --completions zsh)      # zsh, después de compinit
 
-file_tunnel --completions-install [--rc]     # el binario se instala solo
-file_tunnel --completions-check              # ¿qué eslabón falta?
+filetunnel --completions-install [--rc]     # el binario se instala solo
+filetunnel --completions-check              # ¿qué eslabón falta?
 ```
 
 `--completions-check` te dice qué shell me invocó (lo leo de `/proc`), dónde
@@ -86,7 +86,7 @@ archivo y el `cd` lo hace tu shell:
 ft() {
   local tmp dir
   tmp=$(mktemp)
-  file_tunnel "$@" --cwd-file "$tmp"
+  filetunnel "$@" --cwd-file "$tmp"
   dir=$(cat "$tmp")
   rm -f "$tmp"
   [ -n "$dir" ] && cd "$dir"
@@ -146,20 +146,20 @@ subcarpetas** en un hilo, sin colgar la pantalla.
 ## Cómo me arrancás
 
 ```bash
-file_tunnel                      # Zona 1 y Zona 2 = tu carpeta actual
-file_tunnel /datos /mnt/backup   # dos carpetas locales
-file_tunnel /datos /mnt/backup --verify      # SHA-256 al terminar cada archivo
-file_tunnel /datos /mnt/backup --hidden      # arranca mostrando ocultos
-file_tunnel --dump-ui 100x30                 # dibuja la pantalla y sale (dev)
+filetunnel                      # Zona 1 y Zona 2 = tu carpeta actual
+filetunnel /datos /mnt/backup   # dos carpetas locales
+filetunnel /datos /mnt/backup --verify      # SHA-256 al terminar cada archivo
+filetunnel /datos /mnt/backup --hidden      # arranca mostrando ocultos
+filetunnel --dump-ui 100x30                 # dibuja la pantalla y sale (dev)
 
 # Remoto por SSH (me copio solo al servidor):
-file_tunnel /datos yo@host:/srv/datos               # puerto 22
-file_tunnel /datos ssh://yo@host:2222/srv/datos     # otro puerto
-file_tunnel /datos host:/srv/datos --jump bastion   # multihop con ssh -J
+filetunnel /datos yo@host:/srv/datos               # puerto 22
+filetunnel /datos ssh://yo@host:2222/srv/datos     # otro puerto
+filetunnel /datos host:/srv/datos --jump bastion   # multihop con ssh -J
 
 # Enlace directo (el servidor escucha; el cliente entra por Noise):
-#   (servidor)  file_tunnel serve --listen 127.0.0.1:4096
-#   (cliente)   file_tunnel /datos file-tunnel://host:4096/srv/datos
+#   (servidor)  filetunnel serve --listen 127.0.0.1:4096
+#   (cliente)   filetunnel /datos file-tunnel://host:4096/srv/datos
 ```
 
 Formas de zona:
@@ -254,7 +254,11 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 ## Comprimir y descomprimir
 
 `Ctrl-Z` (`.tar.zst`), `Ctrl-G` (`.tar.gz`) y `Ctrl-I`/`Ctrl-P` (`.zip`) toman
-la cola pendiente y te piden sólo dos cosas: el nombre y la zona. El nivel de
+la cola pendiente y te piden sólo dos cosas: el nombre y la zona. El nombre
+arranca con el sugerido (`backup-AAAA-MM-DD.<sufijo>`) y es editable: `←`/`→`
+(y `Home`/`End`) mueven el cursor, `Backspace`/`Delete` borran en esa posición
+y podés insertar una letra en el medio sin reescribir todo. El mismo editor con
+cursor lo usan los diálogos de crear, renombrar, ruta y contraseña. El nivel de
 compresión se ajusta con `+`/`-` en el diálogo. Corre en un hilo propio, con
 progreso y `Esc` para cancelar; se escribe en un temporal `O_EXCL` y se renombra
 al final.
@@ -300,7 +304,7 @@ de mayor a menor, como `ncdu`:
   avisa (`precálculo recortado: al bajar se vuelve a medir`). El nivel que se
   abre desde el caché **comparte** las filas (`Arc`), no las copia.
 - **En remoto** usa el backend de la zona, es decir la instancia de
-  `file_tunnel` del otro extremo: cada carpeta es un `list` por el enlace (el
+  `filetunnel` del otro extremo: cada carpeta es un `list` por el enlace (el
   mismo camino que la búsqueda profunda `S`). No hay protocolo nuevo.
 - Cuenta el tamaño **aparente** (el `st_size` del listado) e incluye los
   archivos ocultos, que es donde suele estar lo que ocupa. El tope de entradas
@@ -381,7 +385,7 @@ de su alias: eso es lo que hace `ssh`, no yo.
 
 | Transporte | Cuándo | Qué hace |
 |---|---|---|
-| **enlace SSH** | por defecto, con binario | `ssh host -- file_tunnel serve --stdio`: mi protocolo `FT/1` sobre los pipes de `ssh` |
+| **enlace SSH** | por defecto, con binario | `ssh host -- filetunnel serve --stdio`: mi protocolo `FT/1` sobre los pipes de `ssh` |
 | **directo** | `file-tunnel://…` o listener anunciado | Noise sobre TCP contra `serve --listen`, sin `ssh` |
 | **`exec`** | sin binario, otra arquitectura o `--no-deploy` | un `ssh` por operación; `list`/`stat` piden `stat -c` |
 
@@ -441,11 +445,11 @@ cursor pase lo que pase.
 
 | Modo | Cómo arranca | Para qué |
 |---|---|---|
-| **Local** | `file_tunnel [dir1] [dir2]` | dos paneles en tu máquina |
-| **Cliente** | `file_tunnel /local host:/ruta` | una o dos zonas remotas; el servidor se despliega solo |
-| **Servidor stdio** | `file_tunnel serve --stdio` | lo lanza el deploy por SSH; habla `FT/1` por `stdin`/`stdout` |
-| **Servidor listener** | `file_tunnel serve --listen <ip:puerto>` (alias `--bind`) | enlace directo por Noise, sin SSH |
-| **Servidor mixto** | `file_tunnel serve --both --listen …` | atiende las dos cosas y sobrevive al cierre del SSH (ignora `SIGHUP`) |
+| **Local** | `filetunnel [dir1] [dir2]` | dos paneles en tu máquina |
+| **Cliente** | `filetunnel /local host:/ruta` | una o dos zonas remotas; el servidor se despliega solo |
+| **Servidor stdio** | `filetunnel serve --stdio` | lo lanza el deploy por SSH; habla `FT/1` por `stdin`/`stdout` |
+| **Servidor listener** | `filetunnel serve --listen <ip:puerto>` (alias `--bind`) | enlace directo por Noise, sin SSH |
+| **Servidor mixto** | `filetunnel serve --both --listen …` | atiende las dos cosas y sobrevive al cierre del SSH (ignora `SIGHUP`) |
 
 El servidor **nunca** inicializa la interfaz ni escribe en `stdout` fuera del
 framing. El cliente puede pedirle un listener al remoto con `--bind
@@ -489,7 +493,7 @@ el servidor rechaza la llave y **todavía acepta `password`** (o
 y te pido la contraseña **antes** de entrar a la interfaz, con el eco apagado:
 
 ```
-file_tunnel: Zona 2 (daniel@10.1.4.169:24680) pide contraseña.
+filetunnel: Zona 2 (daniel@10.1.4.169:24680) pide contraseña.
 Contraseña:
 ```
 
@@ -526,16 +530,16 @@ tipearas.
   salir; `Debug` de las estructuras sale redactado.
 
 ```bash
-file_tunnel --vault ssh://yo@host/srv           # usa la bóveda (la crea si no existe)
-file_tunnel --vault=/otra/boveda.db /datos host:/srv
+filetunnel --vault ssh://yo@host/srv           # usa la bóveda (la crea si no existe)
+filetunnel --vault=/otra/boveda.db /datos host:/srv
 
-file_tunnel --vault-list [archivo]              # entradas, sin mostrar claves
-file_tunnel --vault-list-pass [archivo]         # ídem, mostrando las claves
-file_tunnel --vault-ins [archivo]               # agregar
-file_tunnel --vault-upd <id|nombre> [archivo]   # modificar (Enter conserva)
-file_tunnel --vault-del <id|nombre> [archivo]   # borrar (confirmación)
-file_tunnel --vault-merge <a> <b> [archivo]     # unificar (gana el id más alto)
-file_tunnel --vault-migrate [--dry-run] [archivo]  # resolver alias e IPs, y unificar
+filetunnel --vault-list [archivo]              # entradas, sin mostrar claves
+filetunnel --vault-list-pass [archivo]         # ídem, mostrando las claves
+filetunnel --vault-ins [archivo]               # agregar
+filetunnel --vault-upd <id|nombre> [archivo]   # modificar (Enter conserva)
+filetunnel --vault-del <id|nombre> [archivo]   # borrar (confirmación)
+filetunnel --vault-merge <a> <b> [archivo]     # unificar (gana el id más alto)
+filetunnel --vault-migrate [--dry-run] [archivo]  # resolver alias e IPs, y unificar
 ```
 
 La maestra (más de 10 caracteres, eco apagado) se pide **una sola vez** y sólo si
@@ -620,7 +624,7 @@ cola.
 ### Si se cae el enlace (`F3` y reintento automático)
 
 Una zona remota se puede caer: se corta la VPN, el servidor reinicia, `ssh`
-muere. `file_tunnel` lo detecta sin que tengas que tocar nada —cada 2 s mira si
+muere. `filetunnel` lo detecta sin que tengas que tocar nada —cada 2 s mira si
 el `ssh` de la zona sigue vivo (`FsBackend::viva`, que en el enlace consulta el
 proceso hijo y el estado del canal)— y lo muestra en la cabecera, antes de la
 ruta:
@@ -652,16 +656,19 @@ servidor como root con `sudo -n`, `sudo`, `sudo -u root` o un comando propio.
 Verifico `id -u == 0` de verdad y recién entonces abro el canal con `sudo -A` +
 `SUDO_ASKPASS`; la clave vive en un archivo `0600` en tmpfs
 (`${XDG_RUNTIME_DIR:-/dev/shm}`) y se borra al salir. Rechazo `sudo -i`, `-s`,
-`su`, `doas` y similares: re-parsean el comando o piden `/dev/tty`. La cabecera y
-la barra te muestran `root@host:puerto:/ruta` para que sepas con qué identidad
-estás trabajando.
+`su`, `doas` y similares: re-parsean el comando o piden `/dev/tty`. Esa misma
+validación se aplica al comando que se guarda en la bóveda (`--vault-ins/-upd`) y
+al que se usa para escalar: si la bóveda tenía uno inválido, el arranque lo dice y
+te deja elegir a mano, en vez de dejar la zona sin conexión. La cabecera y la
+barra te muestran `root@host:puerto:/ruta` para que sepas con qué identidad estás
+trabajando.
 
 ---
 
 ## Diagnóstico
 
 ```bash
-FILE_TUNNEL_DEBUG=1 file_tunnel /datos host:/srv
+FILE_TUNNEL_DEBUG=1 filetunnel /datos host:/srv
 ```
 
 Prende una traza por `stderr`: los argumentos, el entorno, la línea de `ssh -G`
@@ -692,13 +699,13 @@ Para el servidor: `--log-file <ruta>` (nunca `stdout`, que es el canal) y
 
 - **Armado del binario**: `src/tools/file_tunnel_src/crate/build_static.sh`
   compila para `x86_64-unknown-linux-musl`, copia el resultado a
-  `src/tools/file_tunnel` y **refirma** `SHA256SUMS` en el mismo paso. Se
+  `src/tools/filetunnel` y **refirma** `SHA256SUMS` en el mismo paso. Se
   verifica con `cd src/tools/file_tunnel_src && sha256sum -c SHA256SUMS`.
 - **Tests**: `cd src/tools/file_tunnel_src/crate && cargo test` (735 casos:
   unitarios, integración con `ssh` falso/`sshd` y buffers, humo de UI),
   `cargo clippy --all-targets -- -D warnings`, `cargo build
   --no-default-features` (SSH-only, sin `snow`) y
-  `file_tunnel --dump-ui 100x30` para ver la geometría sin terminal.
+  `filetunnel --dump-ui 100x30` para ver la geometría sin terminal.
 - **E2E opcionales** (`#[ignore]`, con `FT_E2E_*`): `tests/e2e_sshd.rs`
   (deploy/exec), `tests/e2e_compresion.rs` (compresión remoto↔local) y
   `tests/e2e_directo.rs` (sshd efímero + bootstrap + enlace directo):

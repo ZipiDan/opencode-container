@@ -57,7 +57,7 @@ pub enum Event {
     Error { peer: String, msg: String },
     /// Server interrumpido con comandos colgados.
     Shutdown { conexiones_sin_cerrar: usize },
-    /// Stream de puerto abierto (port_tunnel).
+    /// Stream de puerto abierto (porttunnel).
     StreamOpen {
         client: String,
         id: u32,
@@ -209,7 +209,7 @@ impl Logger {
                 let _ = f.write_all(format!("{line}\n").as_bytes());
             }
             Err(e) => eprintln!(
-                "[rosh_tunnel] aviso: no pude escribir {}: {e}",
+                "[roshtunnel] aviso: no pude escribir {}: {e}",
                 path.display()
             ),
         }

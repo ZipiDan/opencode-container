@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Núcleo de `file_tunnel`: estado de la aplicación, backend de archivos,
+//! Núcleo de `filetunnel`: estado de la aplicación, backend de archivos,
 //! motor de transferencia y UI de dos paneles.
 //!
 //! La UI no conoce el filesystem ni la red: sólo dibuja el estado de `App`.

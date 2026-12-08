@@ -349,7 +349,7 @@ pub struct Bootstrap {
 impl Bootstrap {
     /// Con el binario en ejecución como origen del deploy.
     pub fn new(runner: SshRunner) -> Bootstrap {
-        let local_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("file_tunnel"));
+        let local_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("filetunnel"));
         Bootstrap {
             runner,
             local_bin,
@@ -1129,7 +1129,7 @@ mod tests {
         assert!(es_estatico(b"#!/bin/sh\n").is_err());
         assert!(es_estatico(b"\x7fELF").is_err(), "truncado");
         // El binario estático del repo, si está construido.
-        let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../file_tunnel");
+        let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../filetunnel");
         if let Ok(datos) = std::fs::read(&real) {
             assert_eq!(es_estatico(&datos), Ok(true), "{}", real.display());
         }

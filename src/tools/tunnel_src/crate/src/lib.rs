@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Núcleo compartido por `rosh_tunnel` y `port_tunnel`: autenticación por
+//! Núcleo compartido por `roshtunnel` y `porttunnel`: autenticación por
 //! token de un solo uso, handshake Noise, canal cifrado con compresión
 //! adaptativa, tickets de sesión, filtro de origen y utilidades de proceso.
 //!

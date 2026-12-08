@@ -83,8 +83,8 @@ pub fn decode(payload: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut dec =
-        ruzstd::StreamingDecoder::new(payload).map_err(|e| format!("frame zstd inválido: {e}"))?;
+    let mut dec = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(payload, MAX_WINDOW)
+        .map_err(|e| format!("frame zstd inválido: {e}"))?;
     let mut out = Vec::with_capacity(payload.len().min(MAX_PAYLOAD));
     let mut buf = [0u8; 16 * 1024];
     loop {

@@ -20,12 +20,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
+use zeroize::Zeroize;
 
 use crate::alta_conexion::Accion;
 use crate::archive;
 use crate::cli::{self, Config, TransportHint, ZoneSpec};
 use crate::deep_scan;
 use crate::delete;
+use crate::edicion::{editar, Editor, SalidaEditor};
 use crate::format::{coincide, format_bytes, format_eta, sanitize};
 use crate::fs::{self, Entry, EntryKind};
 use crate::remote::backend::{Capability, FsBackend, FsError, LocalBackend};
@@ -49,6 +51,9 @@ pub const QUIT_GRACE: Duration = Duration::from_secs(5);
 pub const CHEQUEO_ENLACE: Duration = Duration::from_secs(2);
 /// Reintentos automáticos de una zona caída antes de dejarla esperando `F3`.
 pub const INTENTOS_ENLACE: u8 = 3;
+/// Intentos de contraseña por zona antes de dejarla sin enlace (arranque y
+/// diálogo de `Ctrl-R`).
+pub const INTENTOS_PASSWORD: usize = 3;
 /// Espera antes de cada reintento automático: crece entre intento e intento.
 const ESPERAS_ENLACE: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
@@ -381,18 +386,18 @@ pub enum Dialog {
     },
     Create {
         kind: NewKind,
-        input: String,
+        input: Editor,
         error: Option<String>,
     },
     Rename {
         path: Location,
-        input: String,
+        input: Editor,
         error: Option<String>,
     },
     /// `1`/`2`: editor de la ruta de una zona, con autocompletado por `Tab`.
     Path {
         zone: usize,
-        input: String,
+        input: Editor,
         error: Option<String>,
         completion: Option<PathCompletion>,
         /// `Ctrl-H`: la lista de sugerencias esconde las carpetas con `.`
@@ -401,7 +406,7 @@ pub enum Dialog {
     },
     Compress {
         format: archive::Format,
-        input: String,
+        input: Editor,
         focus: CompressFocus,
         level: i32,
         error: Option<String>,
@@ -427,6 +432,17 @@ pub enum Dialog {
     Conflict {
         indexes: Vec<usize>,
         pos: usize,
+    },
+    /// La zona `index` pide contraseña (el servidor rechazó la llave y no
+    /// había ninguna, o la del formulario no sirvió). `intento` cuenta las
+    /// pruebas fallidas; `raiz` es el comando de root pedido en `Ctrl-R`, que
+    /// se reintenta con la clave aceptada.
+    Password {
+        index: usize,
+        input: Editor,
+        error: Option<String>,
+        intento: usize,
+        raiz: Option<String>,
     },
     Error {
         title: String,
@@ -742,7 +758,7 @@ impl Zona {
             match spec.location.clone() {
                 Location::Local(path) => {
                     // El local valida al arrancar y **canonicaliza** la carpeta: así
-                    // `file_tunnel .` muestra la ruta absoluta en la cabecera (no un
+                    // `filetunnel .` muestra la ruta absoluta en la cabecera (no un
                     // `.` suelto) y `..` desde ahí resuelve bien.
                     spec.location = absolute_dir(&path)?;
                     (
@@ -911,6 +927,9 @@ pub struct App {
     /// aviso y después llama a [`App::aplicar_conexion`] (probe, deploy y login
     /// pueden tardar y esto es bloqueante a propósito).
     conexion_pendiente: Option<(usize, crate::alta_conexion::Conexion)>,
+    /// Contraseña del diálogo pendiente de probar: el bucle la aplica después
+    /// de dibujar (el login bloquea).
+    password_pendiente: Option<(usize, Secreto)>,
     /// Estado del enlace de cada panel: es lo que la cabecera muestra entre
     /// paréntesis cuando una zona remota se cae.
     pub enlace: [EstadoZona; 2],
@@ -1118,8 +1137,11 @@ impl App {
     /// Arma el reintento automático de una zona: el primero sale tras la espera
     /// inicial, así la cabecera llega a mostrar «sin conexión».
     fn programar_reintento(&mut self, indice: usize) {
+        // Sin contraseña no hay reintento que pueda funcionar: se espera el
+        // diálogo (`Ctrl-R`) o `F3` después de tenerla.
         if self.reconexiones[indice].is_some()
             || self.zonas[indice].spec.transport == TransportHint::Direct
+            || self.zonas[indice].pide_password
         {
             return;
         }
@@ -1338,6 +1360,7 @@ impl App {
             vista_boveda: None,
             vista_conexion: None,
             conexion_pendiente: None,
+            password_pendiente: None,
             enlace,
             reconexiones: [None, None],
             // Así el primer chequeo no sale en el arranque mismo.
@@ -2818,6 +2841,16 @@ impl App {
         // hostname o por la IP.
         cli::resolver_zona(&mut conexion.spec, &SshRunner::new());
         let resuelto = conexion.spec.resuelto.clone();
+        // La clave que traiga el formulario manda; si vino vacía y la bóveda
+        // tiene una para este servidor, se prueba igual que en el arranque.
+        // Si el servidor la rechaza, el diálogo la vuelve a pedir.
+        if conexion.clave.is_none() {
+            if let Some(clave) = self.clave_de_boveda(&endpoint, resuelto.as_ref()) {
+                self.remotas
+                    .credenciales
+                    .guardar(&endpoint, Secreto::nuevo(clave));
+            }
+        }
         if let Some(clave) = conexion.clave.clone() {
             self.remotas.credenciales.guardar(&endpoint, clave);
         }
@@ -2825,6 +2858,10 @@ impl App {
             Some(comando) => self.escalar(&endpoint, &comando, resuelto.as_ref()),
             None => None,
         };
+        // Si se pidió root y no hubo clave, se reintenta cuando la contraseña
+        // de SSH llegue por el diálogo: el prompt de abajo sólo la pide si el
+        // servidor la necesita.
+        let raiz_pendiente = conexion.raiz.clone().filter(|_| root.is_none());
         if let Err(error) = self.abrir_zona(indice, conexion.spec) {
             self.set_message(format!("no se pudo abrir la zona: {error}"));
             return;
@@ -2836,11 +2873,137 @@ impl App {
             self.recordar_en_boveda(&endpoint, resuelto.as_ref(), root.as_ref());
         }
         if self.zonas[indice].pide_password {
-            self.set_message(format!(
-                "{} pide contraseña: escribila en Ctrl-R (campo Clave) o guardala en la bóveda",
-                self.panes[indice].zone.title()
-            ));
+            // Sin terminal donde teclear: se pregunta en un diálogo modal. La
+            // clave aceptada se guarda en la bóveda (si está abierta) igual que
+            // en el arranque.
+            self.abrir_dialogo_password(indice, raiz_pendiente);
         }
+    }
+
+    /// Abre el diálogo de contraseña de la zona `indice`.
+    ///
+    /// `raiz` es el comando de root pedido en `Ctrl-R` y todavía sin clave: se
+    /// reintenta con la contraseña que el servidor acepte.
+    fn abrir_dialogo_password(&mut self, indice: usize, raiz: Option<String>) {
+        self.dialog = Some(Dialog::Password {
+            index: indice,
+            input: Editor::default(),
+            error: None,
+            intento: 0,
+            raiz,
+        });
+        self.redraw = true;
+    }
+
+    /// Prueba la contraseña del diálogo y reconecta la zona.
+    ///
+    /// Lo llama el bucle de eventos después de dibujar (probe y login son
+    /// bloqueantes). Si el servidor la rechaza, el diálogo vuelve con el error
+    /// y el contador; si la acepta, cierra y guarda la clave en la bóveda
+    /// abierta (la entrada se busca por alias, `HostName` e IPs, igual que el
+    /// arranque).
+    pub fn probar_password(&mut self, indice: usize, secreto: Secreto) {
+        let endpoint = self.zonas[indice].spec.endpoint().cloned();
+        if let Err(error) = self.reconectar_con_password(indice, secreto) {
+            if let Some(endpoint) = endpoint.as_ref() {
+                self.remotas.credenciales.olvidar(endpoint);
+            }
+            self.cerrar_dialogo_password();
+            self.set_message(format!(
+                "no se pudo reconectar la Zona {}: {error}",
+                indice + 1
+            ));
+            return;
+        }
+        if self.zonas[indice].pide_password {
+            // Rechazada: no queda en la sesión (se volvería a usar en el canal
+            // de datos) y se vuelve a preguntar.
+            if let Some(endpoint) = endpoint.as_ref() {
+                self.remotas.credenciales.olvidar(endpoint);
+            }
+            let (mut input, intento, raiz) = match self.dialog.take() {
+                Some(Dialog::Password {
+                    input,
+                    intento,
+                    raiz,
+                    ..
+                }) => (input, intento + 1, raiz),
+                otro => {
+                    self.dialog = otro;
+                    (Editor::default(), 1, None)
+                }
+            };
+            if intento >= INTENTOS_PASSWORD {
+                input.texto.zeroize();
+                self.dialog = None;
+                self.set_message(format!(
+                    "Zona {}: contraseña rechazada {intento} veces; sigue sin conexión (Ctrl-R para reintentar)",
+                    indice + 1
+                ));
+                return;
+            }
+            self.dialog = Some(Dialog::Password {
+                index: indice,
+                input,
+                error: Some(format!("contraseña rechazada ({intento}/{INTENTOS_PASSWORD})")),
+                intento,
+                raiz,
+            });
+            self.set_message(format!(
+                "Zona {}: contraseña rechazada, probá de nuevo",
+                indice + 1
+            ));
+            return;
+        }
+
+        // Aceptada: se cierra el diálogo y se completa lo que faltaba.
+        let raiz = match self.dialog.take() {
+            Some(Dialog::Password {
+                mut input, raiz, ..
+            }) => {
+                input.texto.zeroize();
+                raiz
+            }
+            otro => {
+                self.dialog = otro;
+                None
+            }
+        };
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        let resuelto = self.zonas[indice].spec.resuelto.clone();
+        let mut root = None;
+        if let Some(comando) = raiz {
+            root = self.escalar(&endpoint, &comando, resuelto.as_ref());
+            if root.is_some() {
+                // El servidor tiene que arrancar como root: se reabre con la
+                // escalada ya guardada en la sesión.
+                let spec = self.zonas[indice].spec.clone();
+                if let Err(error) = self.abrir_zona(indice, spec) {
+                    self.set_message(format!("no se pudo abrir la zona como root: {error}"));
+                }
+            }
+        }
+        let avisado = self.recordar_en_boveda(&endpoint, resuelto.as_ref(), root.as_ref());
+        // Si hubo root o la bóveda avisó algo, ese mensaje es más útil que el
+        // genérico de conexión.
+        if root.is_none() && !avisado {
+            self.set_message(format!("Zona {} conectada", indice + 1));
+        }
+    }
+
+    /// Descarta un diálogo de contraseña sin conectar.
+    fn cerrar_dialogo_password(&mut self) {
+        if let Some(Dialog::Password { mut input, .. }) = self.dialog.take() {
+            input.texto.zeroize();
+        }
+    }
+
+    /// Contraseña tecleada en el diálogo, lista para probar. El bucle la toma
+    /// después de dibujar el aviso.
+    pub fn tomar_password_pendiente(&mut self) -> Option<(usize, Secreto)> {
+        self.password_pendiente.take()
     }
 
     /// Escalada a root pedida en el formulario.
@@ -2909,14 +3072,17 @@ impl App {
     /// elegido. La entrada se busca por los identificadores resueltos (alias,
     /// `HostName` e IPs) y el usuario con el que entra `ssh`, igual que el
     /// arranque: así `Ctrl-R` deja la bóveda al día sin salir de la sesión.
+    ///
+    /// Devuelve `true` si dejó un aviso en la barra (la recolección falló): el
+    /// llamador no lo pisa con el mensaje genérico de conexión.
     fn recordar_en_boveda(
         &mut self,
         endpoint: &crate::remote::EndpointId,
         resuelto: Option<&crate::remote::Resuelto>,
         root: Option<&escalada::Eleccion>,
-    ) {
+    ) -> bool {
         let Some(boveda) = self.boveda_abierta.as_mut() else {
-            return;
+            return false;
         };
         let ids = ssh_config::identificadores(endpoint, resuelto);
         let usuario = ssh_config::usuario_efectivo(endpoint, resuelto);
@@ -2961,7 +3127,26 @@ impl App {
 
         if !avisos.is_empty() {
             self.set_message(avisos.join(" · "));
+            return true;
         }
+        false
+    }
+
+    /// Clave de la bóveda para un endpoint, si hay una para ese usuario.
+    ///
+    /// Es la misma búsqueda que hace el arranque: la entrada se encuentra por
+    /// alias, `HostName` o IP, y el usuario es el de la conexión.
+    fn clave_de_boveda(
+        &self,
+        endpoint: &crate::remote::EndpointId,
+        resuelto: Option<&crate::remote::Resuelto>,
+    ) -> Option<String> {
+        let boveda = self.boveda_abierta.as_ref()?;
+        let usuario = ssh_config::usuario_efectivo(endpoint, resuelto);
+        let ids = ssh_config::identificadores(endpoint, resuelto);
+        boveda
+            .credencial(&ids, usuario.as_deref())
+            .map(|credencial| credencial.clave.clone())
     }
 
     /// Claves a probar para `sudo`: la de root de la bóveda y la de SSH, sin
@@ -3067,7 +3252,7 @@ impl App {
         }
         self.dialog = Some(Dialog::Path {
             zone,
-            input,
+            input: Editor::con(&input),
             error: None,
             completion: None,
             show_hidden: true,
@@ -3209,7 +3394,7 @@ impl App {
         }
         self.dialog = Some(Dialog::Create {
             kind,
-            input: String::new(),
+            input: Editor::default(),
             error: None,
         });
     }
@@ -3230,7 +3415,7 @@ impl App {
         }
         self.dialog = Some(Dialog::Rename {
             path: entry.path.clone(),
-            input: entry.name.clone(),
+            input: Editor::con(&entry.name),
             error: None,
         });
     }
@@ -3923,7 +4108,7 @@ impl App {
         }
         self.dialog = Some(Dialog::Compress {
             format,
-            input: String::new(),
+            input: Editor::con(&archive::default_name(format)),
             focus: CompressFocus::Name,
             level: format.default_level(),
             error: None,
@@ -4315,8 +4500,8 @@ impl App {
                         Some(list) => {
                             list.selected = (list.selected + 1) % list.options.len();
                         }
-                        None => match self.path_tab(zone, &input, show_hidden) {
-                            Ok(PathTab::Filled(text)) => input = text,
+                        None => match self.path_tab(zone, &input.texto, show_hidden) {
+                            Ok(PathTab::Filled(text)) => input = Editor::con(&text),
                             Ok(PathTab::Options(list)) => completion = Some(list),
                             Err(message) => error = Some(message),
                         },
@@ -4327,7 +4512,7 @@ impl App {
                     KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         show_hidden = !show_hidden;
                         if completion.is_some() {
-                            match self.path_options(zone, &input, show_hidden) {
+                            match self.path_options(zone, &input.texto, show_hidden) {
                                 Ok(list) => completion = Some(list),
                                 Err(message) => {
                                     completion = None;
@@ -4346,26 +4531,32 @@ impl App {
                     KeyCode::Enter => match completion.take() {
                         // Aceptar la carpeta sugerida y seguir editando.
                         Some(list) => {
-                            input = format!("{}{}/", list.prefix, list.options[list.selected]);
+                            input = Editor::con(&format!(
+                                "{}{}/",
+                                list.prefix, list.options[list.selected]
+                            ));
                         }
-                        None => match self.apply_path(zone, &input) {
+                        None => match self.apply_path(zone, &input.texto) {
                             // `apply_path` cierra el diálogo al cambiar la zona.
                             Ok(()) => return,
                             Err(message) => error = Some(message),
                         },
                     },
-                    KeyCode::Backspace => {
-                        input.pop();
-                        completion = None;
-                    }
-                    // Ctrl-U: limpia el campo para escribir otra ruta.
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        input.clear();
-                        completion = None;
-                    }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        input.push(ch);
-                        completion = None;
+                    // Cualquier edición mueve el cursor o cambia el texto y
+                    // descarta la lista de sugerencias.
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete
+                    | KeyCode::Backspace
+                    | KeyCode::Char(_) => {
+                        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                        if !control || key.code == KeyCode::Char('u') {
+                            editar(&mut input, key);
+                            completion = None;
+                            error = None;
+                        }
                     }
                     _ => {}
                 }
@@ -4405,13 +4596,9 @@ impl App {
                         level = format.clamp_level(level + 1);
                         error = None;
                     }
-                    KeyCode::Backspace if focus == CompressFocus::Name => {
-                        input.pop();
-                        error = None;
-                    }
                     KeyCode::Char('1') | KeyCode::Char('2') if focus == CompressFocus::Zone => {
                         let zone = if key.code == KeyCode::Char('1') { 0 } else { 1 };
-                        match self.start_compression(zone, &input, format, level) {
+                        match self.start_compression(zone, &input.texto, format, level) {
                             Ok(()) => return,
                             Err(message) => {
                                 error = Some(message);
@@ -4419,12 +4606,32 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char(ch)
+                    // Con foco en el nombre, las flechas mueven el cursor y
+                    // Backspace/Delete borran en esa posición (no sólo al final).
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete
+                    | KeyCode::Backspace
+                        if focus == CompressFocus::Name =>
+                    {
+                        editar(&mut input, key);
+                        error = None;
+                    }
+                    KeyCode::Char('u')
+                        if focus == CompressFocus::Name
+                            && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        editar(&mut input, key);
+                        error = None;
+                    }
+                    KeyCode::Char(_)
                         if focus == CompressFocus::Name
                             && !key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
-                        if input.chars().count() < 120 {
-                            input.push(ch);
+                        if input.texto.chars().count() < 120 {
+                            editar(&mut input, key);
                         }
                         error = None;
                     }
@@ -4523,6 +4730,66 @@ impl App {
             },
             Dialog::Conflict { indexes, pos } => {
                 self.handle_conflict_key(indexes, pos, key);
+            }
+            Dialog::Password {
+                index,
+                mut input,
+                mut error,
+                intento,
+                raiz,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        input.texto.zeroize();
+                        self.dialog = None;
+                        self.set_message(format!(
+                            "Zona {} sigue sin conexión: no se escribió la contraseña",
+                            index + 1
+                        ));
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        if input.texto.is_empty() {
+                            self.dialog = None;
+                            self.set_message(format!(
+                                "Zona {} sigue sin conexión: contraseña vacía",
+                                index + 1
+                            ));
+                            return;
+                        }
+                        // El bucle lo prueba después de dibujar; el diálogo se
+                        // queda hasta saber si el servidor la acepta.
+                        let texto = std::mem::take(&mut input.texto);
+                        self.password_pendiente = Some((index, Secreto::nuevo(texto)));
+                        input = Editor::default();
+                        error = None;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete
+                    | KeyCode::Backspace => {
+                        editar(&mut input, key);
+                        error = None;
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        editar(&mut input, key);
+                        error = None;
+                    }
+                    KeyCode::Char(_) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        editar(&mut input, key);
+                        error = None;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Password {
+                    index,
+                    input,
+                    error,
+                    intento,
+                    raiz,
+                });
             }
         }
     }
@@ -5103,19 +5370,11 @@ enum NameEdit {
     Submit(String),
 }
 
-fn edit_name(input: &mut String, key: KeyEvent) -> NameEdit {
-    match key.code {
-        KeyCode::Esc => NameEdit::Cancel,
-        KeyCode::Enter => NameEdit::Submit(input.trim().to_string()),
-        KeyCode::Backspace => {
-            input.pop();
-            NameEdit::Typing
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            input.push(ch);
-            NameEdit::Typing
-        }
-        _ => NameEdit::Typing,
+fn edit_name(input: &mut Editor, key: KeyEvent) -> NameEdit {
+    match editar(input, key) {
+        SalidaEditor::Cancela => NameEdit::Cancel,
+        SalidaEditor::Confirma(texto) => NameEdit::Submit(texto.trim().to_string()),
+        SalidaEditor::Sigue => NameEdit::Typing,
     }
 }
 
@@ -5297,7 +5556,7 @@ mod tests {
 
     #[test]
     fn la_zona_local_canonicaliza_el_punto() {
-        // `file_tunnel . ...` no debe mostrar un `.` suelto en la cabecera.
+        // `filetunnel . ...` no debe mostrar un `.` suelto en la cabecera.
         let app = App::new(config(Path::new("."), Path::new("."))).unwrap();
         let esperado = std::fs::canonicalize(".").unwrap();
         assert_eq!(local(&app.panes[0].cwd), esperado);
@@ -6428,6 +6687,7 @@ mod tests {
         app.panes[0].cursor = 2; // uno.txt
         press(&mut app, KeyCode::Char('a'));
         ctrl_z(&mut app);
+        press_ctrl(&mut app, 'u');
         for ch in "pack".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -6463,6 +6723,7 @@ mod tests {
         app.panes[0].cursor = 2; // uno.txt
         press(&mut app, KeyCode::Char('a'));
         ctrl_z(&mut app);
+        press_ctrl(&mut app, 'u');
         for ch in "pack".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -6498,6 +6759,7 @@ mod tests {
         ctrl_z(&mut app);
         assert!(matches!(app.dialog, Some(Dialog::Compress { .. })));
 
+        press_ctrl(&mut app, 'u');
         for ch in "respaldo-test".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -6542,6 +6804,7 @@ mod tests {
             })
         ));
 
+        press_ctrl(&mut app, 'u');
         for ch in "copia".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -6564,6 +6827,39 @@ mod tests {
     }
 
     #[test]
+    fn comprimir_arranca_con_el_nombre_sugerido_y_se_puede_editar() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('a'));
+        ctrl_z(&mut app);
+
+        let original = match &app.dialog {
+            Some(Dialog::Compress { input, .. }) => input.texto.clone(),
+            _ => panic!("sin diálogo de compresión"),
+        };
+        assert_eq!(original, archive::default_name(archive::Format::Zstd));
+
+        // Cursor después de «backup-»: se inserta una X en el medio.
+        press(&mut app, KeyCode::Home);
+        for _ in 0.."backup-".len() {
+            press(&mut app, KeyCode::Right);
+        }
+        press(&mut app, KeyCode::Char('X'));
+        let editado = match &app.dialog {
+            Some(Dialog::Compress { input, .. }) => input.texto.clone(),
+            _ => panic!("sin diálogo de compresión"),
+        };
+        assert_eq!(editado, format!("backup-X{}", &original["backup-".len()..]));
+
+        press(&mut app, KeyCode::Enter); // Name -> Level
+        press(&mut app, KeyCode::Enter); // Level -> Zone
+        press(&mut app, KeyCode::Char('1'));
+        wait_compression(&mut app);
+
+        assert!(dir.path().join("izquierda").join(&editado).exists());
+    }
+
+    #[test]
     fn enter_alterna_el_foco_del_nombre_a_la_zona() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2;
@@ -6582,10 +6878,12 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(focus(&app), CompressFocus::Name);
 
-        // Con foco en el nombre, los dígitos forman parte del nombre.
+        // Con foco en el nombre, los dígitos forman parte del nombre. El
+        // campo arranca con el nombre sugerido: Ctrl-U lo limpia.
+        press_ctrl(&mut app, 'u');
         press(&mut app, KeyCode::Char('1'));
         match &app.dialog {
-            Some(Dialog::Compress { input, .. }) => assert_eq!(input, "1"),
+            Some(Dialog::Compress { input, .. }) => assert_eq!(input.texto, "1"),
             _ => panic!("sin diálogo"),
         }
     }
@@ -6655,6 +6953,7 @@ mod tests {
             })
         ));
 
+        press_ctrl(&mut app, 'u');
         for ch in "zip-prueba".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -6898,6 +7197,7 @@ mod tests {
             press(&mut app, KeyCode::Char(ch));
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        press_ctrl(&mut app, 'u');
         for ch in "solo-dos".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
@@ -7279,7 +7579,7 @@ mod tests {
         press(&mut app, KeyCode::Char('r'));
 
         match &app.dialog {
-            Some(Dialog::Rename { input, .. }) => assert_eq!(input, "uno.txt"),
+            Some(Dialog::Rename { input, .. }) => assert_eq!(input.texto, "uno.txt"),
             _ => panic!("esperaba el diálogo de renombrar"),
         }
         for _ in 0.."uno.txt".len() {
@@ -7298,6 +7598,102 @@ mod tests {
             "renombrado.txt"
         );
         assert!(app.message_text().unwrap().contains("renombrado"));
+    }
+
+    #[test]
+    fn renombrar_permite_mover_el_cursor_y_corregir_en_el_medio() {
+        let (dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('r'));
+        // "uno.txt" con el cursor al final; cuatro flechas lo dejan entre
+        // "uno" y ".txt".
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Left);
+        }
+        press(&mut app, KeyCode::Char('X'));
+        match &app.dialog {
+            Some(Dialog::Rename { input, .. }) => assert_eq!(input.texto, "unoX.txt"),
+            _ => panic!("esperaba el diálogo de renombrar"),
+        }
+
+        // Backspace borra la X recién insertada y deja el cursor otra vez
+        // entre "uno" y ".txt"; la Y la reemplaza.
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('Y'));
+        match &app.dialog {
+            Some(Dialog::Rename { input, .. }) => assert_eq!(input.texto, "unoY.txt"),
+            _ => panic!("esperaba el diálogo de renombrar"),
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(dir.path().join("izquierda/unoY.txt").exists());
+        assert!(!dir.path().join("izquierda/uno.txt").exists());
+    }
+
+    #[test]
+    fn la_pantalla_del_renombrado_muestra_el_cursor_en_el_medio() {
+        let (_dir, mut app) = setup();
+        app.panes[0].cursor = 2; // uno.txt
+        press(&mut app, KeyCode::Char('r'));
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Left);
+        }
+        let texto = pantalla(&mut app);
+        assert!(texto.contains("> uno.t▏xt"), "{texto}");
+    }
+
+    #[test]
+    fn crear_permite_borrar_adelante_con_delete() {
+        let (dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "abc".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Delete);
+        match &app.dialog {
+            Some(Dialog::Create { input, .. }) => assert_eq!(input.texto, "ac"),
+            _ => panic!("esperaba el diálogo de crear"),
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(dir.path().join("izquierda/ac").exists());
+    }
+
+    #[test]
+    fn la_ruta_permite_mover_el_cursor() {
+        let (_dir, mut app) = setup();
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Home);
+        match &app.dialog {
+            Some(Dialog::Path { input, .. }) => assert_eq!(input.cursor, 0),
+            _ => panic!("esperaba el editor de ruta"),
+        }
+        press(&mut app, KeyCode::Delete);
+        match &app.dialog {
+            Some(Dialog::Path { input, .. }) => {
+                assert!(!input.texto.starts_with('/'), "{}", input.texto)
+            }
+            _ => panic!("esperaba el editor de ruta"),
+        }
+        press(&mut app, KeyCode::Esc);
+    }
+
+    #[test]
+    fn el_dialogo_de_password_permite_editar_en_el_medio() {
+        let (_dir, mut app) = setup();
+        app.dialog = Some(Dialog::Password {
+            index: 0,
+            input: Editor::con("abc"),
+            error: None,
+            intento: 0,
+            raiz: None,
+        });
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('X'));
+        press(&mut app, KeyCode::Enter);
+        let (_, secreto) = app.tomar_password_pendiente().expect("pendiente");
+        assert_eq!(secreto.as_str(), "abXc");
     }
 
     #[test]
@@ -7519,7 +7915,7 @@ mod tests {
         match &app.dialog {
             Some(Dialog::Path { zone, input, .. }) => {
                 assert_eq!(*zone, 0);
-                assert_eq!(*input, actual, "la casilla arranca con la ruta actual");
+                assert_eq!(input.texto, actual, "la casilla arranca con la ruta actual");
             }
             _ => panic!("esperaba el editor de rutas"),
         }
@@ -7536,7 +7932,7 @@ mod tests {
         press(&mut app, KeyCode::Char('1'));
         press_ctrl(&mut app, 'u');
         match &app.dialog {
-            Some(Dialog::Path { input, .. }) => assert!(input.is_empty()),
+            Some(Dialog::Path { input, .. }) => assert!(input.texto.is_empty()),
             _ => panic!("esperaba el editor de rutas"),
         }
     }
@@ -7640,7 +8036,7 @@ mod tests {
             Some(Dialog::Path {
                 input, completion, ..
             }) => {
-                assert!(input.ends_with("/unica/"), "{input}");
+                assert!(input.texto.ends_with("/unica/"), "{}", input.texto);
                 assert!(completion.is_none(), "se completa directo");
             }
             _ => panic!("esperaba el editor de rutas"),
@@ -7685,7 +8081,7 @@ mod tests {
             Some(Dialog::Path {
                 input, completion, ..
             }) => {
-                assert!(input.ends_with("/beta/"), "{input}");
+                assert!(input.texto.ends_with("/beta/"), "{}", input.texto);
                 assert!(completion.is_none(), "Enter cierra la lista");
             }
             _ => panic!("el diálogo sigue abierto para seguir editando"),
@@ -8031,5 +8427,96 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         assert!(app.should_quit);
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn el_dialogo_de_password_entrega_el_secreto_sin_dibujarlo() {
+        let (_dir, mut app) = setup();
+        app.dialog = Some(Dialog::Password {
+            index: 0,
+            input: Editor::default(),
+            error: None,
+            intento: 0,
+            raiz: None,
+        });
+        for ch in "clave-1".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        let (indice, secreto) = app
+            .tomar_password_pendiente()
+            .expect("la tecla Enter dejó la clave pendiente");
+        assert_eq!(indice, 0);
+        assert_eq!(secreto.as_str(), "clave-1");
+        // El diálogo sigue abierto (se cierra recién cuando el servidor
+        // responde) pero el campo quedó vacío.
+        match app.dialog {
+            Some(Dialog::Password { ref input, .. }) => assert!(input.texto.is_empty()),
+            _ => panic!("el diálogo de contraseña se perdió"),
+        }
+        assert!(app.tomar_password_pendiente().is_none(), "se entregó una vez");
+    }
+
+    #[test]
+    fn esc_cierra_el_dialogo_de_password_sin_entregar_nada() {
+        let (_dir, mut app) = setup();
+        app.dialog = Some(Dialog::Password {
+            index: 1,
+            input: Editor::con("algo"),
+            error: None,
+            intento: 0,
+            raiz: None,
+        });
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert!(app.tomar_password_pendiente().is_none());
+    }
+
+    #[test]
+    fn una_password_vacia_no_se_prueba() {
+        let (_dir, mut app) = setup();
+        app.dialog = Some(Dialog::Password {
+            index: 0,
+            input: Editor::default(),
+            error: None,
+            intento: 0,
+            raiz: None,
+        });
+        press(&mut app, KeyCode::Enter);
+        assert!(app.tomar_password_pendiente().is_none());
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn la_pantalla_del_dialogo_de_password_no_muestra_la_clave() {
+        let (_dir, mut app) = setup();
+        let clave = "clave-secreta";
+        app.dialog = Some(Dialog::Password {
+            index: 0,
+            input: Editor::con(clave),
+            error: Some("contraseña rechazada (1/3)".to_string()),
+            intento: 1,
+            raiz: None,
+        });
+        let texto = pantalla(&mut app);
+        assert!(texto.contains("Contraseña"), "{texto}");
+        assert!(texto.contains("contraseña rechazada (1/3)"), "{texto}");
+        assert!(!texto.contains(clave), "la clave no se dibuja");
+        // Un `*` por carácter: el largo de la clave se ve.
+        let marcas = clave.chars().count();
+        assert!(texto.contains(&"*".repeat(marcas)), "{texto}");
+        assert!(!texto.contains(&"*".repeat(marcas + 1)), "no se inventan marcas");
+    }
+
+    #[test]
+    fn una_zona_que_pide_password_no_entra_en_reintentos_ciegos() {
+        let (_dir, mut app) = app_con_remoto(Arc::new(AtomicBool::new(true)));
+        app.zonas[1].pide_password = true;
+        app.programar_reintento(1);
+        assert!(
+            app.reconexiones[1].is_none(),
+            "sin clave el reintento volvería a fallar igual"
+        );
     }
 }

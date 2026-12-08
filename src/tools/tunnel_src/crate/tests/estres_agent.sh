@@ -12,7 +12,7 @@ set -uo pipefail
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$AQUI/.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-/tmp/opencode/pt-target}"
-OBJETIVO="$TARGET/debug/port_tunnel"
+OBJETIVO="$TARGET/debug/porttunnel"
 
 SEQ="${SEQ:-2000}"
 RONDAS="${RONDAS:-200}"
@@ -26,7 +26,7 @@ ko() {
 }
 
 echo "== build =="
-( cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build -q --bin port_tunnel ) || {
+( cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build -q --bin porttunnel ) || {
     echo "no compila"
     exit 1
 }

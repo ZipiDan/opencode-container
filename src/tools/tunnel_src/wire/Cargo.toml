@@ -13,4 +13,4 @@ description = "Contrato Wire y compresión por trama (zstd), sin criptografía"
 # procesa bytes del peer, así que se queda en Rust; el encoder sólo ve datos
 # propios. Mismas versiones y features que `tunnel_suite` (crate/Cargo.toml).
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }
-ruzstd = { version = "0.7", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }

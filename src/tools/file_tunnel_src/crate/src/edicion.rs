@@ -45,6 +45,15 @@ impl Editor {
         self.cursor -= 1;
     }
 
+    /// Borra el carácter **bajo** el cursor (`Delete`), sin moverlo.
+    pub fn borrar_siguiente(&mut self) {
+        let posicion = self.byte_del_cursor();
+        if let Some(ch) = self.texto[posicion..].chars().next() {
+            self.texto
+                .replace_range(posicion..posicion + ch.len_utf8(), "");
+        }
+    }
+
     pub fn izquierda(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
     }
@@ -97,6 +106,10 @@ pub fn editar(editor: &mut Editor, key: KeyEvent) -> SalidaEditor {
         KeyCode::Esc => SalidaEditor::Cancela,
         KeyCode::Backspace => {
             editor.borrar();
+            SalidaEditor::Sigue
+        }
+        KeyCode::Delete => {
+            editor.borrar_siguiente();
             SalidaEditor::Sigue
         }
         KeyCode::Left => {
@@ -161,6 +174,19 @@ mod tests {
         );
         assert_eq!(editor.texto, "");
         assert_eq!(editor.cursor, 0);
+    }
+
+    #[test]
+    fn delete_borra_bajo_el_cursor_sin_moverlo() {
+        let mut editor = Editor::con("abc");
+        editor.izquierda();
+        tecla(&mut editor, KeyCode::Delete);
+        assert_eq!(editor.texto, "ab");
+        assert_eq!(editor.cursor, 2);
+
+        // Al final no hay nada a la derecha: no cambia.
+        tecla(&mut editor, KeyCode::Delete);
+        assert_eq!(editor.texto, "ab");
     }
 
     #[test]

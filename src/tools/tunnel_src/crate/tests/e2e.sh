@@ -12,7 +12,7 @@ set -uo pipefail
 
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$AQUI/.." && pwd)"
-OBJETIVO="${CARGO_TARGET_DIR:-/tmp/opencode/rt-target}/debug/rosh_tunnel"
+OBJETIVO="${CARGO_TARGET_DIR:-/tmp/opencode/rt-target}/debug/roshtunnel"
 
 fallos=0
 ok() { printf '  ok   %s\n' "$1"; }
@@ -28,7 +28,7 @@ comprobar() { # comprobar <descripción> <condición...>
 }
 
 echo "== build =="
-( cd "$CRATE" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/opencode/rt-target}" cargo build -q --bin rosh_tunnel ) || {
+( cd "$CRATE" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/opencode/rt-target}" cargo build -q --bin roshtunnel ) || {
     echo "no compila"
     exit 1
 }

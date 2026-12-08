@@ -153,7 +153,7 @@ Options:
                               nothing else. If <dir> is omitted, installs into
                               ~/.local/bin. Verifies that <dir> is in your PATH
                               so the tool is invocable (warns if it is not).
-                              Also installs file_tunnel's shell completions
+                              Also installs filetunnel's shell completions
                               (bash-completion dir + ~/.zfunc).
   --update-directory <dir>    Migrate ONLY the legacy root dirs of <dir> into
                                documents/ (docs/arquitectura, investigaciones,
@@ -241,13 +241,13 @@ fi
 # Modo exclusivo: --install-tools [<dir>]
 # Instala SOLO las tools y no hace ninguna otra acción.
 # ============================================================================
-# Completado de shell del binario que lo genera (`file_tunnel --completions`).
+# Completado de shell del binario que lo genera (`filetunnel --completions`).
 #
 # bash-completion carga solo lo que está en su directorio de usuario; zsh
 # necesita el archivo en el `fpath`, así que queda en ~/.zfunc y se imprimen las
 # dos líneas que lo suman (no se toca el .zshrc del usuario).
 install_completions() {
-  local bin="$1/file_tunnel"
+  local bin="$1/filetunnel"
   [[ -x "$bin" ]] || return 0
   # Un binario de otra arquitectura no corre: se saltea sin ruido.
   "$bin" --completions bash >/dev/null 2>&1 || return 0
@@ -263,7 +263,7 @@ install_completions() {
 completions_a_la_rc() {
   local zsh_dir="$1"
   local rc="${ZDOTDIR:-$HOME}/.zshrc"
-  local marca="# file_tunnel completions (agents_update.sh)"
+  local marca="# filetunnel completions (agents_update.sh)"
   if [[ ! -f "$rc" ]]; then
     echo "  [SKIP] no existe $rc (¿bash? para bash no hay que tocar nada)"
     return 0
@@ -275,10 +275,10 @@ completions_a_la_rc() {
   cat >>"$rc" <<EOF
 
 $marca — no editar a mano
-if [[ -r "$zsh_dir/_file_tunnel" ]] && (( \$+functions[compdef] )); then
+if [[ -r "$zsh_dir/_filetunnel" ]] && (( \$+functions[compdef] )); then
   fpath=("$zsh_dir" \$fpath)
-  autoload -Uz _file_tunnel
-  compdef _file_tunnel file_tunnel
+  autoload -Uz _filetunnel
+  compdef _filetunnel filetunnel
 fi
 EOF
   echo "  [UPDATED] $rc (+ fpath de $zsh_dir y compdef)"

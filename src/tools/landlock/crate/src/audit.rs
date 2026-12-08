@@ -34,7 +34,7 @@ const ROSH_FD: i32 = 9;
 /// Límite por entrada (protege datagramas de journald y líneas gigantes).
 const MAX_CMD_LEN: usize = 8192;
 /// Variables de entorno del cliente: SSH la exporta sshd; LANDLOCK_CLIENT_ID la
-/// fija un launcher propio (rosh_tunnel) antes de invocar `-c`.
+/// fija un launcher propio (roshtunnel) antes de invocar `-c`.
 const ENV_SSH_CONNECTION: &str = "SSH_CONNECTION";
 const ENV_CLIENT_ID: &str = "LANDLOCK_CLIENT_ID";
 /// Un id de cliente es hex (16 bytes → 32 chars); el tope deja aire sin permitir
@@ -310,7 +310,7 @@ fn hostname() -> String {
 /// sin tocar variables de entorno, que son estado global y corren entre tests).
 ///
 /// - `src` sale de `SSH_CONNECTION` ("IP:puerto"); "local" en TTY/consola.
-/// - `client` sólo existe sin SSH: es el launcher propio (rosh_tunnel) quien
+/// - `client` sólo existe sin SSH: es el launcher propio (roshtunnel) quien
 ///   identifica al cliente. Con SSH el `src` ya identifica el origen y la línea
 ///   queda byte-idéntica a la de versiones anteriores (sin `client=`).
 fn source_and_client(ssh: Option<&str>, client: Option<&str>) -> (String, Option<String>) {

@@ -114,7 +114,7 @@ pub fn spawn(job: Job) -> Handle {
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-archive".to_string())
+        .name("filetunnel-archive".to_string())
         .spawn(move || run(job, tx, worker_cancel))
         .expect("no se pudo crear el hilo de compresión");
 
@@ -135,7 +135,7 @@ pub fn spawn_remote(
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-archive-remote".to_string())
+        .name("filetunnel-archive-remote".to_string())
         .spawn(move || {
             let mut previo = 0u64;
             let mut progreso = |evento: CompressEvent| match evento {
@@ -403,7 +403,7 @@ fn temp_unique(prefix: &str) -> PathBuf {
         .map(|lapso| lapso.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!(
-        ".file_tunnel-{prefix}-{}-{nanos}",
+        ".filetunnel-{prefix}-{}-{nanos}",
         std::process::id()
     ))
 }

@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 
-# Provenance — `rosh_tunnel` y `port_tunnel`
+# Provenance — `roshtunnel` y `porttunnel`
 
 ## Origen
 
@@ -10,7 +10,7 @@ un vendor de un repositorio externo: no hay upstream que actualizar, sólo dise�
 e implementación locales.
 
 - Fuente compartida: `src/tools/tunnel_src/crate/` (lib `tunnel_core` + dos bins)
-- Binarios empaquetados: `src/tools/rosh_tunnel` y `src/tools/port_tunnel`
+- Binarios empaquetados: `src/tools/roshtunnel` y `src/tools/porttunnel`
 - Tests: `cargo test` (unitarios), `crate/tests/e2e.sh` (rosh) y
   `crate/tests/e2e_port.sh` (port: ambos modos)
 - Licencia: MPL-2.0 (Daniel Zipitría / Calisto). El binario se distribuye en el
@@ -29,9 +29,9 @@ e implementación locales.
 | 0.1.2 | Segunda vuelta del gate (re-auditoría `REJECTED` por regresiones propias): handshake liberado al terminar (antes el cupo vivía toda la conexión y 4 conexiones clavadas mataban el túnel), stdin sin bloquear el hilo con contrapresión + tope de 15 s, `wait()` en el camino de error (zombis), `vars_os` sin pánico con variables no-UTF8, cupo de handshakes por IP (2), aviso de `--env-all` y versión del binario de landlock en el banner |
 | 0.1.1 | Remediación del gate de cyberseguridad (`documents/reports/cyberseguridad-2026-11-21-gate-rosh-tunnel.md`): canales acotados (OOM por cliente que no lee), entorno limpio del comando (`--env`/`--env-all`), token probado sin reclamar antes del handshake + cupo de handshakes, `SlotGuard` RAII, `sanear` sin pánico y con escape de `|`/`\`, gracia de ticket a 10 s + `--session-lifetime`, ticket en tmp aleatorio `O_EXCL`, kill del grupo sin reciclar PGID (`waitid WNOWAIT`), log 0600, `--port 0` real, `ERROR` en vez de cerrar ante un `EXEC` concurrente |
 
-## `port_tunnel` (extensión genérica)
+## `porttunnel` (extensión genérica)
 
-`port_tunnel` nació como extensión de `rosh_tunnel` y comparte con él el núcleo
+`porttunnel` nació como extensión de `roshtunnel` y comparte con él el núcleo
 `tunnel_core`: handshake Noise `NNpsk0`, token de un solo uso, ticket de sesión
 (sin rotación) que vive en RAM del agent, canal con compresión adaptativa, filtro
 de origen y helpers de proceso. No ejecuta `landlock_rosh` ni acepta `--lrosh-*`.
@@ -45,7 +45,7 @@ de origen y helpers de proceso. No ejecuta `landlock_rosh` ni acepta `--lrosh-*`
   `$XDG_RUNTIME_DIR/port_tunnel/` para el socket del agent; una credencial de un
   programa no autentica contra el otro.
 - **Versión inicial:** 0.1.0 (2026-11-24), sin dependencias nuevas: reutiliza
-  las mismas crates que `rosh_tunnel`.
+  las mismas crates que `roshtunnel`.
 
 ## Decisiones de diseño y por qué
 
@@ -101,8 +101,8 @@ la superficie de licencias se reduce a lo que realmente se usa.
 ```bash
 cd src/tools/tunnel_src/crate
 ./build_static.sh
-# OK -> src/tools/rosh_tunnel
-# OK -> src/tools/port_tunnel
+# OK -> src/tools/roshtunnel
+# OK -> src/tools/porttunnel
 ```
 
 - Target: `x86_64-unknown-linux-musl`
@@ -118,7 +118,7 @@ Prerequisitos: Rust estable, `rustup target add x86_64-unknown-linux-musl`,
 - **Imagen del contenedor:** el binario es un artefacto más de `src/tools/`;
   `Containerfile` lo hornea como payload, igual que `landlock_rosh`.
 - **Host:** `agents_update.sh --install-tools` sólo copia archivos de la raíz de
-  `src/tools/`, así que `rosh_tunnel` no se instala automáticamente. Para el host
+  `src/tools/`, así que `roshtunnel` no se instala automáticamente. Para el host
   se copia a mano o se extiende ese script (fuera del alcance de 0.1.0).
 - **Skill:** `calisto-landlock` documenta cuándo ofrecer el túnel; el modo de
   operación vive en este README.
@@ -130,6 +130,6 @@ Prerequisitos: Rust estable, `rustup target add x86_64-unknown-linux-musl`,
 ## Relación con `landlock_rosh`
 
 Son dos crates independientes: `landlock_rosh` sigue siendo `libc`-only y
-~590 KB; `rosh_tunnel` es el único que arrastra cripto. El único acoplamiento es
+~590 KB; `roshtunnel` es el único que arrastra cripto. El único acoplamiento es
 el contrato de ejecución (argv `-c <comando>`) y la variable
 `LANDLOCK_CLIENT_ID` para la auditoría del otro lado.

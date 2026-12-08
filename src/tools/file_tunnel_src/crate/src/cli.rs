@@ -972,14 +972,14 @@ pub fn print_help() {
 pub fn help_text() -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "file_tunnel {} — transferencia de archivos en dos paneles\n\n",
+        "filetunnel {} — transferencia de archivos en dos paneles\n\n",
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("USO:\n");
-    out.push_str("  file_tunnel [ZONA1] [ZONA2]\n");
-    out.push_str("  file_tunnel serve --stdio | --listen <ip:puerto> | --both ...\n");
-    out.push_str("  file_tunnel probe [--json]\n");
-    out.push_str("  file_tunnel exec -- <comando>\n\n");
+    out.push_str("  filetunnel [ZONA1] [ZONA2]\n");
+    out.push_str("  filetunnel serve --stdio | --listen <ip:puerto> | --both ...\n");
+    out.push_str("  filetunnel probe [--json]\n");
+    out.push_str("  filetunnel exec -- <comando>\n\n");
     out.push_str("  Sin zonas: Zona 1 y Zona 2 = directorio actual.\n\n");
     out.push_str("ZONAS:\n");
     out.push_str("  /ruta/local                      ruta del disco local\n");
@@ -1012,11 +1012,11 @@ pub fn help_text() -> String {
         "  v (en la TUI)            Abre la bóveda: lista, detalle, alta y cambio de maestra\n\n",
     );
     out.push_str("AUTOCOMPLETADO:\n");
-    out.push_str("  file_tunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
-    out.push_str("  file_tunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
-    out.push_str("  file_tunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n");
-    out.push_str("  file_tunnel --completions-install [--rc]  Instala el completado\n");
-    out.push_str("  file_tunnel --completions-check  Diagnóstico: shell, archivos y qué falta\n\n");
+    out.push_str("  filetunnel --completions bash   Imprime el script (bash: eval \"$(…)\")\n");
+    out.push_str("  filetunnel --completions zsh    Imprime el script (zsh: source <(…))\n");
+    out.push_str("  filetunnel --complete-hosts [archivo]  Hosts del config de ssh (uno por línea)\n");
+    out.push_str("  filetunnel --completions-install [--rc]  Instala el completado\n");
+    out.push_str("  filetunnel --completions-check  Diagnóstico: shell, archivos y qué falta\n\n");
     out.push_str("DIAGNÓSTICO:\n");
     out.push_str("  FILE_TUNNEL_DEBUG=1 (o DEBUG=True) escribe una traza en stderr:\n");
     out.push_str("  ssh -G, resolución de cada zona, transporte elegido y por qué falló.\n");

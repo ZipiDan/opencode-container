@@ -26,8 +26,8 @@ reemplaza esos textos: los referencia.
 | ADR de Nygard | Michael Nygard | Solo patrón conceptual (sin texto verbatim) | `src/agents/arquitecto/skills/architecture-decisions/references/adr-nygard.md` | N/A |
 | ddd-crew | ddd-crew | CC BY-SA 4.0 | `src/agents/arquitecto/skills/module-decomposition/references/canvas-modulo.md`, `vocabulario-relaciones.md` | Sí: campos y vocabulario reformulados |
 | Debian | Debian Project y mantenedores de cada paquete | Diversas (GPL, LGPL, Apache, BSD, MIT…) | imagen base del contenedor | No |
-| Cripto de `rosh_tunnel` y `port_tunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/rosh_tunnel` y `src/tools/port_tunnel` | No |
-| UI y utilidades de `file_tunnel` | The Ratatui Developers, crossterm, RustCrypto, rust-lang | MIT / Apache-2.0 | enlazadas estáticamente en `src/tools/file_tunnel` | No |
+| Cripto de `roshtunnel` y `porttunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/roshtunnel` y `src/tools/porttunnel` | No |
+| UI y utilidades de `filetunnel` | The Ratatui Developers, crossterm, RustCrypto, rust-lang | MIT / Apache-2.0 | enlazadas estáticamente en `src/tools/filetunnel` | No |
 
 ## OpenCode
 
@@ -124,9 +124,9 @@ fuente. El fuente de todo lo MPL-2.0 de este proyecto (incluido el binario
 desde el que se construyó la imagen. La ruta exacta de cada pieza está en la
 tabla de arriba.
 
-## Cripto de `rosh_tunnel` y `port_tunnel`
+## Cripto de `roshtunnel` y `porttunnel`
 
-`src/tools/rosh_tunnel` y `src/tools/port_tunnel` son binarios estáticos que
+`src/tools/roshtunnel` y `src/tools/porttunnel` son binarios estáticos que
 enlazan las mismas crates de terceros (núcleo compartido en
 `src/tools/tunnel_src/crate/src/`). No se modifica su código; se declaran acá
 porque los binarios viajan en el repo y en la imagen.
@@ -152,9 +152,9 @@ porque los binarios viajan en el repo y en la imagen.
   se ejecutan al compilar y **no** forman parte del binario.
 - Detalle de versiones y roles en `src/tools/tunnel_src/PROVENANCE.md`.
 
-## UI de `file_tunnel`
+## UI de `filetunnel`
 
-`src/tools/file_tunnel` es un binario estático que enlaza:
+`src/tools/filetunnel` es un binario estático que enlaza:
 
 - **ratatui** y **ratatui-core**, **ratatui-widgets**, **ratatui-crossterm** —
   The Ratatui Developers. **MIT** (texto en `LICENSES/MIT.txt`).
@@ -186,7 +186,7 @@ porque los binarios viajan en el repo y en la imagen.
   (tests).
 - No se modifica ninguna: se enlazan sin cambios.
 
-## Bóveda de credenciales de `file_tunnel`
+## Bóveda de credenciales de `filetunnel`
 
 El mismo binario estático suma, para `--vault`:
 

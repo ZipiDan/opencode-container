@@ -29,7 +29,7 @@ de Python y distribuir un binario estático.
 | 1.8.0 | `--install-ssh` / `--uninstall-ssh`, placeholder en `authorized_keys` |
 | 1.9.0 | `-c`, `--log-only`, `--print-ssh-line`; docs consolidadas; prototipo Python eliminado |
 | 1.10.0 | `--rwdir` / `--rwfile`: excepciones explícitas de escritura de contenido (Landlock y bwrap), validación fail-closed, `rw=` en auditoría, prompt `(rosh+rw)`; seccomp valida `arch`/x32 y cierra `fchmodat2` (452) y `fallocate` destructivo |
-| 1.11.0 | Atribución `client=` en auditoría: `LANDLOCK_CLIENT_ID` (launcher propio, p. ej. `rosh_tunnel`) con validación de hex; el camino SSH queda idéntico |
+| 1.11.0 | Atribución `client=` en auditoría: `LANDLOCK_CLIENT_ID` (launcher propio, p. ej. `roshtunnel`) con validación de hex; el camino SSH queda idéntico |
 
 ## Build
 

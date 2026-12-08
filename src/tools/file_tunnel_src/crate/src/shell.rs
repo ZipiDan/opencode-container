@@ -13,7 +13,7 @@
 //!
 //! - **local**: el shell del usuario en esa carpeta;
 //! - **SSH** (`exec` o enlace): `ssh -t` (H07-01), que pide un PTY al remoto;
-//! - **enlace propio**: un PTY servido por el propio `file_tunnel` (H07-03), que
+//! - **enlace propio**: un PTY servido por el propio `filetunnel` (H07-03), que
 //!   no depende de que el remoto tenga `sshd` en ese modo.
 //!
 //! En los tres casos el ciclo de restauración es el de siempre: `try_restore()`

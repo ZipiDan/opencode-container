@@ -13,7 +13,7 @@
 //! decisiones de cada capa.
 //!
 //! ```text
-//! DEBUG=True file_tunnel origen-read:/srv
+//! DEBUG=True filetunnel origen-read:/srv
 //! ```
 
 use std::sync::OnceLock;
@@ -44,12 +44,12 @@ fn es_verdadero(valor: &str) -> bool {
 
 /// Escribe una línea de traza si está activa.
 ///
-/// El prefijo es fijo para poder filtrar: `2>&1 | grep file_tunnel[debug]`.
+/// El prefijo es fijo para poder filtrar: `2>&1 | grep filetunnel[debug]`.
 #[macro_export]
 macro_rules! traza {
     ($($arg:tt)*) => {
         if $crate::debug::activo() {
-            eprintln!("file_tunnel[debug]: {}", format_args!($($arg)*));
+            eprintln!("filetunnel[debug]: {}", format_args!($($arg)*));
         }
     };
 }

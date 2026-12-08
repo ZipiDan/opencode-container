@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Banco de pruebas de compresión por trama para `rosh_tunnel`.
+//! Banco de pruebas de compresión por trama para `roshtunnel`.
 //!
 //! Responde, con archivos reales:
 //!  1. ¿Cuánto ratio y CPU cuesta cada codec con tramas de 8, 32 y 64 KiB?
 //!  2. ¿El enlace o el compresor es el cuello de botella?
 //!  3. ¿Desde qué tamaño de payload la compresión deja de ganar?
 //!
-//! Uso: `rosh_tunnel_bench <archivo>...` (ver `run.sh` para un corpus típico).
+//! Uso: `roshtunnelbench <archivo>...` (ver `run.sh` para un corpus típico).
 
 mod bench;
 mod codecs;
@@ -29,7 +29,7 @@ const GRANDE: usize = 8 << 20;
 fn main() {
     let rutas: Vec<String> = std::env::args().skip(1).collect();
     if rutas.is_empty() {
-        eprintln!("uso: rosh_tunnel_bench <archivo>...   (o usá run.sh)");
+        eprintln!("uso: roshtunnelbench <archivo>...   (o usá run.sh)");
         std::process::exit(2);
     }
 

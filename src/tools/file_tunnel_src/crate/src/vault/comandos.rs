@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::consola;
+use crate::remote::escalada;
 use zeroize::Zeroize;
 
 use crate::remote::endpoint::EndpointId;
@@ -31,8 +32,13 @@ const INTENTOS: usize = 3;
 /// Qué hacer con la bóveda.
 #[derive(Debug)]
 pub enum Accion {
-    List { archivo: PathBuf, con_claves: bool },
-    Alta { archivo: PathBuf },
+    List {
+        archivo: PathBuf,
+        con_claves: bool,
+    },
+    Alta {
+        archivo: PathBuf,
+    },
     /// `referencia` = id o cualquiera de los identificadores de la entrada.
     Cambio {
         referencia: String,
@@ -50,7 +56,10 @@ pub enum Accion {
     },
     /// Resuelve identificadores (config de ssh + DNS) y unifica las que
     /// colisionan. `seco` = `--dry-run`: muestra el plan y no escribe.
-    Migrar { archivo: PathBuf, seco: bool },
+    Migrar {
+        archivo: PathBuf,
+        seco: bool,
+    },
 }
 
 /// Ejecuta el verbo y devuelve el error ya listo para imprimir.
@@ -65,13 +74,15 @@ pub fn ejecutar(accion: Accion) -> Result<(), VaultError> {
             Ok(())
         }
         Accion::Alta { archivo } => alta_en_boveda(&archivo),
-        Accion::Cambio { referencia, archivo } => cambiar_en_boveda(&archivo, &referencia),
-        Accion::Baja { referencia, archivo } => borrar_de_boveda(&archivo, &referencia),
-        Accion::Merge {
-            uno,
-            otro,
+        Accion::Cambio {
+            referencia,
             archivo,
-        } => unir_en_boveda(&archivo, &uno, &otro),
+        } => cambiar_en_boveda(&archivo, &referencia),
+        Accion::Baja {
+            referencia,
+            archivo,
+        } => borrar_de_boveda(&archivo, &referencia),
+        Accion::Merge { uno, otro, archivo } => unir_en_boveda(&archivo, &uno, &otro),
         Accion::Migrar { archivo, seco } => migrar_en_boveda(&archivo, seco),
     }
 }
@@ -88,7 +99,7 @@ fn abrir_boveda(ruta: &Path) -> Result<Vault, VaultError> {
     let mut ultimo = None;
     for intento in 1..=INTENTOS {
         if intento > 1 {
-            eprintln!("file_tunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS}).");
+            eprintln!("filetunnel: clave incorrecta, probá de nuevo ({intento}/{INTENTOS}).");
         }
         let mut maestra = consola::leer_secreto("Clave maestra: ")?;
         let abierto = Vault::abrir(ruta, &maestra);
@@ -96,7 +107,7 @@ fn abrir_boveda(ruta: &Path) -> Result<Vault, VaultError> {
         match abierto {
             Ok(boveda) => {
                 if let Some(aviso) = boveda.aviso_fs() {
-                    eprintln!("file_tunnel: aviso: {aviso}");
+                    eprintln!("filetunnel: aviso: {aviso}");
                 }
                 return Ok(boveda);
             }
@@ -117,9 +128,9 @@ pub fn crear_boveda(ruta: &Path) -> Result<Vault, VaultError> {
     let creada = Vault::crear(ruta, &maestra);
     maestra.zeroize();
     let boveda = creada?;
-    eprintln!("file_tunnel: bóveda creada en {}", ruta.display());
+    eprintln!("filetunnel: bóveda creada en {}", ruta.display());
     if let Some(aviso) = boveda.aviso_fs() {
-        eprintln!("file_tunnel: aviso: {aviso}");
+        eprintln!("filetunnel: aviso: {aviso}");
     }
     Ok(boveda)
 }
@@ -129,12 +140,12 @@ fn leer_maestra_nueva() -> Result<String, VaultError> {
     for _ in 0..INTENTOS {
         let primera = consola::leer_secreto("Clave maestra nueva (más de 10 caracteres): ")?;
         if primera.chars().count() <= 10 {
-            eprintln!("file_tunnel: la clave maestra necesita más de 10 caracteres.");
+            eprintln!("filetunnel: la clave maestra necesita más de 10 caracteres.");
             continue;
         }
         let segunda = consola::leer_secreto("Repetí la clave maestra: ")?;
         if primera != segunda {
-            eprintln!("file_tunnel: las claves no coinciden.");
+            eprintln!("filetunnel: las claves no coinciden.");
             continue;
         }
         return Ok(primera);
@@ -155,12 +166,12 @@ fn alta_en_boveda(ruta: &Path) -> Result<(), VaultError> {
     boveda.guardar()?;
     match &alta {
         Alta::Nueva(id) => {
-            println!("file_tunnel: entrada {id} guardada en {}", ruta.display());
+            println!("filetunnel: entrada {id} guardada en {}", ruta.display());
         }
         Alta::Unificada { id, absorbidas } => {
             let lista: Vec<String> = absorbidas.iter().map(i32::to_string).collect();
             println!(
-                "file_tunnel: entrada {id} guardada en {} (unificada con {})",
+                "filetunnel: entrada {id} guardada en {} (unificada con {})",
                 ruta.display(),
                 lista.join(", ")
             );
@@ -189,7 +200,7 @@ fn cambiar_en_boveda(ruta: &Path, referencia: &str) -> Result<(), VaultError> {
     }
     boveda.guardar()?;
     println!(
-        "file_tunnel: entrada {id} actualizada en {}",
+        "filetunnel: entrada {id} actualizada en {}",
         ruta.display()
     );
     Ok(())
@@ -200,17 +211,14 @@ fn borrar_de_boveda(ruta: &Path, referencia: &str) -> Result<(), VaultError> {
     let entrada = boveda.resolver(referencia)?.clone();
     mostrar_entrada(&entrada);
     let id = entrada.id;
-    let pregunta = format!(
-        "¿Borrar la entrada {id} «{}»? [s/N]: ",
-        entrada.nombre()
-    );
+    let pregunta = format!("¿Borrar la entrada {id} «{}»? [s/N]: ", entrada.nombre());
     if !consola::confirmar(&pregunta)? {
-        println!("file_tunnel: sin cambios");
+        println!("filetunnel: sin cambios");
         return Ok(());
     }
     boveda.borrar(id)?;
     boveda.guardar()?;
-    println!("file_tunnel: entrada {id} borrada de {}", ruta.display());
+    println!("filetunnel: entrada {id} borrada de {}", ruta.display());
     Ok(())
 }
 
@@ -224,7 +232,7 @@ fn unir_en_boveda(ruta: &Path, uno: &str, otro: &str) -> Result<(), VaultError> 
         .ok_or_else(|| VaultError::Dato("la entrada unificada desapareció".to_string()))?;
     boveda.guardar()?;
     println!(
-        "file_tunnel: entrada {se_va} absorbida por la {sobrevive} en {}",
+        "filetunnel: entrada {se_va} absorbida por la {sobrevive} en {}",
         ruta.display()
     );
     mostrar_entrada(&entrada);
@@ -241,10 +249,7 @@ fn migrar_en_boveda(ruta: &Path, seco: bool) -> Result<(), VaultError> {
     let mut cambios = 0;
     let ids: Vec<i32> = boveda.entradas().iter().map(|entrada| entrada.id).collect();
     for id in ids {
-        let Some(servidores) = boveda
-            .por_id(id)
-            .map(|entrada| entrada.servidores.clone())
-        else {
+        let Some(servidores) = boveda.por_id(id).map(|entrada| entrada.servidores.clone()) else {
             continue;
         };
         let (host, ips) = resolver_identificadores(&servidores);
@@ -259,9 +264,9 @@ fn migrar_en_boveda(ruta: &Path, seco: bool) -> Result<(), VaultError> {
             .por_id(id)
             .map(|entrada| entrada.nombre().to_string())
             .unwrap_or_default();
-        println!("file_tunnel: entrada {id} «{nombre}» resuelta por el config y el DNS");
+        println!("filetunnel: entrada {id} «{nombre}» resuelta por el config y el DNS");
         for valor in descartados {
-            eprintln!("file_tunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó");
+            eprintln!("filetunnel: aviso: «{valor}» ya pertenece a otra entrada; no se agregó");
         }
     }
     // Colisiones: dos entradas que ahora comparten un identificador.
@@ -269,20 +274,20 @@ fn migrar_en_boveda(ruta: &Path, seco: bool) -> Result<(), VaultError> {
         let (sobrevive, se_va) = boveda.unificar(&uno.to_string(), &otro.to_string())?;
         cambios += 1;
         println!(
-            "file_tunnel: entradas {se_va} y {sobrevive} unificadas por «{identificador}» → {sobrevive}"
+            "filetunnel: entradas {se_va} y {sobrevive} unificadas por «{identificador}» → {sobrevive}"
         );
     }
     if cambios == 0 {
-        println!("file_tunnel: nada que migrar");
+        println!("filetunnel: nada que migrar");
         return Ok(());
     }
     if seco {
-        println!("file_tunnel: --dry-run: no se escribió nada");
+        println!("filetunnel: --dry-run: no se escribió nada");
         return Ok(());
     }
     boveda.guardar()?;
     println!(
-        "file_tunnel: bóveda migrada ({} cambio(s)) en {}",
+        "filetunnel: bóveda migrada ({} cambio(s)) en {}",
         cambios,
         ruta.display()
     );
@@ -366,7 +371,7 @@ fn mostrar_entrada(entrada: &Entrada) {
 fn listar_boveda(boveda: &Vault, con_claves: bool) {
     if boveda.entradas().is_empty() {
         println!(
-            "file_tunnel: la bóveda {} está vacía",
+            "filetunnel: la bóveda {} está vacía",
             boveda.ruta().display()
         );
         return;
@@ -403,7 +408,7 @@ fn listar_boveda(boveda: &Vault, con_claves: bool) {
     }
     if con_claves {
         eprintln!(
-            "file_tunnel: aviso: las claves quedaron en la salida estándar (scrollback, pipes)."
+            "filetunnel: aviso: las claves quedaron en la salida estándar (scrollback, pipes)."
         );
     }
 }
@@ -468,19 +473,19 @@ fn preguntar_servidores(actual: Option<&Entrada>) -> Result<Vec<String>, VaultEr
             if let Some(valor) = &sugerido {
                 return Ok(separar_identificadores(valor));
             }
-            eprintln!("file_tunnel: el servidor no puede quedar vacío.");
+            eprintln!("filetunnel: el servidor no puede quedar vacío.");
             continue;
         }
         let servidores = separar_identificadores(texto);
         if servidores.iter().any(|servidor| servidor.is_empty()) {
-            eprintln!("file_tunnel: hay una coma de más en la lista.");
+            eprintln!("filetunnel: hay una coma de más en la lista.");
             continue;
         }
         if servidores
             .iter()
             .any(|servidor| servidor.chars().any(char::is_whitespace))
         {
-            eprintln!("file_tunnel: sin espacios: es un nombre, una IPv4 o una IPv6.");
+            eprintln!("filetunnel: sin espacios: es un nombre, una IPv4 o una IPv6.");
             continue;
         }
         return Ok(servidores);
@@ -521,7 +526,7 @@ fn preguntar_credenciales(actual: Option<&Entrada>) -> Result<Vec<Credencial>, V
             let antes = credenciales.len();
             credenciales.retain(|credencial| credencial.usuario != nombre);
             if credenciales.len() == antes {
-                eprintln!("file_tunnel: «{nombre}» no está en la lista.");
+                eprintln!("filetunnel: «{nombre}» no está en la lista.");
             }
             continue;
         }
@@ -529,12 +534,12 @@ fn preguntar_credenciales(actual: Option<&Entrada>) -> Result<Vec<Credencial>, V
             .iter()
             .any(|credencial| credencial.usuario == usuario)
         {
-            eprintln!("file_tunnel: «{usuario}» ya está en la lista.");
+            eprintln!("filetunnel: «{usuario}» ya está en la lista.");
             continue;
         }
         let mut clave = consola::leer_secreto("Clave: ")?;
         if clave.is_empty() {
-            eprintln!("file_tunnel: la clave no puede quedar vacía.");
+            eprintln!("filetunnel: la clave no puede quedar vacía.");
             continue;
         }
         credenciales.push(Credencial::nueva(usuario, std::mem::take(&mut clave)));
@@ -553,20 +558,14 @@ fn preguntar_root(actual: Option<&Entrada>) -> Result<Option<Root>, VaultError> 
         None if actual.is_some() => ("-".to_string(), "Enter = ninguno"),
         None => ("sudo".to_string(), "Enter = sudo"),
     };
-    let texto = consola::leer_linea(&format!(
-        "Comando para root [{sugerido}] ({ayuda}, «-» = ninguno): "
-    ))?;
-    let texto = texto.trim();
-    let comando = if texto == "-" {
-        None
-    } else if texto.is_empty() {
-        if sugerido == "-" {
-            None
-        } else {
-            Some(sugerido)
+    let comando = loop {
+        let texto = consola::leer_linea(&format!(
+            "Comando para root [{sugerido}] ({ayuda}, «-» = ninguno): "
+        ))?;
+        match comando_root(texto.trim(), &sugerido) {
+            Ok(comando) => break comando,
+            Err(motivo) => eprintln!("filetunnel: {motivo}"),
         }
-    } else {
-        Some(texto.to_string())
     };
     let clave = match &comando {
         None => None,
@@ -575,6 +574,26 @@ fn preguntar_root(actual: Option<&Entrada>) -> Result<Option<Root>, VaultError> 
         Some(_) => preguntar_clave_root(actual)?,
     };
     Ok(comando.map(|comando| Root { comando, clave }))
+}
+
+/// Interpreta lo tecleado en el alta/edición de una entrada.
+///
+/// `-` es «sin root», vacío es «el sugerido» y cualquier otra cosa es el comando
+/// tal cual, **validado con [`escalada::transparencia`]**: `sudo -i`, `sudo -s`,
+/// `sudo su`, `su` y `bash` re-ejecutan el comando y se comen las comillas del
+/// guion que lanza el servidor, así que la bóveda no los acepta.
+fn comando_root(texto: &str, sugerido: &str) -> Result<Option<String>, String> {
+    let comando = if texto == "-" {
+        None
+    } else if texto.is_empty() {
+        (sugerido != "-").then(|| sugerido.to_string())
+    } else {
+        Some(texto.to_string())
+    };
+    if let Some(comando) = &comando {
+        escalada::transparencia(comando)?;
+    }
+    Ok(comando)
 }
 
 fn preguntar_clave_root(actual: Option<&Entrada>) -> Result<Option<String>, VaultError> {
@@ -616,4 +635,25 @@ fn preguntar_descripcion(actual: Option<&Entrada>) -> Result<Option<String>, Vau
         )));
     }
     Ok(Some(texto.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_comando_de_root_de_la_boveda_se_valida_como_el_del_arranque() {
+        // Vacío = el sugerido; `-` = sin root; una palabra = tal cual.
+        assert_eq!(comando_root("", "sudo"), Ok(Some("sudo".to_string())));
+        assert_eq!(comando_root("-", "sudo"), Ok(None));
+        assert_eq!(comando_root("", "-"), Ok(None));
+        assert_eq!(comando_root("doas", "sudo"), Ok(Some("doas".to_string())));
+        // Los que re-ejecutan el comando no entran en la bóveda.
+        for malo in ["sudo -i", "sudo -s", "sudo su", "sudo bash", "sudo sh -c"] {
+            assert!(
+                comando_root(malo, "sudo").is_err(),
+                "«{malo}» debería rechazarse"
+            );
+        }
+    }
 }

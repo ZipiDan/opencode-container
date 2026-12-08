@@ -130,9 +130,16 @@ fn f2_sin_destino_deja_el_aviso_y_no_conecta() {
 #[test]
 fn la_clave_nunca_se_dibuja() {
     let (_dir, mut app) = setup();
+    let clave = "clave-secreta-42";
     press_ctrl(&mut app, 'r');
-    app.vista_conexion.as_mut().unwrap().clave = Editor::con("clave-secreta-42");
+    app.vista_conexion.as_mut().unwrap().clave = Editor::con(clave);
     let pantalla = render(&mut app);
-    assert!(!pantalla.contains("clave-secreta-42"), "{pantalla}");
-    assert!(pantalla.contains("********"), "{pantalla}");
+    assert!(!pantalla.contains(clave), "{pantalla}");
+    // Un `*` por carácter, no una máscara fija.
+    let marcas = clave.chars().count();
+    assert!(pantalla.contains(&"*".repeat(marcas)), "{pantalla}");
+    assert!(
+        !pantalla.contains(&"*".repeat(marcas + 1)),
+        "no se inventan marcas: {pantalla}"
+    );
 }

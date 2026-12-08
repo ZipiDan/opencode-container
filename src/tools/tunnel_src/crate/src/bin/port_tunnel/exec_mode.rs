@@ -284,7 +284,7 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-/// Lector de stdout/stderr, desprendido como en rosh_tunnel: termina cuando el
+/// Lector de stdout/stderr, desprendido como en roshtunnel: termina cuando el
 /// pipe se cierra (el padre mata el grupo al terminar).
 fn pump<R: Read + Send + 'static>(
     reader: Option<R>,

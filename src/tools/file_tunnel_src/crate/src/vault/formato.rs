@@ -112,7 +112,7 @@ pub fn inspeccionar(sobre: &[u8]) -> Result<Cabecera, VaultError> {
     }
     if &sobre[..4] != MAGIC {
         return Err(VaultError::Formato(
-            "no parece una bóveda de file_tunnel (falta la firma FTV1)".to_string(),
+            "no parece una bóveda de filetunnel (falta la firma FTV1)".to_string(),
         ));
     }
     let version = sobre[4];

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Agent local de `port_tunnel` (modo exec).
+//! Agent local de `porttunnel` (modo exec).
 //!
 //! El plumbing (socket, permisos, saludo, credencial en RAM y relay de tramas)
-//! vive en `tunnel_core::agent` porque `rosh_tunnel` hace exactamente lo mismo.
+//! vive en `tunnel_core::agent` porque `roshtunnel` hace exactamente lo mismo.
 //! Acá queda lo propio del programa: negociar el modo `exec` y el registro.
 //!
 //! **Por qué existe**: cada comando es un proceso nuevo y, sin archivo, no habría
@@ -47,21 +47,21 @@ pub fn run(cfg: AgentConfig) -> i32 {
     let addr = match tunnel_core::net::resolve_endpoint(&cfg.endpoint, DEFAULT_PORT) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
     let ruta = match nucleo::ruta_socket(&DOMAIN, &cfg.endpoint, cfg.socket.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
     let (listener, _guardia) = match nucleo::escuchar(&ruta) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[port_tunnel] FATAL: {e}");
+            eprintln!("[porttunnel] FATAL: {e}");
             return 2;
         }
     };
@@ -80,7 +80,7 @@ pub fn run(cfg: AgentConfig) -> i32 {
             id
         }
         Err(e) => {
-            eprintln!("[port_tunnel] FATAL: {e}");
+            eprintln!("[porttunnel] FATAL: {e}");
             return 2;
         }
     };
@@ -189,7 +189,7 @@ fn escribir_error_canal(canal: &mut nucleo::LocalCanal, msg: String) -> Result<(
 
 fn imprimir_banner(cfg: &AgentConfig, ruta: &std::path::Path, addr: &SocketAddr) {
     println!();
-    println!("port_tunnel {} — agent (modo exec)", crate::VERSION);
+    println!("porttunnel {} — agent (modo exec)", crate::VERSION);
     println!("  server:    {addr}  (endpoint {})", cfg.endpoint);
     println!("  socket:    {}", ruta.display());
     println!("  credencial: en RAM, nunca a disco");
@@ -201,7 +201,7 @@ fn imprimir_banner(cfg: &AgentConfig, ruta: &std::path::Path, addr: &SocketAddr)
         ruta.display()
     );
     println!(
-        "  port_tunnel --client --endpoint {} --data \"texto\"",
+        "  porttunnel --client --endpoint {} --data \"texto\"",
         cfg.endpoint
     );
     println!();

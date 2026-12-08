@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_file_tunnel");
+const BIN: &str = env!("CARGO_BIN_EXE_filetunnel");
 
 fn correr(args: &[&str], home: &Path) -> std::process::Output {
     Command::new(BIN)
@@ -32,7 +32,7 @@ fn el_script_de_bash_se_imprime_y_termina_con_complete() {
     let salida = correr(&["--completions", "bash"], dir.path());
     assert_eq!(salida.status.code(), Some(0));
     let texto = String::from_utf8(salida.stdout).unwrap();
-    assert!(texto.contains("complete -F _file_tunnel file_tunnel"), "{texto}");
+    assert!(texto.contains("complete -F _filetunnel filetunnel"), "{texto}");
     assert!(texto.contains("--complete-hosts"), "{texto}");
     assert!(texto.contains("--vault"), "{texto}");
 }
@@ -43,7 +43,7 @@ fn el_script_de_zsh_se_imprime_con_compdef() {
     let salida = correr(&["--completions", "zsh"], dir.path());
     assert_eq!(salida.status.code(), Some(0));
     let texto = String::from_utf8(salida.stdout).unwrap();
-    assert!(texto.starts_with("#compdef file_tunnel"), "{texto}");
+    assert!(texto.starts_with("#compdef filetunnel"), "{texto}");
     assert!(texto.contains("_files"), "{texto}");
 }
 
@@ -107,12 +107,12 @@ fn el_verbo_de_instalacion_escribe_los_dos_archivos_y_es_idempotente() {
     let informe = String::from_utf8(salida.stdout).unwrap();
     assert!(informe.contains("[ok]"), "{informe}");
 
-    let datos = home.path().join(".local/share/bash-completion/completions/file_tunnel");
-    let zsh = home.path().join(".zfunc/_file_tunnel");
+    let datos = home.path().join(".local/share/bash-completion/completions/filetunnel");
+    let zsh = home.path().join(".zfunc/_filetunnel");
     let bash_texto = std::fs::read_to_string(&datos).expect("falta el de bash");
-    assert!(bash_texto.contains("complete -F _file_tunnel"), "{bash_texto}");
+    assert!(bash_texto.contains("complete -F _filetunnel"), "{bash_texto}");
     let zsh_texto = std::fs::read_to_string(&zsh).expect("falta el de zsh");
-    assert!(zsh_texto.starts_with("#compdef file_tunnel"), "{zsh_texto}");
+    assert!(zsh_texto.starts_with("#compdef filetunnel"), "{zsh_texto}");
 
     // Segunda corrida: mismos archivos, sin romper nada.
     let otra = correr(&["--completions-install"], home.path());
@@ -129,16 +129,16 @@ fn con_rc_agrega_el_bloque_una_sola_vez() {
     let salida = correr(&["--completions-install", "--rc"], home.path());
     assert_eq!(salida.status.code(), Some(0));
     let texto = std::fs::read_to_string(&rc).unwrap();
-    assert!(texto.contains("file_tunnel completions"), "{texto}");
+    assert!(texto.contains("filetunnel completions"), "{texto}");
     assert!(texto.contains(".zfunc"), "{texto}");
-    assert!(texto.contains("compdef _file_tunnel file_tunnel"), "{texto}");
-    assert_eq!(texto.matches("file_tunnel completions").count(), 1, "{texto}");
+    assert!(texto.contains("compdef _filetunnel filetunnel"), "{texto}");
+    assert_eq!(texto.matches("filetunnel completions").count(), 1, "{texto}");
 
     // Otra corrida no duplica el bloque.
     let otra = correr(&["--completions-install", "--rc"], home.path());
     assert_eq!(otra.status.code(), Some(0));
     let texto = std::fs::read_to_string(&rc).unwrap();
-    assert_eq!(texto.matches("file_tunnel completions").count(), 1, "{texto}");
+    assert_eq!(texto.matches("filetunnel completions").count(), 1, "{texto}");
     assert!(String::from_utf8(otra.stdout).unwrap().contains("[skip]"));
 }
 
@@ -149,8 +149,8 @@ fn el_chequeo_avisa_cuando_el_script_instalado_quedo_viejo() {
     let datos = home.path().join(".local/share/bash-completion");
     std::fs::create_dir_all(datos.join("completions")).unwrap();
     std::fs::write(
-        datos.join("completions/file_tunnel"),
-        "# file_tunnel 0.9.0 — autocompletado para bash\ncomplete -F _x file_tunnel\n",
+        datos.join("completions/filetunnel"),
+        "# filetunnel 0.9.0 — autocompletado para bash\ncomplete -F _x filetunnel\n",
     )
     .unwrap();
     let salida = correr(&["--completions-check"], home.path());
@@ -176,12 +176,12 @@ fn complete_hosts_no_admite_mas_de_un_archivo() {
     assert_eq!(salida.status.code(), Some(2));
 }
 
-/// Corre el script de bash generado con un `file_tunnel` falso en el `PATH` y
+/// Corre el script de bash generado con un `filetunnel` falso en el `PATH` y
 /// devuelve las sugerencias para `palabra`.
-/// PATH con el `file_tunnel` falso (que responde `--complete-hosts`) delante.
+/// PATH con el `filetunnel` falso (que responde `--complete-hosts`) delante.
 fn camino_de(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
-    let falso = dir.join("file_tunnel");
+    let falso = dir.join("filetunnel");
     std::fs::write(
         &falso,
         "#!/bin/sh\n[ \"$1\" = --complete-hosts ] && printf 'web-prod-hardenizado\\nwekan\\n'\nexit 0\n",
@@ -201,11 +201,11 @@ fn sugerencias_de_bash(dir: &Path, palabra: &str, script: &Path) -> Vec<String> 
     // palabra entera: bash la parte en cada `:` de COMP_WORDBREAKS.
     let codigo = format!(
         r#"source "{script}"
-COMP_LINE='file_tunnel {palabra}'
+COMP_LINE='filetunnel {palabra}'
 COMP_POINT=${{#COMP_LINE}}
-COMP_WORDS=(file_tunnel {palabra})
+COMP_WORDS=(filetunnel {palabra})
 COMP_CWORD=1
-_file_tunnel
+_filetunnel
 printf '%s\n' "${{COMPREPLY[@]}}""#,
         script = script.display()
     );
@@ -268,11 +268,11 @@ fn el_script_de_bash_completa_alias_sueltos_y_con_esquema() {
     // `//we` y el script la rearma de la línea.
     let partida = format!(
         r#"source "{script}"
-COMP_LINE='file_tunnel ssh://we'
+COMP_LINE='filetunnel ssh://we'
 COMP_POINT=${{#COMP_LINE}}
-COMP_WORDS=(file_tunnel ssh : / /we)
+COMP_WORDS=(filetunnel ssh : / /we)
 COMP_CWORD=4
-_file_tunnel
+_filetunnel
 printf '%s\n' "${{COMPREPLY[@]}}""#,
         script = script.display()
     );

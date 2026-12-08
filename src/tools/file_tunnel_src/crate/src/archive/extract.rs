@@ -121,7 +121,7 @@ pub fn spawn_extract(job: ExtractJob) -> ExtractHandle {
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-extract".to_string())
+        .name("filetunnel-extract".to_string())
         .spawn(move || run(job, tx, worker_cancel))
         .expect("no se pudo crear el hilo de descompresión");
 

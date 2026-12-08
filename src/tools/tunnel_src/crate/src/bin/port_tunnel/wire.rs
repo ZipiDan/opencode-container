@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Tramas de `port_tunnel`. Igual que en `rosh_tunnel`, viajan como payload de
+//! Tramas de `porttunnel`. Igual que en `roshtunnel`, viajan como payload de
 //! un mensaje Noise en modo transporte: 1 byte de tipo y el payload.
 //!
 //! Dos familias conviven en el mismo canal, separadas por modo negociado:

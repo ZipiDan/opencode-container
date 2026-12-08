@@ -181,22 +181,22 @@ COPY --chmod=755 tools/landlock_rosh /usr/local/bin/landlock_rosh
 # El smoke test queda como RUN propio: es una verificación, no un chmod.
 RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/landlock_rosh --version; fi
 
-# rosh_tunnel: canal autenticado que ejecuta comandos bajo landlock_rosh.
+# roshtunnel: canal autenticado que ejecuta comandos bajo landlock_rosh.
 # Igual que landlock_rosh: binario estático x86_64 que vive en la imagen como
 # payload (y para usarlo desde el contenedor); necesita landlock_rosh al lado.
-COPY --chmod=755 tools/rosh_tunnel /usr/local/bin/rosh_tunnel
-RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/rosh_tunnel --version; fi
+COPY --chmod=755 tools/roshtunnel /usr/local/bin/roshtunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/roshtunnel --version; fi
 
-# port_tunnel: bypass TCP simétrico o ejecución por paquete, mismo canal
-# autenticado y misma cripto que rosh_tunnel (núcleo compartido). También es un
+# porttunnel: bypass TCP simétrico o ejecución por paquete, mismo canal
+# autenticado y misma cripto que roshtunnel (núcleo compartido). También es un
 # binario estático x86_64 que vive en la imagen como payload.
-COPY --chmod=755 tools/port_tunnel /usr/local/bin/port_tunnel
-RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/port_tunnel --version; fi
+COPY --chmod=755 tools/porttunnel /usr/local/bin/porttunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/porttunnel --version; fi
 
-# file_tunnel: gestor de transferencia de archivos en dos paneles (modo TUI).
+# filetunnel: gestor de transferencia de archivos en dos paneles (modo TUI).
 # Binario estático x86_64; la etapa cliente-servidor reutilizará tunnel_core.
-COPY --chmod=755 tools/file_tunnel /usr/local/bin/file_tunnel
-RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/file_tunnel --version; fi
+COPY --chmod=755 tools/filetunnel /usr/local/bin/filetunnel
+RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/filetunnel --version; fi
 
 # Copiar y preparar el entrypoint que decide entre modo web y TUI
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint.sh

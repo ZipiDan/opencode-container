@@ -84,7 +84,7 @@ fn zstd_dec(d: &[u8]) -> Vec<u8> {
 /// proceso que corre como root.
 fn ruzstd_dec(d: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    ruzstd::StreamingDecoder::new(d)
+    ruzstd::decoding::StreamingDecoder::new(d)
         .unwrap()
         .read_to_end(&mut out)
         .unwrap();

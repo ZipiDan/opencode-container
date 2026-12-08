@@ -249,6 +249,10 @@ pub fn escalar_con_clave(
     comando: &str,
     clave: &Secreto,
 ) -> Result<Intento, String> {
+    // El prefijo tiene que dejar pasar el comando tal cual: un `sudo -i`
+    // guardado en la bóveda (o escrito a mano) no sirve y hay que decirlo antes
+    // de intentar nada.
+    transparencia(comando)?;
     // `sudo -n` no pide nada: el servidor ya está configurado para eso.
     if no_pide_clave(comando) {
         return Ok(Intento::Listo(sin_password(ssh, id, opts, comando)?));
@@ -309,7 +313,7 @@ pub fn archivo_secreto(id: &EndpointId, pid: u32) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = DefaultHasher::new();
     id.to_string().hash(&mut hash);
-    format!(".file_tunnel-pass-{pid}-{:016x}", hash.finish())
+    format!(".filetunnel-pass-{pid}-{:016x}", hash.finish())
 }
 
 /// Directorio temporal del remoto, preferentemente tmpfs.
@@ -475,6 +479,17 @@ mod tests {
     }
 
     #[test]
+    fn escalar_con_clave_rechaza_un_prefijo_que_se_come_las_comillas() {
+        // Sin red: la validación va antes de cualquier `ssh`.
+        let runner = SshRunner::new();
+        let id = EndpointId::parse("h.invalid").unwrap();
+        let opts = SshOptions::from_endpoint(&id);
+        let error = escalar_con_clave(&runner, &id, &opts, "sudo -i", &Secreto::nuevo("k"))
+            .expect_err("«sudo -i» no sirve de prefijo");
+        assert!(error.contains("sudo -i"), "{error}");
+    }
+
+    #[test]
     fn con_no_deploy_el_comando_con_clave_se_rechaza_antes_de_intentar() {
         // `sudo -n` no necesita el askpass remoto: sirve igual.
         assert_eq!(falta_binario("sudo -n", true), None);
@@ -570,7 +585,7 @@ mod tests {
         let dos = EndpointId::parse("yo@h:2222").unwrap();
         assert_ne!(archivo_secreto(&uno, 10), archivo_secreto(&dos, 10));
         assert_ne!(archivo_secreto(&uno, 10), archivo_secreto(&uno, 11));
-        assert!(archivo_secreto(&uno, 10).starts_with(".file_tunnel-pass-10-"));
+        assert!(archivo_secreto(&uno, 10).starts_with(".filetunnel-pass-10-"));
         assert!(!archivo_secreto(&uno, 10).contains('/'));
     }
 }

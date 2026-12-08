@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Tramas del protocolo de `rosh_tunnel`. Viajan como payload de un mensaje
+//! Tramas del protocolo de `roshtunnel`. Viajan como payload de un mensaje
 //! Noise en modo transporte, así que el formato es mínimo: 1 byte de tipo y el
 //! payload.
 //!

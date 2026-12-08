@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Modo server de `port_tunnel`: escucha, autentica (token/ticket) y dispatcha
+//! Modo server de `porttunnel`: escucha, autentica (token/ticket) y dispatcha
 //! al relay de puertos o al ejecutor de `--exec`.
 //!
 //! No hay jaula ni binario externo obligatorio: en modo puerto sólo se reenvía
@@ -89,7 +89,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
 
     if cfg.env_all {
         eprintln!(
-            "[port_tunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
+            "[porttunnel] AVISO: --env-all hereda TODO el entorno del server al comando \
              (credenciales y ssh-agent incluidos)."
         );
     }
@@ -107,7 +107,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
                         Some(l)
                     }
                     Err(e) => {
-                        eprintln!("[port_tunnel] FATAL: {e}");
+                        eprintln!("[porttunnel] FATAL: {e}");
                         return 2;
                     }
                 },
@@ -120,7 +120,7 @@ pub fn run(cfg: ServerConfig) -> i32 {
                         Some(a)
                     }
                     Err(e) => {
-                        eprintln!("[port_tunnel] FATAL: {e}");
+                        eprintln!("[porttunnel] FATAL: {e}");
                         return 2;
                     }
                 },
@@ -149,25 +149,25 @@ pub fn run(cfg: ServerConfig) -> i32 {
     let resolved = match bindaddr::resolve_listen_addr(&cfg.origin, cfg.port) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[port_tunnel] FATAL: {e}");
+            eprintln!("[porttunnel] FATAL: {e}");
             return 2;
         }
     };
     if let Some(w) = &resolved.warning {
-        eprintln!("[port_tunnel] aviso: {w}");
+        eprintln!("[porttunnel] aviso: {w}");
     }
     let listener = match TcpListener::bind(resolved.listen) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
-                "[port_tunnel] FATAL: no pude escuchar en {}: {e}",
+                "[porttunnel] FATAL: no pude escuchar en {}: {e}",
                 resolved.listen
             );
             return 2;
         }
     };
     if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("[port_tunnel] FATAL: {e}");
+        eprintln!("[porttunnel] FATAL: {e}");
         return 2;
     }
     let listen = listener.local_addr().unwrap_or(resolved.listen);
@@ -175,14 +175,14 @@ pub fn run(cfg: ServerConfig) -> i32 {
     let token = match codec::random_32() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("[port_tunnel] FATAL: {e}");
+            eprintln!("[porttunnel] FATAL: {e}");
             return 2;
         }
     };
     let token_texto = codec::token_display(&token);
     if let Some(path) = &cfg.token_out {
         if let Err(e) = proc::write_secret_file(path, &token_texto) {
-            eprintln!("[port_tunnel] FATAL: {e}");
+            eprintln!("[porttunnel] FATAL: {e}");
             return 2;
         }
     }
@@ -440,7 +440,7 @@ fn negociar_modo(chan: &mut Channel<Frame>, esperado: Mode) -> Result<(), String
 
 fn imprimir_banner(listen: &SocketAddr, cfg: &ServerConfig, token: &str) {
     println!();
-    println!("port_tunnel {} — modo {}", crate::VERSION, cfg.mode.name());
+    println!("porttunnel {} — modo {}", crate::VERSION, cfg.mode.name());
     println!(
         "escuchando en {listen}   origen permitido: {}   max={}",
         origin_display(cfg),
@@ -479,10 +479,10 @@ fn imprimir_banner(listen: &SocketAddr, cfg: &ServerConfig, token: &str) {
     println!("en el otro extremo:");
     match cfg.mode {
         Mode::Port => println!(
-            "  port_tunnel --client --endpoint {listen} --token-file <archivo> --listen <ip:puerto>"
+            "  porttunnel --client --endpoint {listen} --token-file <archivo> --listen <ip:puerto>"
         ),
         Mode::Exec => println!(
-            "  port_tunnel --client --endpoint {listen} --token-file <archivo> --data \"texto\""
+            "  porttunnel --client --endpoint {listen} --token-file <archivo> --data \"texto\""
         ),
     }
     println!("Ctrl+C para cortar.");

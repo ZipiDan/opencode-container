@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Agent local de `rosh_tunnel`.
+//! Agent local de `roshtunnel`.
 //!
-//! `rosh_tunnel` es un caso particular de "ejecutar un comando por pedido": cada
+//! `roshtunnel` es un caso particular de "ejecutar un comando por pedido": cada
 //! invocación del cliente es un proceso nuevo y, sin archivo de ticket, no habría
 //! dónde guardar la credencial. El agent la mantiene en RAM (un `.ticket` robado
 //! no sirve) y reenvía cada pedido local al server por su propia conexión.
 //!
 //! El plumbing (socket, permisos, saludo, credencial y relay) vive en
-//! `tunnel_core::agent` porque `port_tunnel` hace lo mismo. Acá sólo queda el
-//! registro y el banner: `rosh_tunnel` no negocia modo (el server espera `EXEC`).
+//! `tunnel_core::agent` porque `porttunnel` hace lo mismo. Acá sólo queda el
+//! registro y el banner: `roshtunnel` no negocia modo (el server espera `EXEC`).
 
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
@@ -49,21 +49,21 @@ pub fn run(cfg: AgentConfig) -> i32 {
     let addr = match tunnel_core::net::resolve_endpoint(&cfg.endpoint, DEFAULT_PORT) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             return 2;
         }
     };
     let ruta = match nucleo::ruta_socket(&ROSH, &cfg.endpoint, cfg.socket.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[rosh_tunnel] {e}");
+            eprintln!("[roshtunnel] {e}");
             return 2;
         }
     };
     let (listener, _guardia) = match nucleo::escuchar(&ruta) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     };
@@ -82,7 +82,7 @@ pub fn run(cfg: AgentConfig) -> i32 {
             id
         }
         Err(e) => {
-            eprintln!("[rosh_tunnel] FATAL: {e}");
+            eprintln!("[roshtunnel] FATAL: {e}");
             return 2;
         }
     };
@@ -167,7 +167,7 @@ fn atender_tramas(estado: &Estado, canal: &mut nucleo::LocalCanal) -> Result<(),
 
 fn imprimir_banner(cfg: &AgentConfig, ruta: &std::path::Path, addr: &SocketAddr) {
     println!();
-    println!("rosh_tunnel {} — agent", crate::VERSION);
+    println!("roshtunnel {} — agent", crate::VERSION);
     println!("  server:    {addr}  (endpoint {})", cfg.endpoint);
     println!("  socket:    {}", ruta.display());
     println!("  credencial: en RAM, nunca a disco");
@@ -179,7 +179,7 @@ fn imprimir_banner(cfg: &AgentConfig, ruta: &std::path::Path, addr: &SocketAddr)
         ruta.display()
     );
     println!(
-        "  rosh_tunnel --client --endpoint {} -- \"comando\"",
+        "  roshtunnel --client --endpoint {} -- \"comando\"",
         cfg.endpoint
     );
     println!();

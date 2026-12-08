@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 # SPDX-License-Identifier: MPL-2.0
 #
-# E2E de port_tunnel: modo puerto (bypass simétrico, mux, half-close, binario
+# E2E de porttunnel: modo puerto (bypass simétrico, mux, half-close, binario
 # grande) y modo exec (argv literal, salida, exit, límites, entorno).
 # No usa red externa: todo en loopback.
 
@@ -11,7 +11,7 @@ set -uo pipefail
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$AQUI/.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-/tmp/opencode/pt-target}"
-OBJETIVO="$TARGET/debug/port_tunnel"
+OBJETIVO="$TARGET/debug/porttunnel"
 
 fallos=0
 ok() { printf '  ok   %s\n' "$1"; }
@@ -26,7 +26,7 @@ comprobar() {
 }
 
 echo "== build =="
-( cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build -q --bin port_tunnel ) || {
+( cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build -q --bin porttunnel ) || {
     echo "no compila"
     exit 1
 }

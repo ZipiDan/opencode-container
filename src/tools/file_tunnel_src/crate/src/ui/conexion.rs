@@ -4,8 +4,8 @@
 //! Dibujo del formulario de conexión (`Ctrl-R`): pantalla completa, sin I/O.
 //!
 //! Sólo muestra [`crate::alta_conexion::FormConexion`]. La clave se dibuja con
-//! [`MASCARA`] siempre: ni `--dump-ui` ni un volcado de pantalla pueden
-//! filtrarla.
+//! un `*` por carácter (nunca su contenido): ni `--dump-ui` ni un volcado de
+//! pantalla pueden filtrarla, y el largo se ve.
 //!
 //! Estructura: línea de contexto (qué panel y qué tiene hoy), campos, lista de
 //! sugerencias debajo del destino, vista previa de la URI que va a abrir y el
@@ -19,9 +19,8 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::alta_conexion::{Campo, FormConexion};
-use crate::format::{sanitize, truncate_middle};
+use crate::format::{mascara_de, sanitize, truncate_middle};
 use crate::ui::{zone_block, zone_title};
-use crate::vault::MASCARA;
 
 const ETIQUETA: Style = Style::new().fg(Color::DarkGray);
 const ACTIVO: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -74,7 +73,7 @@ pub fn render(frame: &mut Frame, area: Rect, vista: &mut FormConexion) {
     ]));
     lineas.push(Line::from(""));
     for campo in vista.orden() {
-        lineas.push(linea_de_campo(vista, campo));
+        lineas.push(linea_de_campo(vista, campo, inner.width as usize));
         // La lista cuelga justo debajo del destino.
         if campo == Campo::Destino && vista.lista_visible && filas > 0 {
             lineas.extend(lista_de_sugerencias(vista, filas, inner.width as usize));
@@ -96,7 +95,7 @@ pub fn render(frame: &mut Frame, area: Rect, vista: &mut FormConexion) {
 
 /// Fila de un campo: etiqueta, valor (con la barra de inserción si tiene foco)
 /// y, para root, la ayuda de la opción elegida.
-fn linea_de_campo(vista: &FormConexion, campo: Campo) -> Line<'static> {
+fn linea_de_campo(vista: &FormConexion, campo: Campo, ancho: usize) -> Line<'static> {
     let activo = vista.campo == campo;
     let mut spans = Vec::new();
     let etiqueta = format!("{:<ANCHO_ETIQUETA$}", campo.etiqueta());
@@ -130,9 +129,12 @@ fn linea_de_campo(vista: &FormConexion, campo: Campo) -> Line<'static> {
         Campo::Root => unreachable!("root se dibuja arriba"),
     };
     if campo.es_secreto() {
-        // Nunca el contenido: sólo si hay algo.
-        let marcas = if editor.texto.is_empty() { "" } else { MASCARA };
-        spans.push(Span::styled(marcas.to_string(), Style::default()));
+        // Nunca el contenido: un `*` por carácter (recortado al ancho).
+        let disponible = ancho.saturating_sub(ANCHO_ETIQUETA + 1);
+        spans.push(Span::styled(
+            mascara_de(&editor.texto, disponible),
+            Style::default(),
+        ));
     } else {
         let (antes, despues) = editor.partes();
         spans.push(Span::raw(antes.to_string()));

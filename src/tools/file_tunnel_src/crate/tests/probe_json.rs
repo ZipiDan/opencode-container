@@ -8,7 +8,7 @@
 
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_file_tunnel");
+const BIN: &str = env!("CARGO_BIN_EXE_filetunnel");
 
 #[test]
 fn probe_json_es_parseable_por_el_cliente() {

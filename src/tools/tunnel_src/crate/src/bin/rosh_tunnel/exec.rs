@@ -6,7 +6,7 @@
 //! aplica la jaula, con el comando como `-c`.
 //!
 //! Los helpers de proceso (entorno, espera, kill de grupo, exit code) viven en
-//! `tunnel_core::proc` y se comparten con `port_tunnel`.
+//! `tunnel_core::proc` y se comparten con `porttunnel`.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};

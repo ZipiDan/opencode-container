@@ -31,7 +31,7 @@ exec /bin/sh -c "$ultimo""#;
 
 /// El binario de este crate (`serve --stdio`).
 fn binario() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_file_tunnel"))
+    PathBuf::from(env!("CARGO_BIN_EXE_filetunnel"))
 }
 
 fn endpoint() -> EndpointId {
@@ -46,7 +46,7 @@ fn conectar() -> (EnlaceBackend, TempDir, u32) {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("lanza file_tunnel serve --stdio");
+        .expect("lanza filetunnel serve --stdio");
     let pid = child.id();
     let transporte = ChildTransport::new(child).expect("pipes del servidor");
     let canal = FramedChannel::<Frame, _>::new(transporte, 0);

@@ -14,7 +14,7 @@ use file_tunnel_core::remote::framed::{FramedChannel, ProtocolError};
 use file_tunnel_core::remote::protocol::{Frame, PROTO, TTL_DEFAULT, VERSION};
 use tunnel_wire::wire::Wire;
 
-const BIN: &str = env!("CARGO_BIN_EXE_file_tunnel");
+const BIN: &str = env!("CARGO_BIN_EXE_filetunnel");
 
 fn arrancar(args: &[&str]) -> Child {
     Command::new(BIN)
@@ -23,7 +23,7 @@ fn arrancar(args: &[&str]) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("no se pudo lanzar file_tunnel")
+        .expect("no se pudo lanzar filetunnel")
 }
 
 /// Lee una trama del stdout del hijo.

@@ -4,10 +4,10 @@
 //! Scripts de autocompletado para `bash` y `zsh`.
 //!
 //! Los genera el propio binario para que no haya una copia que se desactualice:
-//! `eval "$(file_tunnel --completions bash)"` (o `source <(…)` en zsh).
+//! `eval "$(filetunnel --completions bash)"` (o `source <(…)` en zsh).
 //!
 //! Lo único que el script no puede saber solo es la lista de hosts del config
-//! de `ssh`: la pide a `file_tunnel --complete-hosts`, que la lee siguiendo los
+//! de `ssh`: la pide a `filetunnel --complete-hosts`, que la lee siguiendo los
 //! `Include` (`remote::ssh_hosts`). Las rutas **remotas** no se completan desde
 //! la shell (cada Tab sería un login); para eso está el editor de ruta de la
 //! TUI (`1`/`2`), que completa contra el backend ya conectado.
@@ -80,9 +80,9 @@ pub fn auto_reparar() {
     match shell_que_invoca().0 {
         ShellInvocante::Bash => {
             if let Some(ruta) = reparar_bash() {
-                eprintln!("file_tunnel: instalé el autocompletado de bash en {}.", ruta.display());
+                eprintln!("filetunnel: instalé el autocompletado de bash en {}.", ruta.display());
                 eprintln!(
-                    "file_tunnel: cerrá la terminal y abrila de nuevo (o `exec bash`) \
+                    "filetunnel: cerrá la terminal y abrila de nuevo (o `exec bash`) \
                      para que lo cargue; `--completions-check` muestra el estado."
                 );
             }
@@ -94,9 +94,9 @@ pub fn auto_reparar() {
                 .map(|texto| texto.lines().any(|linea| linea.contains(".zfunc")))
                 .unwrap_or(false);
             if !ruta.exists() || !fpath {
-                eprintln!("file_tunnel: el autocompletado de zsh no está activo.");
+                eprintln!("filetunnel: el autocompletado de zsh no está activo.");
                 eprintln!(
-                    "file_tunnel: activalo con `file_tunnel --completions-install --rc` \
+                    "filetunnel: activalo con `filetunnel --completions-install --rc` \
                      y después cerrá la terminal y abrila de nuevo."
                 );
             }
@@ -130,7 +130,7 @@ fn stdout_es_terminal() -> bool {
 /// invoca: el de la otra no está «faltando», no aplica.
 pub fn chequeo() -> String {
     let mut out = String::new();
-    out.push_str(&format!("file_tunnel {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("filetunnel {}\n", env!("CARGO_PKG_VERSION")));
     let (shell, detalle) = shell_que_invoca();
     out.push_str(&format!("shell:    {detalle}\n"));
     if let Ok(ruta) = std::env::current_exe() {
@@ -147,7 +147,7 @@ pub fn chequeo() -> String {
     ));
     if hosts.is_empty() {
         out.push_str(
-            "          el config de ssh está vacío o no se encontró: probá `file_tunnel --complete-hosts`\n",
+            "          el config de ssh está vacío o no se encontró: probá `filetunnel --complete-hosts`\n",
         );
     }
     out.push('\n');
@@ -213,15 +213,15 @@ pub fn chequeo() -> String {
     out.push('\n');
     if falta {
         out.push_str(
-            "Sin ese archivo Tab no llama a file_tunnel, así que tampoco hay traza.\n\
+            "Sin ese archivo Tab no llama a filetunnel, así que tampoco hay traza.\n\
              Instalalo con:\n\
-             \n    file_tunnel --completions-install\n\
+             \n    filetunnel --completions-install\n\
              \n  y cerrá la terminal y abrila de nuevo (o `exec bash` / `exec zsh`).\n",
         );
     } else {
         out.push_str(
             "El archivo está. Si Tab sigue sin sugerir, mirá la traza:\n\
-             \n    DEBUG=True file_tunnel <alias>\n",
+             \n    DEBUG=True filetunnel <alias>\n",
         );
     }
     out.push_str(&format!(
@@ -273,7 +273,7 @@ pub fn instalar(con_rc: bool) -> Result<String, String> {
     }
     out.push_str(
         "\ncerrá la terminal y abrila de nuevo (o `exec bash` / `exec zsh`) para que cargue.\n\
-         diagnóstico: file_tunnel --completions-check\n",
+         diagnóstico: filetunnel --completions-check\n",
     );
     Ok(out)
 }
@@ -292,7 +292,7 @@ fn escribir(ruta: &std::path::Path) -> Result<(), String> {
 
 /// `~/.zshrc` idempotente: la marca evita duplicar el bloque en cada corrida.
 fn agregar_bloque_rc(rc: &std::path::Path, zfunc: &std::path::Path) -> Result<bool, String> {
-    let marca = "# file_tunnel completions (agents_update.sh)";
+    let marca = "# filetunnel completions (agents_update.sh)";
     let actual = match std::fs::read_to_string(rc) {
         Ok(texto) => texto,
         // Sin rc no hay dónde escribirlo: no es error, es que no aplica.
@@ -303,10 +303,10 @@ fn agregar_bloque_rc(rc: &std::path::Path, zfunc: &std::path::Path) -> Result<bo
     }
     let bloque = format!(
         "\n{marca} — no editar a mano\n\
-         if [[ -r \"{dir}/_file_tunnel\" ]] && (( $+functions[compdef] )); then\n  \
+         if [[ -r \"{dir}/_filetunnel\" ]] && (( $+functions[compdef] )); then\n  \
          fpath=(\"{dir}\" $fpath)\n  \
-         autoload -Uz _file_tunnel\n  \
-         compdef _file_tunnel file_tunnel\n\
+         autoload -Uz _filetunnel\n  \
+         compdef _filetunnel filetunnel\n\
          fi\n",
         dir = zfunc.display()
     );
@@ -331,17 +331,17 @@ fn aviso_version(out: &mut String, ruta: &std::path::Path) {
     let binario = env!("CARGO_PKG_VERSION");
     if instalada.as_deref() != Some(binario) {
         out.push_str(&format!(
-            "                    script de {}, binario {binario}: corré `file_tunnel --completions-install`\n",
+            "                    script de {}, binario {binario}: corré `filetunnel --completions-install`\n",
             instalada.unwrap_or_else(|| "una versión anterior".to_string())
         ));
     }
 }
 
-/// `# file_tunnel 1.7.5 — …` → `1.7.5`.
+/// `# filetunnel 1.7.5 — …` → `1.7.5`.
 fn version_del_script(texto: &str) -> Option<String> {
     let linea = texto
         .lines()
-        .find(|linea| linea.starts_with("# file_tunnel "))?;
+        .find(|linea| linea.starts_with("# filetunnel "))?;
     Some(linea.split_whitespace().nth(2)?.to_string())
 }
 
@@ -365,12 +365,12 @@ fn dir_zsh() -> std::path::PathBuf {
 
 /// Dónde deja bash-completion el archivo (lo carga solo, sin tocar la rc).
 fn ruta_bash() -> std::path::PathBuf {
-    dir_datos().join("bash-completion/completions/file_tunnel")
+    dir_datos().join("bash-completion/completions/filetunnel")
 }
 
 /// Dónde lo busca zsh cuando el `fpath` lo incluye.
 fn ruta_zsh() -> std::path::PathBuf {
-    dir_zsh().join(".zfunc/_file_tunnel")
+    dir_zsh().join(".zfunc/_filetunnel")
 }
 
 /// ¿Está bash-completion? Sin él, bash no auto-carga el directorio de usuario.
@@ -447,24 +447,24 @@ fn opciones() -> String {
 
 fn bash() -> String {
     format!(
-        r#"# file_tunnel {version} — autocompletado para bash
-# Uso: eval "$(file_tunnel --completions bash)"
+        r#"# filetunnel {version} — autocompletado para bash
+# Uso: eval "$(filetunnel --completions bash)"
 # (o el archivo que deja `agents_update.sh --install-tools` en
-#  ~/.local/share/bash-completion/completions/file_tunnel, que bash-completion
+#  ~/.local/share/bash-completion/completions/filetunnel, que bash-completion
 #  carga solo)
-_file_tunnel_opciones="{opciones}"
+_filetunnel_opciones="{opciones}"
 
 # Hosts del config de ssh, con el prefijo que ya esté escrito (`ssh://`, o el
 # `usuario@`). El host suelto se ofrece con `:` porque sin `:` el parser lo lee
 # como ruta local y no sería una zona remota.
-_file_tunnel_hosts() {{
+_filetunnel_hosts() {{
     local hosts
-    hosts="$(file_tunnel --complete-hosts 2>/dev/null)"
+    hosts="$(filetunnel --complete-hosts 2>/dev/null)"
     [ -n "$hosts" ] || return 0
     compgen -W "$hosts" -- "$1" | sed "s|^|$2|"
 }}
 
-_file_tunnel() {{
+_filetunnel() {{
     # La palabra real se rearma de la línea: bash la parte en cada `:` (está en
     # COMP_WORDBREAKS), así que `ssh://we` llega como `//we` y `host:/ruta`
     # como `/ruta`. Con COMP_LINE/COMP_POINT se ve entera.
@@ -486,7 +486,7 @@ _file_tunnel() {{
         return 0
     fi
     if [[ "$actual" == -* ]]; then
-        COMPREPLY=($(compgen -W "$_file_tunnel_opciones" -- "$actual"))
+        COMPREPLY=($(compgen -W "$_filetunnel_opciones" -- "$actual"))
         return 0
     fi
 
@@ -506,7 +506,7 @@ _file_tunnel() {{
             COMPREPLY=($(compgen -f -- "$actual"))
             return 0
         fi
-        COMPREPLY=($(_file_tunnel_hosts "$resto" "$prefijo$usuario"))
+        COMPREPLY=($(_filetunnel_hosts "$resto" "$prefijo$usuario"))
         return 0
     fi
 
@@ -518,11 +518,11 @@ _file_tunnel() {{
     fi
 
     # Zona sin esquema: hosts (`wekan:`) y archivos del disco.
-    COMPREPLY=($(compgen -f -- "$actual") $(_file_tunnel_hosts "$actual" "" | sed 's|$|:|'))
+    COMPREPLY=($(compgen -f -- "$actual") $(_filetunnel_hosts "$actual" "" | sed 's|$|:|'))
     return 0
 }}
 
-complete -F _file_tunnel file_tunnel
+complete -F _filetunnel filetunnel
 "#,
         opciones = opciones(),
         version = env!("CARGO_PKG_VERSION")
@@ -531,12 +531,12 @@ complete -F _file_tunnel file_tunnel
 
 fn zsh() -> String {
     format!(
-        r#"#compdef file_tunnel
-# file_tunnel {version} — autocompletado para zsh
+        r#"#compdef filetunnel
+# filetunnel {version} — autocompletado para zsh
 # Uso como archivo del fpath (lo que instala `agents_update.sh --install-tools`
-# en ~/.zfunc/_file_tunnel, con `fpath=(~/.zfunc $fpath)` antes de `compinit`)
-# o al vuelo: source <(file_tunnel --completions zsh)
-_file_tunnel() {{
+# en ~/.zfunc/_filetunnel, con `fpath=(~/.zfunc $fpath)` antes de `compinit`)
+# o al vuelo: source <(filetunnel --completions zsh)
+_filetunnel() {{
     local -a opciones hosts
     opciones=({opciones})
 
@@ -564,7 +564,7 @@ _file_tunnel() {{
             _files
             return
         fi
-        hosts=(${{(f)"$(file_tunnel --complete-hosts 2>/dev/null)"}})
+        hosts=(${{(f)"$(filetunnel --complete-hosts 2>/dev/null)"}})
         (( ${{#hosts}} )) && compadd -P "$prefijo" -- $hosts
         return
     fi
@@ -575,17 +575,17 @@ _file_tunnel() {{
         return
     fi
 
-    hosts=(${{(f)"$(file_tunnel --complete-hosts 2>/dev/null)"}})
+    hosts=(${{(f)"$(filetunnel --complete-hosts 2>/dev/null)"}})
     (( ${{#hosts}} )) && compadd -S ':' -- $hosts
     _files
 }}
 
-# Cargado por `fpath` compsys ya llama a `_file_tunnel`; cargado con `source`
+# Cargado por `fpath` compsys ya llama a `_filetunnel`; cargado con `source`
 # hay que registrarlo a mano (si `compinit` todavía no corrió, no se puede).
-if [ "${{funcstack[1]}}" = "_file_tunnel" ]; then
-    _file_tunnel "$@"
+if [ "${{funcstack[1]}}" = "_filetunnel" ]; then
+    _filetunnel "$@"
 elif (( $+functions[compdef] )); then
-    compdef _file_tunnel file_tunnel
+    compdef _filetunnel filetunnel
 fi
 "#,
         opciones = opciones(),
@@ -600,10 +600,10 @@ mod tests {
     #[test]
     fn los_dos_scripts_se_arman_y_ofrecen_las_opciones() {
         let bash = script(Shell::Bash);
-        assert!(bash.contains("complete -F _file_tunnel file_tunnel"), "{bash}");
+        assert!(bash.contains("complete -F _filetunnel filetunnel"), "{bash}");
         assert!(bash.contains("--complete-hosts"), "{bash}");
         let zsh = script(Shell::Zsh);
-        assert!(zsh.starts_with("#compdef file_tunnel"), "{zsh}");
+        assert!(zsh.starts_with("#compdef filetunnel"), "{zsh}");
         assert!(zsh.contains("--complete-hosts"), "{zsh}");
         for opcion in OPCIONES {
             assert!(opcion.starts_with("--"), "{opcion}");
@@ -623,9 +623,9 @@ mod tests {
     #[test]
     fn el_script_lleva_la_version_en_el_encabezado() {
         let version = env!("CARGO_PKG_VERSION");
-        assert!(script(Shell::Bash).starts_with(&format!("# file_tunnel {version} ")));
-        assert!(script(Shell::Zsh).starts_with("#compdef file_tunnel\n"));
-        assert!(script(Shell::Zsh).contains(&format!("# file_tunnel {version} ")));
+        assert!(script(Shell::Bash).starts_with(&format!("# filetunnel {version} ")));
+        assert!(script(Shell::Zsh).starts_with("#compdef filetunnel\n"));
+        assert!(script(Shell::Zsh).contains(&format!("# filetunnel {version} ")));
         assert_eq!(
             version_del_script(&script(Shell::Bash)).as_deref(),
             Some(version)
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn una_version_vieja_se_lee_del_encabezado() {
         assert_eq!(
-            version_del_script("# file_tunnel 1.2.3 — x\n").as_deref(),
+            version_del_script("# filetunnel 1.2.3 — x\n").as_deref(),
             Some("1.2.3")
         );
         assert_eq!(version_del_script("nada\n"), None);
@@ -646,10 +646,10 @@ mod tests {
         // Con el `XDG_DATA_HOME` de prueba no se toca el home real: se verifica
         // la lógica (crear si falta, no reescribir) sobre una ruta temporal.
         let dir = tempfile::tempdir().unwrap();
-        let ruta = dir.path().join("bash-completion/completions/file_tunnel");
+        let ruta = dir.path().join("bash-completion/completions/filetunnel");
         assert!(escribir(&ruta).is_ok());
         let primero = std::fs::read_to_string(&ruta).unwrap();
-        assert!(primero.contains("complete -F _file_tunnel"), "{primero}");
+        assert!(primero.contains("complete -F _filetunnel"), "{primero}");
         // Segundo intento sobre el mismo archivo: no cambia (idempotente).
         assert!(escribir(&ruta).is_ok());
         assert_eq!(std::fs::read_to_string(&ruta).unwrap(), primero);
@@ -658,9 +658,9 @@ mod tests {
     #[test]
     fn el_chequeo_no_paniquea_y_nombra_los_archivos() {
         let texto = chequeo();
-        assert!(texto.contains("file_tunnel"), "{texto}");
-        assert!(texto.contains("bash-completion/completions/file_tunnel"), "{texto}");
-        assert!(texto.contains(".zfunc/_file_tunnel"), "{texto}");
+        assert!(texto.contains("filetunnel"), "{texto}");
+        assert!(texto.contains("bash-completion/completions/filetunnel"), "{texto}");
+        assert!(texto.contains(".zfunc/_filetunnel"), "{texto}");
         assert!(texto.contains("hosts:"), "{texto}");
     }
 }

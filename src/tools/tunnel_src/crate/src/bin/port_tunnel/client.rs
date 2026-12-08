@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Modo cliente de `port_tunnel`.
+//! Modo cliente de `porttunnel`.
 //!
 //! - **puerto**: conexión directa al server con el token; el secreto del ticket
 //!   que devuelve el `WELCOME` se queda en RAM y no se persiste, así que el
@@ -47,12 +47,12 @@ fn correr_directo(cfg: ClientConfig) -> i32 {
     let addr = match net::resolve_endpoint(&cfg.endpoint, DEFAULT_PORT) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
     let Some(token) = cfg.token else {
-        eprintln!("[port_tunnel] el modo puerto requiere --token o --token-file");
+        eprintln!("[porttunnel] el modo puerto requiere --token o --token-file");
         return 2;
     };
     // Los recursos locales se preparan antes de autenticar: un puerto ocupado o
@@ -60,7 +60,7 @@ fn correr_directo(cfg: ClientConfig) -> i32 {
     let puertos = match preparar_puertos(&cfg) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
@@ -69,14 +69,14 @@ fn correr_directo(cfg: ClientConfig) -> i32 {
     let mut chan = match nucleo::conectar::<Frame>(addr, &DOMAIN, &cred, CONNECT_TIMEOUT, cfg.compress_level) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
+            eprintln!("[porttunnel] {e}\n[porttunnel] {AYUDA_TOKEN}");
             return 2;
         }
     };
     let (client_id, _secret) = match nucleo::leer_welcome(&mut chan, CONNECT_TIMEOUT) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}\n[port_tunnel] {AYUDA_TOKEN}");
+            eprintln!("[porttunnel] {e}\n[porttunnel] {AYUDA_TOKEN}");
             return 2;
         }
     };
@@ -87,16 +87,16 @@ fn correr_directo(cfg: ClientConfig) -> i32 {
         modo: "token",
     });
     if let Err(e) = sesion::negociar_modo(&mut chan, Mode::Port) {
-        eprintln!("[port_tunnel] {e}");
+        eprintln!("[porttunnel] {e}");
         return 2;
     }
     // Ya negociado: el relay multiplexa con timeout corto.
     if let Err(e) = chan.set_read_timeout(sesion::POLL) {
-        eprintln!("[port_tunnel] {e}");
+        eprintln!("[porttunnel] {e}");
         return 2;
     }
     if !cfg.quiet {
-        eprintln!("[port_tunnel] ticket en RAM: si el túnel cae hace falta un token nuevo");
+        eprintln!("[porttunnel] ticket en RAM: si el túnel cae hace falta un token nuevo");
     }
     correr_puertos(chan, &cfg, puertos, &client_hex, &log)
 }
@@ -107,26 +107,26 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
     let payload = match preparar_payload(&cfg) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
     let socket = match nucleo::ruta_socket(&DOMAIN, &cfg.endpoint, cfg.socket.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
     if let Err(e) = nucleo::verificar_socket(&socket) {
-        eprintln!("[port_tunnel] {e}");
+        eprintln!("[porttunnel] {e}");
         return 2;
     }
     let local = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
-                "[port_tunnel] no pude hablar con el agent en {}: {e}",
+                "[porttunnel] no pude hablar con el agent en {}: {e}",
                 socket.display()
             );
             return 2;
@@ -136,7 +136,7 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
     let mut canal = match nucleo::LocalCanal::nuevo(local, sesion::POLL, cfg.exec.timeout) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             return 2;
         }
     };
@@ -144,7 +144,7 @@ fn ejecutar_por_agent(cfg: ClientConfig) -> i32 {
     match pedir_comando(&mut canal, &cfg.endpoint, payload, cfg.exec.timeout) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             2
         }
     }
@@ -245,7 +245,7 @@ fn preparar_puertos(
     if let Some(l) = &listener {
         if !cfg.quiet {
             eprintln!(
-                "[port_tunnel] escuchando en {}",
+                "[porttunnel] escuchando en {}",
                 l.local_addr()
                     .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
             );
@@ -277,7 +277,7 @@ fn correr_puertos(
         Ok(()) if crate::stop_requested() => 130,
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             2
         }
     }

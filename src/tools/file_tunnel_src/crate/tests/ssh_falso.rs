@@ -453,7 +453,7 @@ fn deploy_completo_verifica_hash_y_deja_0700() {
     assert!(
         !binario
             .path
-            .with_file_name(format!("file_tunnel.{}.part", std::process::id()))
+            .with_file_name(format!("filetunnel.{}.part", std::process::id()))
             .exists(),
         "el temporal se movió, no quedó copia"
     );
@@ -709,7 +709,7 @@ fn la_ruta_con_espacios_y_comillas_viaja_como_argumento() {
     let local = binario_local(&falso);
     // Espacios, comilla simple y `$`: si algo se interpolara, se rompería.
     let dir = falso.raiz().join("cache con espacios/it's $aqui");
-    let destino = dir.join("file_tunnel");
+    let destino = dir.join("filetunnel");
     let opts = SshOptions {
         server_path: Some(destino.clone()),
         ..SshOptions::default()

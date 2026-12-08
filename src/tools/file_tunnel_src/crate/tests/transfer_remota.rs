@@ -783,7 +783,7 @@ fn despues_de_un_timeout_el_backend_falla_rapido() {
 /// camino completo `open_write` → `finish` → `stat` → `rename`.
 #[test]
 fn copia_a_un_servidor_hijo_del_binario() {
-    let child = Command::new(env!("CARGO_BIN_EXE_file_tunnel"))
+    let child = Command::new(env!("CARGO_BIN_EXE_filetunnel"))
         .args(["serve", "--stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

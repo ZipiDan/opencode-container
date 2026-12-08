@@ -515,7 +515,7 @@ fn el_editor_de_ruta_muestra_la_actual_y_el_pie() {
         "la casilla trae la ruta actual:\n{screen}"
     );
     assert!(
-        screen.contains("Enter acepta · Tab completa · Ctrl-u limpia · Esc cancela"),
+        screen.contains("Enter acepta · Tab completa · ←/→ cursor · Ctrl-u limpia · Esc cancela"),
         "{screen}"
     );
 }
@@ -552,7 +552,7 @@ fn el_dialogo_de_archivo_nuevo_pide_el_nombre() {
 
     assert!(screen.contains("Nuevo archivo"), "{screen}");
     assert!(screen.contains("Nombre del archivo nuevo:"), "{screen}");
-    assert!(screen.contains("Enter crea · Esc cancela"), "{screen}");
+    assert!(screen.contains("Enter crea · ←/→ cursor · Esc cancela"), "{screen}");
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn el_dialogo_de_renombrar_muestra_el_nombre_actual() {
     let screen = render(&mut app, 100, 30);
 
     assert!(screen.contains("Renombrar «archivo00.txt»:"), "{screen}");
-    assert!(screen.contains("Enter renombra · Esc cancela"), "{screen}");
+    assert!(screen.contains("Enter renombra · ←/→ cursor · Esc cancela"), "{screen}");
 }
 
 #[test]

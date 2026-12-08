@@ -232,7 +232,7 @@ pub fn spawn(jobs: Vec<Job>, ajustes: Ajustes) -> Handle {
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-transfer".to_string())
+        .name("filetunnel-transfer".to_string())
         .spawn(move || run_jobs(jobs, ajustes, tx, worker_cancel))
         .expect("no se pudo crear el hilo de transferencia");
 

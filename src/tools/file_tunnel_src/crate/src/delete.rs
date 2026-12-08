@@ -51,7 +51,7 @@ pub fn spawn(items: Vec<Item>) -> Handle {
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-delete".to_string())
+        .name("filetunnel-delete".to_string())
         .spawn(move || run(items, tx, worker_cancel))
         .expect("no se pudo crear el hilo de borrado");
 

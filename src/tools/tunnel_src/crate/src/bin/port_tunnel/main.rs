@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! `port_tunnel` — canal autenticado por token de un solo uso con dos modos:
+//! `porttunnel` — canal autenticado por token de un solo uso con dos modos:
 //!
 //! - **puerto**: bypass TCP simétrico, multiplexado y cifrado, entre un
 //!   listener local y un destino fijo del otro extremo (estilo `ssh -L`, pero
@@ -9,7 +9,7 @@
 //! - **exec**: el cliente envía un paquete y el servidor ejecuta un comando
 //!   fijo del operador con ese dato como argumento, devolviendo salida y exit.
 //!
-//! Comparte con `rosh_tunnel` el handshake Noise, el token/ticket, el canal con
+//! Comparte con `roshtunnel` el handshake Noise, el token/ticket, el canal con
 //! compresión adaptativa y el filtro de origen (`tunnel_core`). No ejecuta
 //! `landlock_rosh` ni aplica jaula: en modo exec el comando lo elige el
 //! operador del servidor.
@@ -58,7 +58,7 @@ fn main() {
             0
         }
         Ok(cli::Action::Version) => {
-            println!("port_tunnel {VERSION}");
+            println!("porttunnel {VERSION}");
             0
         }
         Ok(cli::Action::Server(cfg)) => {
@@ -74,7 +74,7 @@ fn main() {
             agent::run(cfg)
         }
         Err(e) => {
-            eprintln!("[port_tunnel] {e}");
+            eprintln!("[porttunnel] {e}");
             2
         }
     };
@@ -82,14 +82,14 @@ fn main() {
 }
 
 fn print_help() {
-    println!("port_tunnel {VERSION} — canal autenticado: bypass TCP o ejecución por paquete");
+    println!("porttunnel {VERSION} — canal autenticado: bypass TCP o ejecución por paquete");
     println!();
     println!("USO:");
-    println!("  port_tunnel --server [opciones] --target [ip:]puerto");
-    println!("  port_tunnel --server [opciones] --exec \"comando args...\"");
-    println!("  port_tunnel --client --endpoint host:puerto [opciones] --listen [ip:]puerto");
-    println!("  port_tunnel --agent --endpoint host:puerto --token-file <ruta> [opciones]");
-    println!("  port_tunnel --client --endpoint host:puerto --data \"texto\"");
+    println!("  porttunnel --server [opciones] --target [ip:]puerto");
+    println!("  porttunnel --server [opciones] --exec \"comando args...\"");
+    println!("  porttunnel --client --endpoint host:puerto [opciones] --listen [ip:]puerto");
+    println!("  porttunnel --agent --endpoint host:puerto --token-file <ruta> [opciones]");
+    println!("  porttunnel --client --endpoint host:puerto --data \"texto\"");
     println!();
     println!("La credencial NO se guarda en disco: el ticket que devuelve el WELCOME vive");
     println!("en RAM. En modo exec el dueño es el agent; en modo puerto, el proceso del");
@@ -153,11 +153,11 @@ fn print_help() {
     println!();
     println!("  Puerto (equivalente a ssh -L)");
     println!("    En el server: fija el destino y entrega el token.");
-    println!("      port_tunnel --server --bind 192.168.5.0/24 --port 4599 \\");
+    println!("      porttunnel --server --bind 192.168.5.0/24 --port 4599 \\");
     println!("          --target 127.0.0.1:5432 --token-out /tmp/token.txt");
     println!();
     println!("    En el cliente (copiá el token): publica el puerto local.");
-    println!("      port_tunnel --client --endpoint 192.168.5.43:4599 \\");
+    println!("      porttunnel --client --endpoint 192.168.5.43:4599 \\");
     println!("          --token-file /tmp/token.txt --listen 127.0.0.1:15432");
     println!("      psql -h 127.0.0.1 -p 15432");
     println!();
@@ -167,23 +167,23 @@ fn print_help() {
     println!();
     println!("  Exec con agent (un comando por paquete)");
     println!("    1) Server: fija el comando; imprime el token.");
-    println!("         port_tunnel --server --bind 192.168.5.0/24 --port 4599 \\");
+    println!("         porttunnel --server --bind 192.168.5.0/24 --port 4599 \\");
     println!("             --exec \"/usr/local/bin/notificar --canal ops\" \\");
     println!("             --token-out /tmp/token.txt");
     println!();
     println!("    2) Agent: hace el handshake UNA vez y abre el socket local (queda en");
     println!("       primer plano; imprime el export para las otras terminales).");
-    println!("         port_tunnel --agent --endpoint 192.168.5.43:4599 \\");
+    println!("         porttunnel --agent --endpoint 192.168.5.43:4599 \\");
     println!("             --token-file /tmp/token.txt");
     println!("         # export PORT_TUNNEL_AGENT=/run/user/1000/port_tunnel/192.168.5.43_4599.sock");
     println!();
     println!("    3) Cliente: un paquete por invocación, sin token ni ticket (los tiene el agent).");
     println!("         export PORT_TUNNEL_AGENT=/run/user/1000/port_tunnel/192.168.5.43_4599.sock");
     println!(
-        "         port_tunnel --client --endpoint 192.168.5.43:4599 --data \"disco 91% en /srv\""
+        "         porttunnel --client --endpoint 192.168.5.43:4599 --data \"disco 91% en /srv\""
     );
     println!(
-        "         printf 'a\\nb\\n' | port_tunnel --client --endpoint 192.168.5.43:4599 --stdin"
+        "         printf 'a\\nb\\n' | porttunnel --client --endpoint 192.168.5.43:4599 --stdin"
     );
     println!();
     println!("    El token es de un solo uso: lo consume el agent al arrancar. Si el agent");

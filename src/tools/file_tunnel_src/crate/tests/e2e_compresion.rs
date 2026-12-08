@@ -107,7 +107,7 @@ fn entorno() -> Option<Entorno> {
 }
 
 fn binario_estatico() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../file_tunnel")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../filetunnel")
 }
 
 fn opciones() -> Opciones {

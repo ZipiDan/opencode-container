@@ -307,7 +307,7 @@ fn endpoint_de(sshd: &Sshd) -> EndpointId {
 }
 
 fn binario_estatico() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../file_tunnel")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../filetunnel")
 }
 
 fn datos(largo: usize) -> Vec<u8> {

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 // SPDX-License-Identifier: MPL-2.0
 
-//! Establecimiento del canal de `port_tunnel`: el handshake y el `WELCOME`
-//! viven en `tunnel_core::agent` (los comparte con `rosh_tunnel`); acá queda lo
+//! Establecimiento del canal de `porttunnel`: el handshake y el `WELCOME`
+//! viven en `tunnel_core::agent` (los comparte con `roshtunnel`); acá queda lo
 //! propio del programa, que es la negociación de modo (`HELLO`/`HELLO_OK`).
 
 use std::time::{Duration, Instant};

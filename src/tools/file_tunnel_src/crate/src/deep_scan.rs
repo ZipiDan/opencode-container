@@ -60,7 +60,7 @@ fn spawn_every(
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("file_tunnel-deep-scan".to_string())
+        .name("filetunnel-deep-scan".to_string())
         .spawn(move || {
             run(
                 backend.as_ref(),

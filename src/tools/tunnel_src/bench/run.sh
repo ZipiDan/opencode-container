@@ -33,7 +33,7 @@ if [ ! -s "$CORPUS/fuentes.txt" ]; then
 fi
 
 # Binario real (ELF estático, ~850 KB): el caso "comprime 2x, no es texto".
-[ -s "$CORPUS/rosh_tunnel.elf" ] || cp ../../rosh_tunnel "$CORPUS/rosh_tunnel.elf" 2>/dev/null || true
+[ -s "$CORPUS/roshtunnel.elf" ] || cp ../../roshtunnel "$CORPUS/roshtunnel.elf" 2>/dev/null || true
 
 # Árbol de fuentes empaquetado: el caso de transferencia típica.
 [ -s "$CORPUS/fuentes.tar" ] || tar -cf "$CORPUS/fuentes.tar" -C ../crate src
@@ -43,7 +43,7 @@ cargo run --release -- \
     "$CORPUS/fuentes.txt" \
     "$CORPUS/log-sintetico.txt" \
     "$CORPUS/fuentes.tar" \
-    "$CORPUS/rosh_tunnel.elf" | tee results.md
+    "$CORPUS/roshtunnel.elf" | tee results.md
 
 echo
 echo "resultados: bench/results.md y bench/results.csv"

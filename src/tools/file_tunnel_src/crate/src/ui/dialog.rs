@@ -392,57 +392,32 @@ fn path_lines(
     lines
 }
 
-/// Línea de un editor: `> texto` con la barra en la posición real del cursor.
+/// Línea de un editor: `> texto` con el cursor pintado sobre su carácter.
 ///
-/// Recorta una ventana alrededor del cursor si el texto no entra, así una
-/// ruta larga no hace wrap y la barra sigue visible.
+/// La ventana alrededor del cursor la resuelve [`Editor::ventana`], así una
+/// ruta larga no hace wrap y el cursor sigue visible.
 fn editor_line(editor: &Editor, activo: bool, width: usize) -> Line<'static> {
     let mut spans = vec![Span::styled("> ", Style::default().fg(Color::Cyan))];
     let ancho = width.saturating_sub(2).max(8);
-    if !activo {
-        spans.push(Span::raw(fit(&sanitize(&editor.texto), ancho)));
-        return Line::from(spans);
-    }
-    let total = editor.texto.chars().count();
-    let cursor = editor.cursor.min(total);
-    let (inicio, fin) = if total <= ancho {
-        (0, total)
+    if activo {
+        spans.extend(super::spans_editor(editor, ancho, None, Style::default()));
     } else {
-        let inicio = cursor.saturating_sub(ancho / 2).min(total - ancho);
-        (inicio, inicio + ancho)
-    };
-    let visibles: Vec<char> = editor
-        .texto
-        .chars()
-        .skip(inicio)
-        .take(fin - inicio)
-        .collect();
-    let rel = cursor - inicio;
-    let antes: String = visibles[..rel].iter().collect();
-    let despues: String = visibles[rel..].iter().collect();
-    spans.push(Span::raw(sanitize(&antes)));
-    spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
-    spans.push(Span::raw(sanitize(&despues)));
+        spans.push(Span::raw(fit(&sanitize(&editor.texto), ancho)));
+    }
     Line::from(spans)
 }
 
-/// Igual que [`editor_line`] para un secreto: un `*` por carácter, con la barra
-/// en la posición real (el largo se ve, el contenido no).
+/// Igual que [`editor_line`] para un secreto: un `*` por carácter, con el
+/// cursor en la posición real (el largo se ve, el contenido no).
 fn password_line(editor: &Editor, width: usize) -> Line<'static> {
     let mut spans = vec![Span::styled("> ", Style::default().fg(Color::Cyan))];
     let ancho = width.saturating_sub(2).max(8);
-    let total = editor.texto.chars().count();
-    let cursor = editor.cursor.min(total);
-    let (inicio, fin) = if total <= ancho {
-        (0, total)
-    } else {
-        let inicio = cursor.saturating_sub(ancho / 2).min(total - ancho);
-        (inicio, inicio + ancho)
-    };
-    let rel = cursor - inicio;
-    spans.push(Span::raw("*".repeat(rel)));
-    spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
-    spans.push(Span::raw("*".repeat((fin - inicio).saturating_sub(rel))));
+    spans.extend(super::spans_editor(
+        editor,
+        ancho,
+        Some('*'),
+        Style::default(),
+    ));
     Line::from(spans)
 }
 

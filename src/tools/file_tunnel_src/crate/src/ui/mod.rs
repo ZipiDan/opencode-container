@@ -27,6 +27,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, Focus};
+use crate::edicion::Editor;
+use crate::format::sanitize;
 
 pub const MIN_WIDTH: u16 = 60;
 pub const MIN_HEIGHT: u16 = 18;
@@ -46,6 +48,39 @@ const PANE_GAP: u16 = 1;
 
 pub const ACTIVE_BORDER: Color = Color::Cyan;
 pub const IDLE_BORDER: Color = Color::DarkGray;
+
+/// Celda del cursor de texto: bloque invertido. Va **encima** del carácter que
+/// el cursor tiene debajo, así el texto nunca se corre un lugar.
+pub const CURSOR_STYLE: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+/// Texto de un editor con el cursor dibujado sobre el carácter que tiene
+/// debajo (o en la celda libre cuando está al final).
+///
+/// Es el único lugar que sabe pintar un cursor de texto: diálogos, bóveda y
+/// formulario de conexión comparten esta función, así que un cambio de aspecto
+/// se hace una sola vez. `mascara` reemplaza cada carácter por el que se pase
+/// (un secreto muestra `*`/`.` y el largo se ve igual).
+pub fn spans_editor(
+    editor: &Editor,
+    ancho: usize,
+    mascara: Option<char>,
+    texto: Style,
+) -> Vec<Span<'static>> {
+    let visible = editor.ventana(ancho, mascara);
+    let mut spans = Vec::with_capacity(3);
+    if !visible.antes.is_empty() {
+        spans.push(Span::styled(sanitize(&visible.antes), texto));
+    }
+    let bajo = visible.bajo_cursor.unwrap_or(' ');
+    spans.push(Span::styled(
+        sanitize(&bajo.to_string()),
+        texto.patch(CURSOR_STYLE),
+    ));
+    if !visible.despues.is_empty() {
+        spans.push(Span::styled(sanitize(&visible.despues), texto));
+    }
+    spans
+}
 
 pub struct Zones {
     pub header: Rect,
@@ -280,6 +315,37 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_cursor_se_pinta_encima_del_caracter_sin_correr_el_texto() {
+        let mut editor = Editor::con("uno.txt");
+        editor.izquierda();
+        editor.izquierda();
+        let spans = spans_editor(&editor, 20, None, Style::new());
+        let texto: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texto, "uno.txt", "el cursor no agrega ni separa nada");
+        assert_eq!(spans[1].content.as_ref(), "x");
+        assert!(spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(!spans[0].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn al_final_del_texto_el_cursor_ocupa_la_celda_libre() {
+        let editor = Editor::con("nombre");
+        let spans = spans_editor(&editor, 20, None, Style::new());
+        let texto: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texto, "nombre ");
+        assert!(spans[1].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn un_secreto_se_enmascara_y_el_cursor_va_encima() {
+        let editor = Editor::con("clave");
+        let spans = spans_editor(&editor, 20, Some('*'), Style::new());
+        let texto: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texto, "***** ", "ni una marca de más ni un carácter del secreto");
+        assert!(spans[1].style.add_modifier.contains(Modifier::REVERSED));
+    }
 
     #[test]
     fn las_zonas_cubren_el_alto_sin_solaparse() {

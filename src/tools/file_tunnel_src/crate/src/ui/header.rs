@@ -94,7 +94,8 @@ fn render_search(
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{query}▏")),
+            Span::raw(query),
+            Span::styled(" ", super::CURSOR_STYLE),
         ]),
         Line::styled(
             truncate_middle(&hint, inner.width as usize),

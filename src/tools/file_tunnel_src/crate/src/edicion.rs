@@ -3,10 +3,15 @@
 
 //! Editor de una línea con cursor por carácter.
 //!
-//! Lo comparten las dos máquinas de estado que editan texto en pantalla: la
-//! vista de la bóveda (`v`) y el formulario de conexión (`Ctrl-R`). Es el
-//! mismo conocimiento —dónde está el cursor, cómo se borra un carácter— en un
-//! solo lugar; cada vista decide cuándo aplica el texto.
+//! Lo comparten todas las pantallas que editan texto: los diálogos (crear,
+//! renombrar, ruta, comprimir, contraseña), la bóveda (`v`) y el formulario de
+//! conexión (`Ctrl-R`). Es el mismo conocimiento —dónde está el cursor, cómo se
+//! borra un carácter, qué parte del texto se ve— en un solo lugar; cada vista
+//! decide cuándo aplica el texto.
+//!
+//! El cursor **no** se dibuja acá: [`Editor::ventana`] entrega el carácter que
+//! tiene debajo y cada vista lo pinta invertido sobre su propia celda (ver
+//! `ui::spans_editor`). Así el texto no se corre ni una columna.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -84,11 +89,59 @@ impl Editor {
             .unwrap_or(self.texto.len())
     }
 
-    /// El texto partido en el cursor, para dibujar la barra de inserción.
-    pub fn partes(&self) -> (&str, &str) {
-        let byte = self.byte_del_cursor();
-        (&self.texto[..byte], &self.texto[byte..])
+    /// Ventana de `ancho` celdas alrededor del cursor, lista para dibujar.
+    ///
+    /// Recorta el texto si no entra (así una ruta larga no hace wrap y el
+    /// cursor sigue visible) y, con `mascara`, devuelve un `*`/`.` por carácter
+    /// sin exponer el contenido. El carácter **bajo** el cursor viaja aparte
+    /// porque el que dibuja lo pinta invertido en su propia celda; al final del
+    /// texto no hay nada que invertir, por eso la ventana reserva una celda
+    /// (`ancho - 1`) para el cursor.
+    pub fn ventana(&self, ancho: usize, mascara: Option<char>) -> LineaVisible {
+        let ancho = ancho.max(1);
+        let total = self.texto.chars().count();
+        let cursor = self.cursor.min(total);
+        let disponible = if cursor == total { ancho - 1 } else { ancho };
+        let (inicio, fin) = if total <= disponible {
+            (0, total)
+        } else {
+            let inicio = cursor
+                .saturating_sub(disponible / 2)
+                .min(total - disponible);
+            (inicio, inicio + disponible)
+        };
+
+        let visibles: Vec<char> = self.texto.chars().skip(inicio).take(fin - inicio).collect();
+        let rel = (cursor - inicio).min(visibles.len());
+        let (antes, cola) = visibles.split_at(rel);
+        let (bajo_cursor, despues) = match cola.split_first() {
+            Some((caracter, resto)) => (Some(*caracter), resto),
+            None => (None, cola),
+        };
+
+        let pintar = |chars: &[char]| -> String {
+            match mascara {
+                Some(oculto) => std::iter::repeat_n(oculto, chars.len()).collect(),
+                None => chars.iter().collect(),
+            }
+        };
+        LineaVisible {
+            antes: pintar(antes),
+            bajo_cursor: bajo_cursor.map(|caracter| mascara.unwrap_or(caracter)),
+            despues: pintar(despues),
+        }
     }
+}
+
+/// Lo que se dibuja de una línea: el texto partido en el cursor.
+///
+/// `bajo_cursor` es `None` cuando el cursor está al final del texto; en ese
+/// caso el que dibuja pone la celda del cursor después de `antes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineaVisible {
+    pub antes: String,
+    pub bajo_cursor: Option<char>,
+    pub despues: String,
 }
 
 /// Lo que devuelve una tecla dentro de un editor.
@@ -206,9 +259,50 @@ mod tests {
     }
 
     #[test]
-    fn las_partes_cortan_en_el_cursor() {
+    fn la_ventana_corta_en_el_cursor_y_no_suma_caracteres() {
         let mut editor = Editor::con("abc");
         tecla(&mut editor, KeyCode::Left);
-        assert_eq!(editor.partes(), ("ab", "c"));
+        let visible = editor.ventana(20, None);
+        assert_eq!(visible.antes, "ab");
+        assert_eq!(visible.bajo_cursor, Some('c'));
+        assert_eq!(visible.despues, "");
+    }
+
+    #[test]
+    fn al_final_del_texto_no_hay_caracter_bajo_el_cursor() {
+        let editor = Editor::con("abc");
+        let visible = editor.ventana(20, None);
+        assert_eq!(visible.antes, "abc");
+        assert_eq!(visible.bajo_cursor, None);
+        assert_eq!(visible.despues, "");
+    }
+
+    #[test]
+    fn una_linea_larga_se_recorta_alrededor_del_cursor() {
+        let mut editor = Editor::con("0123456789abcdef");
+        editor.cursor = 8;
+        let visible = editor.ventana(6, None);
+        let ancho = visible.antes.chars().count()
+            + visible.bajo_cursor.is_some() as usize
+            + visible.despues.chars().count();
+        assert_eq!(ancho, 6, "{visible:?}");
+        assert_eq!(visible.bajo_cursor, Some('8'), "{visible:?}");
+
+        // Con el cursor al final, la celda del cursor entra en el ancho.
+        editor.fin();
+        let visible = editor.ventana(6, None);
+        assert_eq!(visible.bajo_cursor, None);
+        assert_eq!(visible.antes.chars().count(), 5, "{visible:?}");
+        assert_eq!(visible.antes, "bcdef");
+    }
+
+    #[test]
+    fn la_ventana_enmascara_un_caracter_por_cada_uno() {
+        let mut editor = Editor::con("secreto");
+        editor.izquierda();
+        let visible = editor.ventana(20, Some('*'));
+        assert_eq!(visible.antes, "******");
+        assert_eq!(visible.bajo_cursor, Some('*'));
+        assert_eq!(visible.despues, "");
     }
 }

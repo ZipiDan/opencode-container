@@ -5960,12 +5960,10 @@ mod tests {
     }
 
     fn pantalla(app: &mut App) -> String {
-        let backend = ratatui::backend::TestBackend::new(100, 24);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| crate::ui::draw(frame, app))
-            .expect("el backend de test no falla");
-        let buffer = terminal.backend().buffer();
+        texto_de(&pantalla_buffer(app))
+    }
+
+    fn texto_de(buffer: &ratatui::buffer::Buffer) -> String {
         let mut texto = String::new();
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
@@ -5974,6 +5972,28 @@ mod tests {
             texto.push('\n');
         }
         texto
+    }
+
+    /// Columna (celda, no byte) y fila donde empieza `aguja`.
+    fn fila_con(buffer: &ratatui::buffer::Buffer, aguja: &str) -> Option<(u16, u16)> {
+        let aguja: Vec<char> = aguja.chars().collect();
+        (0..buffer.area.height).find_map(|y| {
+            let fila: Vec<char> = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            fila.windows(aguja.len())
+                .position(|ventana| ventana == aguja.as_slice())
+                .map(|columna| (columna as u16, y))
+        })
+    }
+
+    fn pantalla_buffer(app: &mut App) -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, app))
+            .expect("el backend de test no falla");
+        terminal.backend().buffer().clone()
     }
 
     /// Espera a que la vista de uso termine de medir.
@@ -7631,15 +7651,31 @@ mod tests {
     }
 
     #[test]
-    fn la_pantalla_del_renombrado_muestra_el_cursor_en_el_medio() {
+    fn la_pantalla_del_renombrado_marca_el_cursor_sobre_el_caracter() {
         let (_dir, mut app) = setup();
         app.panes[0].cursor = 2; // uno.txt
         press(&mut app, KeyCode::Char('r'));
         for _ in 0..2 {
             press(&mut app, KeyCode::Left);
         }
+        let buffer = pantalla_buffer(&mut app);
         let texto = pantalla(&mut app);
-        assert!(texto.contains("> uno.t▏xt"), "{texto}");
+        // El texto queda contiguo: el cursor va encima de la 'x', invertido, y
+        // no inserta un carácter que separe "uno.t" de "xt".
+        let (x, y) = fila_con(&buffer, "> uno.txt").expect("la línea del editor");
+        let cursor = &buffer[(x + 7, y)];
+        assert_eq!(cursor.symbol(), "x");
+        assert!(cursor.modifier.contains(ratatui::style::Modifier::REVERSED), "{texto}");
+
+        // Sólo la celda del cursor: el resto del campo se dibuja normal.
+        for columna in [x + 2, x + 6, x + 8] {
+            assert!(
+                !buffer[(columna, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED),
+                "{texto}"
+            );
+        }
     }
 
     #[test]

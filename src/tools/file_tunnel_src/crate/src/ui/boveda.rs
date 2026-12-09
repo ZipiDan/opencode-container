@@ -13,7 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table};
 use ratatui::Frame;
 
-use crate::ui::{zone_block, zone_title};
+use crate::edicion::Editor;
+use crate::ui::{spans_editor, zone_block, zone_title};
 use crate::vault::vista::{
     campos_de, Alta, CampoAlta, CampoEntrada, Confirmacion, Detalle, Lista, Maestra, Pantalla,
     VistaBoveda,
@@ -143,16 +144,19 @@ fn candidatos(frame: &mut Frame, area: Rect, lista: &[std::path::PathBuf], curso
 }
 
 fn pantalla_maestra(frame: &mut Frame, area: Rect, maestra: &Maestra) {
-    let puntos = "*".repeat(maestra.entrada.chars().count());
+    let editor = Editor::con(&maestra.entrada);
+    let mut clave = vec![Span::raw("  ")];
+    clave.extend(spans_editor(
+        &editor,
+        (area.width as usize).saturating_sub(3),
+        Some('*'),
+        Style::new().fg(Color::Yellow),
+    ));
     let lineas = vec![
         Line::from(""),
         Line::styled(format!("  {}", maestra.titulo()), ETIQUETA),
         Line::from(""),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(puntos, Style::new().fg(Color::Yellow)),
-            Span::styled("▏", Style::new().add_modifier(Modifier::SLOW_BLINK)),
-        ]),
+        Line::from(clave),
         Line::from(""),
         Line::from(vec![
             Span::styled("  intentos: ", ETIQUETA),
@@ -272,6 +276,8 @@ fn pantalla_detalle(frame: &mut Frame, area: Rect, vista: &VistaBoveda, detalle:
     };
     let campos = campos_de(entrada);
     let revelado = detalle.revelado.is_some();
+    // Borde + etiqueta de 16 + la celda del cursor.
+    let ancho = (area.width as usize).saturating_sub(19);
     let mut lineas = Vec::new();
     for (posicion, campo) in campos.iter().enumerate() {
         // El editor abierto reemplaza la fila del campo que se está editando.
@@ -283,7 +289,7 @@ fn pantalla_detalle(frame: &mut Frame, area: Rect, vista: &VistaBoveda, detalle:
         let mut estilo = Style::new();
         if let Some(editor) = editando {
             let mut spans = vec![Span::styled(format!("{etiqueta:<16}"), ETIQUETA)];
-            spans.extend(editor_spans(editor, es_clave(*campo), revelado));
+            spans.extend(editor_spans(editor, es_clave(*campo), revelado, ancho));
             lineas.push(Line::from(spans));
         } else {
             if posicion == detalle.campo {
@@ -312,6 +318,8 @@ fn pantalla_detalle(frame: &mut Frame, area: Rect, vista: &VistaBoveda, detalle:
 fn pantalla_alta(frame: &mut Frame, area: Rect, alta: &Alta) {
     let mut lineas = Vec::new();
     let campos = alta.campos();
+    // Borde + etiqueta de 16 + la celda del cursor.
+    let ancho = (area.width as usize).saturating_sub(19);
     for (posicion, campo) in campos.iter().enumerate() {
         let editando = match &alta.editor {
             Some((editado, editor)) if *editado == *campo => Some(editor),
@@ -324,6 +332,7 @@ fn pantalla_alta(frame: &mut Frame, area: Rect, alta: &Alta) {
                 editor,
                 es_clave_alta(*campo),
                 alta.revelado.is_some(),
+                ancho,
             ));
             lineas.push(Line::from(spans));
         } else {
@@ -344,31 +353,20 @@ fn pantalla_alta(frame: &mut Frame, area: Rect, alta: &Alta) {
     frame.render_widget(Paragraph::new(lineas).block(block), area);
 }
 
-/// Texto con la barra de inserción en el cursor; las claves se enmascaran.
+/// Texto con el cursor invertido sobre el carácter; las claves se enmascaran.
 fn editor_spans(
     editor: &crate::edicion::Editor,
     es_clave: bool,
     revelado: bool,
+    ancho: usize,
 ) -> Vec<Span<'static>> {
-    let (antes, despues) = editor.partes();
-    let (antes, despues) = if es_clave && !revelado {
-        (
-            ".".repeat(antes.chars().count()),
-            ".".repeat(despues.chars().count()),
-        )
-    } else {
-        (antes.to_string(), despues.to_string())
-    };
+    let mascara = (es_clave && !revelado).then_some('.');
     let estilo = if es_clave && revelado {
         REVELADA
     } else {
         Style::new()
     };
-    vec![
-        Span::styled(antes, estilo),
-        Span::styled("▏", Style::new().add_modifier(Modifier::SLOW_BLINK)),
-        Span::styled(despues, estilo),
-    ]
+    spans_editor(editor, ancho, mascara, estilo)
 }
 
 fn es_clave(campo: CampoEntrada) -> bool {

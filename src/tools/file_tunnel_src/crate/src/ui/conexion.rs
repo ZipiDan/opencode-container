@@ -25,7 +25,6 @@ use crate::ui::{zone_block, zone_title};
 const ETIQUETA: Style = Style::new().fg(Color::DarkGray);
 const ACTIVO: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const SELECCION: Style = Style::new().add_modifier(Modifier::REVERSED);
-const CURSOR: Style = Style::new().fg(Color::Cyan);
 const ANCHO_ETIQUETA: usize = 10;
 /// Ancho máximo de la caja: en una terminal ancha, una línea de 200 columnas
 /// se lee peor que una de 90.
@@ -128,23 +127,28 @@ fn linea_de_campo(vista: &FormConexion, campo: Campo, ancho: usize) -> Line<'sta
         Campo::ComandoRoot => &vista.raiz,
         Campo::Root => unreachable!("root se dibuja arriba"),
     };
-    if campo.es_secreto() {
-        // Nunca el contenido: un `*` por carácter (recortado al ancho).
-        let disponible = ancho.saturating_sub(ANCHO_ETIQUETA + 1);
+    let disponible = ancho.saturating_sub(ANCHO_ETIQUETA + 1);
+    if activo {
+        // Mismo cursor que los diálogos: invertido sobre el carácter, sin
+        // correr el texto.
+        let mascara = campo.es_secreto().then_some('*');
+        spans.extend(super::spans_editor(
+            editor,
+            disponible,
+            mascara,
+            Style::default(),
+        ));
+    } else if campo.es_secreto() {
+        // Sin foco no hay cursor: nunca el contenido, un `*` por carácter.
         spans.push(Span::styled(
             mascara_de(&editor.texto, disponible),
             Style::default(),
         ));
     } else {
-        let (antes, despues) = editor.partes();
-        spans.push(Span::raw(antes.to_string()));
-        if activo {
-            spans.push(Span::styled("▏", CURSOR));
-        }
-        spans.push(Span::raw(despues.to_string()));
-    }
-    if activo && campo.es_secreto() {
-        spans.push(Span::styled("▏", CURSOR));
+        spans.push(Span::raw(truncate_middle(
+            &sanitize(&editor.texto),
+            disponible,
+        )));
     }
     Line::from(spans)
 }

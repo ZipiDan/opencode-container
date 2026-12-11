@@ -12,7 +12,7 @@
 El launcher tiene **cuatro mundos funcionales mutuamente excluyentes**:
 
 - **Mundo IMAGEN**: gestiona la imagen del contenedor (build/update/renew). No necesita un proyecto ni configura el runtime.
-- **Mundo GESTIÓN**: opera sobre contenedores ya en ejecución (`--ps`/`--ls` para listar, `--kill`/`--rm` para detener, `--pair` para generar links de acceso). No requiere `<proyecto>`.
+- **Mundo GESTIÓN**: opera sobre contenedores ya en ejecución (`--ps`/`--ls` para listar, `--kill`/`--rm` para detener, `--restart` para detener y recrear con los mismos parámetros, `--pair` para generar links de acceso). No requiere `<proyecto>`.
 - **Mundo CREDENCIALES**: mantiene el `auth.json` canónico de `share/` (`--credentials-set` para alta/rotación, `--credentials-export` para promover un login de un proyecto, `--sync-credentials` para aplicarlo en un contenedor vivo). Sólo el export acepta `<proyecto>`.
 - **Mundo EJECUCIÓN**: lanza un contenedor sobre un proyecto. Configura puerto, modo (TUI/web) y red.
 
@@ -56,7 +56,7 @@ Leyenda:
 | 🔴 | Sin sentido: un flag se ignora o cruza mundos |
 | — | Diagonal, no se compara consigo mismo |
 
-> `--pair` y `--kill-all` no figuran como columnas en la tabla (se agregaron después): son acciones del mundo GESTIÓN, mutuamente excluyentes con `--ps`/`--kill` y con los mundos IMAGEN/EJECUCIÓN. `--pair` además rechaza `--port` y `--password`.
+> `--pair`, `--restart` y `--kill-all` no figuran como columnas en la tabla (se agregaron después): son acciones del mundo GESTIÓN, mutuamente excluyentes con `--ps`/`--kill` y con los mundos IMAGEN/EJECUCIÓN. `--pair` además rechaza `--port` y `--password`; `--restart` rechaza `--port`, `--password`, `--extra-ports` y `--network-host` (reusa los del contenedor).
 >
 > `--credentials-set`, `--credentials-export`, `--sync-credentials` y `--no-credentials-seed` tampoco figuran en la tabla (v4.2.0): los tres primeros forman el mundo CREDENCIALES, mutuamente excluyentes entre sí y con los otros mundos; `--no-credentials-seed` es un flag del mundo EJECUCIÓN (se combina con `<proyecto>`).
 
@@ -82,6 +82,12 @@ parámetros
 │         nombre exacto (opencode-tui2, opencode-4096)
 │         o forma corta (tui2, 2, 4096)
 │       Si el patrón no matchea o matchea varios, no se actúa.
+│
+├── --restart <patrón>               detiene y recrea un contenedor opencode
+│       Mismo patrón que --kill. Reusa los parámetros del arranque original
+│       (argv de creación que Podman guarda en el contenedor): no acepta
+│       --port, --password, --extra-ports ni --network-host.
+│       Recrea (no es `podman restart`): toma la imagen actual.
 │
 ├── --pair <patrón>                  genera links de pairing para un contenedor web
 │       Mismo patrón que --kill. No acepta --port ni --password:
@@ -138,6 +144,7 @@ invocacion       ::= mundo_imagen | mundo_gestion | mundo_credenciales
 mundo_imagen     ::= ("--renew" | "--rebuild" | "--update") ["--help"]
 mundo_gestion    ::= ( "--ps" | "--ls"
                      | "--kill" <patrón> | "--rm" <patrón>
+                     | "--restart" <patrón>
                      | "--pair" <patrón>
                      ) ["--help"]
 mundo_credenciales ::= "--credentials-set" <integración> ["--help"]
@@ -170,8 +177,9 @@ Restricciones adicionales:
 - Selección de modo (precedencia): flags `--tui`/`--no-web` o `--web` > env `OPENCODE_GUI` del host (`tui`|`web`; valor inválido → aviso y default) > default web.
 - `--extra-ports <lista_puertos>`: comas sin espacios, mínimo 1, cada puerto 1-65535 y sin duplicados (error de sintaxis en el parser). En modo web no puede chocar con `--port` (error: mapeo `-p` duplicado).
 - `--extra-ports` publica `-p n:n` por cada puerto en **ambos modos** (web y TUI); con `--network-host` se omite con aviso (podman descarta `-p` en red del host).
-- `--ps`/`--ls`, `--kill`/`--rm`, `--pair` y `--kill-all` son **mutuamente excluyentes** (error de sintaxis en el parser).
+- `--ps`/`--ls`, `--kill`/`--rm`, `--restart`, `--pair` y `--kill-all` son **mutuamente excluyentes** (error de sintaxis en el parser).
 - `--pair <patrón>` usa el mismo resolvedor que `--kill` (nombre exacto, `tuiN`, `N`; 0 matches → aviso, >1 → error). No acepta `--port` ni `--password`: el puerto y el password se leen del contenedor resuelto.
+- `--restart <patrón>` usa el mismo resolvedor que `--kill`. Detiene el contenedor y lo vuelve a crear con el argv de creación original (`.Config.CreateCommand`), así que no acepta `--port`, `--password`, `--extra-ports` ni `--network-host`. Si Podman no expone ese argv, cae a `podman restart` (conserva parámetros, mantiene la imagen).
 - `--pair` solo opera sobre contenedores web (`opencode-<puerto>`); un contenedor TUI produce `error_exit`.
 - Cualquier flag IMAGEN con cualquier flag GESTIÓN o EJECUCIÓN es **error de sintaxis**.
 - Cualquier flag GESTIÓN con cualquier flag IMAGEN o EJECUCIÓN es **error de sintaxis**.
@@ -202,6 +210,9 @@ Estado de cada regla en el parser actual de `opencode.sh`:
 | `--pair <patrón>` usa el mismo match que `--kill` | ✅ Implementado (resolvedor compartido) | Ninguna |
 | `--pair` lee puerto/password del contenedor, sin `--password` | ✅ Implementado (inspect + fallback logs) | Ninguna |
 | `--pair` rechaza contenedores TUI | ✅ `error_exit` si no hay puerto web | Ninguna |
+| `--restart <patrón>` mismo match que `--kill` y exclusiones del mundo GESTIÓN | ✅ Implementado (resolvedor compartido + `error_exit`) | Ninguna |
+| `--restart` reusa los parámetros del contenedor | ✅ Implementado (`inspect` → `CreateCommand`; fallback `podman restart`) | Ninguna |
+| `--restart` rechaza `--port`/`--password` | ✅ `error_exit` con explicación | Ninguna |
 | `--password` default `opencode` + impresión en arranque | ✅ Implementado (flag > env > default) | Ninguna |
 | `--ps` lista contenedores con formato extendido | ✅ Implementado | Ninguna |
 | Contenedores TUI: nombre `opencode-tuiN` con N=max+1 | ✅ Implementado | Ninguna |

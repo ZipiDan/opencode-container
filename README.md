@@ -353,6 +353,7 @@ para los propios agentes.
 | Compartir red del host | `opencode.sh /ruta/a/tu/proyecto --network-host` |
 | Listar contenedores | `opencode.sh --ps` (o `--ls`) |
 | Detener contenedor | `opencode.sh --kill <patrón>` (o `--rm <patrón>`) |
+| Reiniciar contenedor con los mismos parámetros | `opencode.sh --restart <patrón>` |
 | Reconstruir imagen (caché) | `opencode.sh --rebuild` |
 | Actualizar imagen (no-cache) | `opencode.sh --update` |
 | Actualizar desde cero y reemplazar | `opencode.sh --renew` |
@@ -464,7 +465,9 @@ En modo web el contenedor corre **detached** (`podman run -d`): el comando vuelv
 el contenedor sigue vivo y el launcher imprime el password y un link de acceso de
 un solo uso. Detenelo con `./opencode.sh --kill <puerto>`; los logs se siguen con
 `podman logs -f opencode-<puerto>`. Para pedir links nuevos (por ejemplo, para la
-LAN), usá `./opencode.sh --pair <puerto>`.
+LAN), usá `./opencode.sh --pair <puerto>`. Para que un contenedor ya lanzado tome
+la imagen recién construida, `./opencode.sh --restart <puerto>` lo recrea con sus
+mismos parámetros (ver [Gestión de contenedores](#gestión-de-contenedores)).
 
 ### Gestión de imagen
 
@@ -487,11 +490,37 @@ LAN), usá `./opencode.sh --pair <puerto>`.
 | Detener un contenedor opencode (forma corta) | `./opencode.sh --kill tui2` o `./opencode.sh --kill 2` |
 | Detener un contenedor opencode (por puerto) | `./opencode.sh --kill 4096` |
 | Alias de `--kill` | `./opencode.sh --rm <patrón>` |
+| Reiniciar un contenedor (mismos parámetros) | `./opencode.sh --restart 4096` o `./opencode.sh --restart tui2` |
 | Generar links de acceso (pairing) | `./opencode.sh --pair 4096` o `./opencode.sh --pair opencode-4096` |
 
-> `--ps`/`--ls`, `--kill`/`--rm`, `--pair` y `--kill-all` son mutuamente excluyentes
-> y no se pueden combinar con flags de gestión de imagen ni de ejecución.
+> `--ps`/`--ls`, `--kill`/`--rm`, `--restart`, `--pair` y `--kill-all` son mutuamente
+> excluyentes y no se pueden combinar con flags de gestión de imagen ni de ejecución.
 > `--pair` lee el password del contenedor: no acepta `--password` ni `--port`.
+> `--restart` reusa los parámetros del contenedor: tampoco acepta `--port`,
+> `--password`, `--extra-ports` ni `--network-host`.
+
+#### `--restart`: recrear con los mismos parámetros
+
+`--restart <patrón>` usa el mismo patrón que `--kill` y hace las dos cosas: detiene
+el contenedor y lo vuelve a crear con **exactamente** los parámetros del arranque
+original. No hay lista de flags que repetir: Podman guarda el argv de creación en el
+propio contenedor (`.Config.CreateCommand`) y el launcher lo reproduce tal cual
+(mounts, variables de entorno —incluido el password—, puertos, red, nombre, imagen y
+comando). El argv se replica tal cual: un `-p 8080:8080` o un `--network host` del
+arranque original vuelven a quedar.
+
+Diferencia con `podman restart`: acá el contenedor se **recrea**, así que toma la
+imagen actual. Es el paso que falta después de `--rebuild`/`--update` cuando querés
+que un contenedor ya lanzado corra con la imagen nueva.
+
+- En modo web vuelve a esperar la API y imprime un link de acceso nuevo.
+- En modo TUI queda en primer plano, como cualquier arranque `--tui` (necesita una
+  terminal; sin TTY aborta antes de tocar el contenedor).
+- Los datos (proyecto, `opencode.db`, sesiones) están en bind mounts y no se pierden;
+  lo que se haya escrito en la capa escribible del contenedor (p. ej. `/root/.cache`)
+  se descarta, igual que en cualquier `--kill`.
+- Si Podman no expone el argv de creación, cae a `podman restart` avisando que
+  conserva los parámetros pero mantiene la imagen anterior.
 
 ### Credenciales compartidas
 
@@ -549,7 +578,7 @@ podman exec opencode-4096 opencode models | grep -c opencode-go/
 Los parámetros se distribuyen en cuatro **mundos mutuamente excluyentes**:
 
 - **Mundo IMAGEN**: `--renew` / `--rebuild` / `--update` — gestionan la imagen del contenedor.
-- **Mundo GESTIÓN**: `--ps` / `--ls` / `--kill` / `--rm` / `--pair` — operan sobre contenedores en ejecución.
+- **Mundo GESTIÓN**: `--ps` / `--ls` / `--kill` / `--rm` / `--restart` / `--pair` — operan sobre contenedores en ejecución.
 - **Mundo CREDENCIALES**: `--credentials-set` / `--credentials-export` / `--sync-credentials` — mantienen el `auth.json` canónico.
 - **Mundo EJECUCIÓN**: `<proyecto>` + flags runtime (`-config`, `--port`, `--extra-ports`, `--tui`, `--web`, `--network-host`, `--no-credentials-seed`) — lanzan un contenedor.
 
@@ -575,6 +604,9 @@ parámetros
 │
 ├── --kill <patrón> | --rm <patrón>  detiene un contenedor opencode
 │       (patrón: opencode-tui2, opencode-4096, tui2, 2, 4096)
+│
+├── --restart <patrón>               detiene y recrea un contenedor con los
+│       mismos parámetros del arranque (los lee del propio contenedor)
 │
 ├── --pair <patrón>                  genera links de acceso para un contenedor web
 │       (mismo patrón que --kill; lee el password del contenedor)
@@ -610,7 +642,9 @@ parámetros
 
 - No mezclar flags de mundos distintos (IMAGEN/GESTIÓN/CREDENCIALES/EJECUCIÓN).
 - `--renew` y `--rebuild` son mutuamente excluyentes (error del script).
-- `--ps`/`--ls`, `--kill`/`--rm`, `--pair` y `--kill-all` son mutuamente excluyentes entre sí.
+- `--ps`/`--ls`, `--kill`/`--rm`, `--restart`, `--pair` y `--kill-all` son mutuamente excluyentes entre sí.
+- `--restart` reusa los parámetros del contenedor (argv de creación guardado por
+  Podman): no acepta `--port`, `--password`, `--extra-ports` ni `--network-host`.
 - `--credentials-set`, `--credentials-export` y `--sync-credentials` son mutuamente excluyentes entre sí; sólo el export acepta `<proyecto>` y `-config`.
 - `--pair` usa el mismo patrón que `--kill`; no acepta `--port` ni `--password` (los lee del contenedor).
 - `--tui` ignora `--port` (no hay servidor web).
@@ -643,6 +677,8 @@ parámetros
 ./opencode.sh --kill opencode-tui2
 ./opencode.sh --kill 4096
 ./opencode.sh --rm tui2
+./opencode.sh --restart 4096
+./opencode.sh --restart tui2
 ./opencode.sh --pair 4096
 ./opencode.sh --pair opencode-4096
 

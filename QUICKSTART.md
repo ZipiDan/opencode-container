@@ -97,6 +97,9 @@ opencode.sh /ruta/a/tu/proyecto --tui     # terminal interactiva
 - Modo web: corre detached, imprime el password (usuario `opencode`) y un link
   de pairing de un solo uso. Abrí `http://127.0.0.1:4096`.
 - Detener: `./src/opencode.sh --kill 4096`. Logs: `podman logs -f opencode-4096`.
+- Reiniciar (tras `--rebuild`/`--update`, sin repetir flags):
+  `./src/opencode.sh --restart 4096`. Recrea el contenedor con los mismos
+  parámetros del arranque original e imprime un link de acceso nuevo.
 
 ### Entorno por defecto: web o TUI (`OPENCODE_GUI`)
 
@@ -144,6 +147,7 @@ imágenes en el README, sección **[Problemas conocidos](README.md#problemas-con
 |--------|---------|
 | Listar contenedores | `opencode.sh --ps` |
 | Detener un contenedor | `opencode.sh --kill 4096` |
+| Reiniciar un contenedor con sus mismos parámetros | `opencode.sh --restart 4096` |
 | Links de acceso nuevos | `opencode.sh --pair 4096` |
 | Reconstruir imagen (caché) | `opencode.sh --rebuild` |
 | Actualizar imagen | `opencode.sh --renew` |

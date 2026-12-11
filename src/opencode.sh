@@ -131,6 +131,7 @@ ${BLUE}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--ex
        $0 --renew
        $0 --ps | --ls
        $0 --kill <patrón> | --rm <patrón>
+       $0 --restart <patrón>
        $0 --pair <patrón>
        $0 --kill-all | --killall
        $0 --credentials-set <integración>
@@ -255,6 +256,20 @@ ${BLUE}Parámetros:${NC}
                                  nombre exacto (opencode-tui2, opencode-4096),
                                  forma corta (tui2, 2, 4096). Si el patrón no
                                  encuentra exactamente 1 contenedor no actúa.
+    --restart <patrón>           Reinicia un contenedor opencode: lo detiene y
+                                 lo vuelve a crear con exactamente los mismos
+                                 parámetros del arranque original (mounts, env,
+                                 puertos, red, nombre, imagen y comando), que
+                                 Podman guarda en el propio contenedor. Mismo
+                                 patrón que --kill. No acepta --port,
+                                 --password, --extra-ports ni --network-host:
+                                 se reusan los del contenedor.
+                                 Se recrea (no es 'podman restart') para que
+                                 tome la imagen nueva tras --rebuild/--update.
+                                 Pide confirmación si hay terminal.
+                                 En web vuelve a esperar la API e imprime el
+                                 link de acceso; en TUI el contenedor queda en
+                                 primer plano.
     --pair <patrón>              Genera links de pairing para un contenedor web
                                  en ejecución. Usa el mismo patrón que --kill
                                  y no requiere --password: lo lee del
@@ -286,7 +301,8 @@ ${BLUE}Combinaciones de parámetros:${NC}
 
       • Mundo IMAGEN:    --renew | --rebuild | --update   (gestionan la imagen)
       • Mundo GESTIÓN:  --ps/--ls (listar) | --kill/--rm <patrón>
-                        | --pair <patrón> (links de acceso) | --kill-all (detener)
+                        | --restart <patrón> (recrear) | --pair <patrón>
+                        (links de acceso) | --kill-all (detener)
       • Mundo CREDENCIALES: --credentials-set <integración>
                         | --credentials-export <proyecto>
                         | --sync-credentials <patrón>   (auth.json canónico)
@@ -307,6 +323,9 @@ ${BLUE}Combinaciones de parámetros:${NC}
     │       Patrones: nombre exacto (opencode-tui2, opencode-4096)
     │                 o forma corta: tui2 / 2 / 4096
     │       Si el patrón no matchea o matchea varios, no se actúa.
+    ├── --restart <patrón>     detiene y recrea un contenedor con los mismos
+    │       parámetros del arranque original (los lee del propio contenedor).
+    │       Mismo patrón que --kill; no acepta --port ni --password.
     ├── --pair <patrón>        genera links de pairing para un contenedor web
     │       Mismo patrón que --kill; el password se lee del contenedor.
     │       Un link por origen (127.0.0.1 + LAN real), de un solo uso.
@@ -338,7 +357,10 @@ ${BLUE}Combinaciones de parámetros:${NC}
     Reglas clave:
       • No mezclar flags de mundos distintos (IMAGEN/GESTIÓN/CREDENCIALES/EJECUCIÓN).
       • --renew y --rebuild son mutuamente excluyentes.
-      • --ps/--ls, --kill/--rm, --pair y --kill-all son mutuamente excluyentes entre sí.
+      • --ps/--ls, --kill/--rm, --restart, --pair y --kill-all son mutuamente
+        excluyentes entre sí.
+      • --restart reusa los parámetros del contenedor: no acepta --port,
+        --password, --extra-ports ni --network-host.
       • --credentials-set, --credentials-export y --sync-credentials son
         mutuamente excluyentes entre sí; sólo el export acepta <proyecto> y
         -config (los demás rechazan flags de ejecución).
@@ -375,6 +397,8 @@ ${BLUE}Ejemplos:${NC}
     $0 --ps
     $0 --kill tui2
     $0 --rm opencode-4096
+    $0 --restart 4096                         # recrea con los mismos parámetros
+    $0 --restart tui2
     $0 --pair 4096
     $0 --pair opencode-4096
     $0 --kill-all
@@ -768,6 +792,115 @@ kill_opencode_container() {
     return 0
   fi
   error_exit "No se pudo detener el contenedor '${name}'."
+}
+
+# Reinicia un contenedor opencode: lo detiene y lo vuelve a crear con los
+# mismos parámetros del arranque original. Podman guarda ese argv en
+# .Config.CreateCommand, así que se reproduce tal cual (mounts, env —incluido
+# el password—, puertos, red, nombre, imagen y comando): no se pierde ningún
+# valor. Se recrea en vez de un 'podman restart' para que tome la imagen actual
+# si fue reconstruida con --rebuild/--update. Los datos del contenedor viven en
+# bind mounts; lo escrito fuera de ellos (capa escribible) se descarta.
+restart_opencode_container() {
+  local pattern="$1" name
+  name=$(resolve_opencode_container "$pattern") || return 1
+
+  local -a create_args=()
+  mapfile -t create_args < <(podman inspect -f '{{range .Config.CreateCommand}}{{println .}}{{end}}' "$name" 2>/dev/null)
+
+  # Fallback: podman no expone el argv (contenedor creado por otra vía).
+  # 'podman restart' conserva todos los parámetros, pero no cambia la imagen.
+  if [[ ${#create_args[@]} -lt 2 || "${create_args[1]}" != "run" ]]; then
+    echo -e "${YELLOW}[AVISO]${NC} No pude recuperar el comando de creación de '${name}'." >&2
+    echo -e "${YELLOW}[AVISO]${NC} Reiniciando con 'podman restart': conserva los parámetros, pero mantiene la imagen que ya tenía." >&2
+    podman restart "$name" >/dev/null 2>&1 || error_exit "No se pudo reiniciar el contenedor '${name}'."
+    echo -e "${GREEN}[OK]${NC} Contenedor '${name}' reiniciado."
+    return 0
+  fi
+
+  local image port="" arg has_name=false is_detached=false
+  image=$(podman inspect -f '{{.Config.Image}}' "$name" 2>/dev/null)
+  port=$(container_web_port "$name" 2>/dev/null || true)
+
+  # El argv guardado incluye --name; si faltara se agrega (opencode deriva su
+  # projectID del nombre del contenedor, así que perderlo no es inocuo).
+  for arg in "${create_args[@]}"; do
+    [[ "$arg" == "--name" || "$arg" == --name=* ]] && has_name=true
+  done
+
+  local -a run_args=()
+  if [[ "$has_name" == "true" ]]; then
+    run_args=("${create_args[@]:1}")
+  else
+    run_args=("run" "--name" "$name" "${create_args[@]:2}")
+  fi
+
+  # Detached (-d) o interactivo: lo dice el argv, no el nombre. Un contenedor
+  # interactivo toma la terminal, así que sin TTY se aborta antes de detenerlo.
+  for arg in "${run_args[@]}"; do
+    [[ "$arg" == "-d" || "$arg" == "--detach" || "$arg" == "--detach=true" ]] && is_detached=true
+  done
+  if [[ "$is_detached" == "false" && ! -t 0 ]]; then
+    error_exit "El contenedor '${name}' es interactivo y necesita una terminal: reinicialo desde una consola interactiva."
+  fi
+
+  echo -e "${BLUE}[INFO]${NC} Reiniciando contenedor: ${name} (imagen ${image}${port:+, puerto ${port}})"
+  if [[ -t 0 ]]; then
+    local answer
+    read -r -p "¿Reiniciar '${name}'? Se recrea el contenedor con los mismos parámetros. (Y/n) " answer
+    case "${answer,,}" in
+    y | s | "") ;;
+    *)
+      echo "Cancelado. No se reinició ningún contenedor."
+      return 0
+      ;;
+    esac
+  fi
+
+  if ! podman stop "$name" >/dev/null 2>&1; then
+    error_exit "No se pudo detener el contenedor '${name}'; quedó como estaba."
+  fi
+  # Con --rm el stop ya lo elimina, pero conmon puede tardar: se espera a que el
+  # nombre quede libre y se fuerza el borrado si el contenedor no era --rm,
+  # porque 'podman run' falla si el nombre sigue en uso.
+  local intento
+  for intento in 1 2 3 4 5 6 7 8 9 10; do
+    podman inspect "$name" >/dev/null 2>&1 || break
+    podman rm -f "$name" >/dev/null 2>&1
+    sleep 0.5
+  done
+  if podman inspect "$name" >/dev/null 2>&1; then
+    error_exit "El contenedor '${name}' quedó detenido y no se pudo eliminar; no se recreó."
+  fi
+
+  if [[ "$is_detached" == "false" ]]; then
+    podman "${run_args[@]}"
+    return $?
+  fi
+
+  if ! podman "${run_args[@]}" >/dev/null; then
+    error_exit "No se pudo recrear el contenedor '${name}'. El anterior ya fue eliminado; relanzalo con '$0 <proyecto>'."
+  fi
+  echo -e "${GREEN}[OK]${NC} Contenedor '${name}' recreado."
+
+  # Mismo cierre que un arranque web: esperar la API e imprimir el link nuevo.
+  local pass web_status=0
+  pass=$(container_password "$name")
+  [[ -n "$port" ]] || port=$(container_web_port "$name" 2>/dev/null || true)
+  detect_http_tool
+  if [[ -z "$HTTP_TOOL" ]]; then
+    echo -e "${YELLOW}[AVISO]${NC} No encontré curl ni wget (con soporte de POST); no puedo verificar el arranque ni generar el link."
+  elif [[ -n "$port" && -n "$pass" ]]; then
+    if wait_for_web_server "$name" "$port" "$pass"; then
+      print_startup_pair_link "$port" "$pass"
+    else
+      web_status=$?
+    fi
+  fi
+
+  echo -e "${BLUE}[INFO]${NC} Logs: podman logs -f ${name}"
+  echo -e "${BLUE}[INFO]${NC} Detener: $0 --kill ${name}"
+  return "$web_status"
 }
 
 # Detiene TODOS los contenedores opencode en ejecución (web + TUI).
@@ -1191,6 +1324,9 @@ NO_CLIMB=false
 PS_MODE=false
 KILL_MODE=false
 KILL_PATTERN=""
+# --restart: detiene y recrea un contenedor con sus parámetros originales.
+RESTART_MODE=false
+RESTART_PATTERN=""
 KILL_ALL_MODE=false
 PAIR_MODE=false
 PAIR_PATTERN=""
@@ -1305,6 +1441,14 @@ while [[ $# -gt 0 ]]; do
     KILL_PATTERN="$2"
     shift 2
     ;;
+  --restart)
+    if [[ -z "$2" || "$2" == -* ]]; then
+      error_exit "La opción --restart requiere un nombre o patrón como argumento (p. ej. 4096 u opencode-4096)."
+    fi
+    RESTART_MODE=true
+    RESTART_PATTERN="$2"
+    shift 2
+    ;;
   --kill-all | --killall)
     KILL_ALL_MODE=true
     shift
@@ -1385,17 +1529,26 @@ if [[ "$TUI_FLAG_SET" == "true" && "$WEB_FLAG_SET" == "true" ]]; then
   error_exit "Las opciones --tui/--no-web y --web son mutuamente excluyentes."
 fi
 
-# Mundo GESTIÓN: --ps/--ls, --kill/--rm, --pair y --kill-all son mutuamente
-# excluyentes entre sí y con cualquier flag de los mundos IMAGEN o EJECUCIÓN.
-if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$KILL_ALL_MODE" == "true" || "$PAIR_MODE" == "true" ]]; then
-  if [[ "$KILL_ALL_MODE" == "true" && ("$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$PAIR_MODE" == "true") ]]; then
-    error_exit "Las opciones --kill-all y --ps/--ls/--kill/--rm/--pair son mutuamente excluyentes."
+# Mundo GESTIÓN: --ps/--ls, --kill/--rm, --restart, --pair y --kill-all son
+# mutuamente excluyentes entre sí y con cualquier flag de IMAGEN o EJECUCIÓN.
+if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$RESTART_MODE" == "true" ||
+  "$KILL_ALL_MODE" == "true" || "$PAIR_MODE" == "true" ]]; then
+  if [[ "$KILL_ALL_MODE" == "true" && ("$PS_MODE" == "true" || "$KILL_MODE" == "true" ||
+    "$RESTART_MODE" == "true" || "$PAIR_MODE" == "true") ]]; then
+    error_exit "Las opciones --kill-all y --ps/--ls/--kill/--rm/--restart/--pair son mutuamente excluyentes."
   fi
-  if [[ "$PS_MODE" == "true" && ("$KILL_MODE" == "true" || "$PAIR_MODE" == "true") ]]; then
-    error_exit "Las opciones --ps/--ls y --kill/--rm/--pair son mutuamente excluyentes."
+  if [[ "$PS_MODE" == "true" && ("$KILL_MODE" == "true" || "$RESTART_MODE" == "true" ||
+    "$PAIR_MODE" == "true") ]]; then
+    error_exit "Las opciones --ps/--ls y --kill/--rm/--restart/--pair son mutuamente excluyentes."
   fi
-  if [[ "$KILL_MODE" == "true" && "$PAIR_MODE" == "true" ]]; then
-    error_exit "Las opciones --kill/--rm y --pair son mutuamente excluyentes."
+  if [[ "$KILL_MODE" == "true" && ("$RESTART_MODE" == "true" || "$PAIR_MODE" == "true") ]]; then
+    error_exit "Las opciones --kill/--rm y --restart/--pair son mutuamente excluyentes."
+  fi
+  if [[ "$RESTART_MODE" == "true" && "$PAIR_MODE" == "true" ]]; then
+    error_exit "Las opciones --restart y --pair son mutuamente excluyentes."
+  fi
+  if [[ "$RESTART_MODE" == "true" && ("$PASSED_PORT_SET" == "true" || "$PASSWORD_SET" == "true") ]]; then
+    error_exit "La opción --restart reusa los parámetros del contenedor: no acepta --port ni --password."
   fi
   if [[ "$PAIR_MODE" == "true" && "$PASSED_PORT_SET" == "true" ]]; then
     error_exit "La opción --pair usa un patrón de contenedor, no --port (ej.: --pair 4096)."
@@ -1409,7 +1562,7 @@ if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$KILL_ALL_MODE" == "tru
     "$NO_CLIMB" == "true" || -n "$PROJECT_DATA_DIR" || "$PASSED_PORT_SET" == "true" ||
     "$EXTRA_PORTS_SET" == "true" ||
     "$PASSWORD_SET" == "true" || "$AUTO_SET" == "true" ]]; then
-    error_exit "Las opciones --ps/--ls/--kill/--rm/--pair/--kill-all (mundo GESTIÓN) no pueden combinarse con flags de otros mundos (IMAGEN/EJECUCIÓN)."
+    error_exit "Las opciones --ps/--ls/--kill/--rm/--restart/--pair/--kill-all (mundo GESTIÓN) no pueden combinarse con flags de otros mundos (IMAGEN/EJECUCIÓN)."
   fi
   # Ejecutar y salir (no requieren <proyecto> ni imagen)
   if [[ "$PS_MODE" == "true" ]]; then
@@ -1418,6 +1571,10 @@ if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$KILL_ALL_MODE" == "tru
   fi
   if [[ "$KILL_MODE" == "true" ]]; then
     kill_opencode_container "$KILL_PATTERN"
+    exit $?
+  fi
+  if [[ "$RESTART_MODE" == "true" ]]; then
+    restart_opencode_container "$RESTART_PATTERN"
     exit $?
   fi
   if [[ "$PAIR_MODE" == "true" ]]; then
@@ -1435,8 +1592,9 @@ fi
 # aplica el canónico en un contenedor en ejecución. Excluyente con los otros
 # mundos y con los flags de ejecución (el export sí acepta <proyecto> y -config).
 if [[ -n "$CREDENTIALS_MODE" ]]; then
-  if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$KILL_ALL_MODE" == "true" || "$PAIR_MODE" == "true" ]]; then
-    error_exit "Los comandos de credenciales no se combinan con --ps/--kill/--pair/--kill-all."
+  if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$RESTART_MODE" == "true" ||
+    "$KILL_ALL_MODE" == "true" || "$PAIR_MODE" == "true" ]]; then
+    error_exit "Los comandos de credenciales no se combinan con --ps/--kill/--restart/--pair/--kill-all."
   fi
   if [[ "$RENEW" == "true" || "$REBUILD" == "true" || "$UPDATE" == "true" ]]; then
     error_exit "Los comandos de credenciales no se combinan con flags de imagen (--rebuild/--update/--renew)."

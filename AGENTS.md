@@ -22,6 +22,7 @@ Container-based opencode launcher using Podman. Entrypoint is `opencode.sh`; it 
 | Web basic auth (password) | `./opencode.sh /path/to/project --password "pwd"` (user: `opencode`; default password: `opencode`) |
 | Generate pairing links for a web container | `./opencode.sh --pair 4096` (or `--pair opencode-4096`) |
 | Stop a container | `./opencode.sh --kill <pattern>` (or `--rm <pattern>`) |
+| Restart a container with its original parameters | `./opencode.sh --restart <pattern>` |
 | Custom project data dir | `./opencode.sh /path/to/project -config /custom/path` |
 | Rebuild image (cached) | `./opencode.sh --rebuild` |
 | Rebuild image (no-cache + pull) | `./opencode.sh --update` |
@@ -146,6 +147,8 @@ The global share mount must exist before the symlinks are created.
 Web basic auth: the `--password` flag on `opencode.sh` wins over the host env var `OPENCODE_SERVER_PASSWORD`; if neither is set, the launcher uses `opencode` as the default and prints it. The username is always `opencode`: opencode v2 hardcodes it in `ServerAuthConfig` and ignores `OPENCODE_SERVER_USERNAME`, so the `--user` flag was removed from the launcher. Only applies to web mode; ignored (with a warning) in TUI mode.
 
 Web mode runs detached (`podman run -d`): the container survives terminal close and is stopped with `--kill <port>`. After startup the launcher polls `/api/info`, mints a one-time pairing link (`POST /api/pair`) and prints it; the link sets a 30-day cookie on the browser. `--pair <pattern>` reuses the `--kill` resolver to read the container's port and password and prints links for `127.0.0.1` + LAN IPs (one code per URL). `--pair` does not accept `--port` or `--password`.
+
+`--restart <pattern>` (same `--kill` resolver) stops the container and recreates it with the exact create argv that Podman stores on the container (`.Config.CreateCommand`: mounts, env —including the web password—, ports, network mode, name, image and command), so no launch value is lost. It recreates instead of calling `podman restart` so a container picks up a freshly built image after `--rebuild`/`--update`; it never accepts `--port`, `--password`, `--extra-ports` or `--network-host` (they come from the container), asks for confirmation on a TTY, and in web mode waits for the API again and prints a new pairing link. TUI containers need a terminal (it aborts before stopping anything if there is none). If Podman does not expose `CreateCommand`, it falls back to `podman restart` with a warning that the image is kept.
 
 Interface selection precedence: `--tui`/`--no-web` or `--web` flags win; otherwise the host env `OPENCODE_GUI` decides (`tui` or `web`; invalid value → warning + default web); otherwise web (default). `OPENCODE_GUI` is read host-side by the launcher and never reaches the container (it is resolved to `OPENCODE_MODE`).
 

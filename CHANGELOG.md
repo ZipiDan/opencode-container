@@ -51,6 +51,17 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **`opencode.sh --restart <patrón>`**: detiene un contenedor y lo vuelve a crear
+  con **exactamente** los parámetros del arranque original, sin repetir flags:
+  Podman guarda ese argv en el contenedor (`.Config.CreateCommand`: mounts, env
+  —incluido el password web—, puertos, red, nombre, imagen y comando) y el
+  launcher lo reproduce tal cual. Mismo patrón que `--kill`; no acepta `--port`,
+  `--password`, `--extra-ports` ni `--network-host`. Recrea en vez de
+  `podman restart`, así que toma la imagen nueva después de
+  `--rebuild`/`--update`; en web vuelve a esperar `/api/info` e imprime un link de
+  acceso, en TUI queda en primer plano (aborta antes de detener si no hay
+  terminal). Si Podman no expone el argv de creación, cae a `podman restart`
+  avisando que conserva los parámetros pero mantiene la imagen.
 - **`filetunnel` — diálogos de texto con cursor**: crear, renombrar, ruta,
   compresión y contraseña usan `edicion::Editor`: `←`/`→`/`Home`/`End` mueven el
   cursor, `Backspace`/`Delete` borran en esa posición y se puede insertar en el

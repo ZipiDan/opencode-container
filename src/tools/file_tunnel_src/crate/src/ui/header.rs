@@ -71,19 +71,42 @@ fn render_search(
     let available = (inner.width as usize).saturating_sub(prefix.len() + 1);
     let query = truncate_start(&sanitize(&search.query), available);
     let (found, total) = progress;
-    let hint = if let Some(scanned) = app.scan_progress() {
-        format!("Contando… {scanned} entradas · Esc cancela")
-    } else if search.deep {
-        if search.truncated {
-            format!(
-                "{found} de {total} · TOPE {} alcanzado · Esc va a la ubicación",
-                app.deep_limit
+    let tenue = Style::default().fg(Color::DarkGray);
+    let rojo = Style::default().fg(Color::Red);
+    // Con `--deep-limit` superado, el conteo va en rojo y se avisa que puede
+    // tardar: el umbral no corta la búsqueda. Con Esc se detiene y lo que queda
+    // es un resultado parcial, marcado en rojo.
+    let hint: Line<'static> = if let Some(scanned) = app.scan_progress() {
+        let (texto, estilo) = if app.scan_deteniendo() {
+            (format!("Deteniendo… {scanned} entradas"), rojo)
+        } else if app.deep_scan_avisa() {
+            (
+                format!("Contando… {scanned} entradas · puede tardar · Esc cancela"),
+                rojo,
             )
         } else {
-            format!("{found} de {total} · Esc va a la ubicación · flechas navegan")
+            (format!("Contando… {scanned} entradas · Esc cancela"), tenue)
+        };
+        Line::styled(truncate_middle(&texto, inner.width as usize), estilo)
+    } else if search.deep {
+        let mut spans = vec![
+            Span::styled(
+                format!("{found} de {total} · Esc va a la ubicación · flechas navegan"),
+                tenue,
+            ),
+        ];
+        if search.parcial {
+            spans.insert(0, Span::styled("detenido: parcial · ", rojo));
         }
+        Line::from(spans)
     } else {
-        format!("{found} de {total} coincidencias · Esc muestra todo · flechas navegan")
+        Line::styled(
+            truncate_middle(
+                &format!("{found} de {total} coincidencias · Esc muestra todo · flechas navegan"),
+                inner.width as usize,
+            ),
+            tenue,
+        )
     };
 
     let lines = vec![
@@ -97,10 +120,7 @@ fn render_search(
             Span::raw(query),
             Span::styled(" ", super::CURSOR_STYLE),
         ]),
-        Line::styled(
-            truncate_middle(&hint, inner.width as usize),
-            Style::default().fg(Color::DarkGray),
-        ),
+        hint,
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

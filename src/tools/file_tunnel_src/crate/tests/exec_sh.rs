@@ -8,6 +8,12 @@
 //! hashear) sin red, y se puede simular el `PATH` del remoto para verificar la
 //! degradación cuando falta una utilidad. El `PATH` del test no se toca.
 
+// El «remoto» es esta máquina: `herramienta` resuelve `stat`/`sha256sum` del
+// sistema, que en Darwin son BSD (`stat -f`) o no existen (`sha256sum`). En
+// Linux se prueba el contrato real; portar el fixture a Darwin pide shims por
+// `PATH` (el de `stat_con_espacios` es el molde).
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};

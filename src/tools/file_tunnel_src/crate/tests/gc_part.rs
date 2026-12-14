@@ -11,26 +11,16 @@ mod comun;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::time::Duration;
 
 use file_tunnel_core::remote::backend::{FsBackend, LocalBackend};
 use file_tunnel_core::remote::location::Location;
 
-use comun::{dir_de_prueba, Servidor};
-
-/// Envejece un archivo sin dependencias nuevas (`touch -d` del sistema).
-fn envejecer(path: &Path, cuando: &str) {
-    let estado = std::process::Command::new("touch")
-        .arg("-d")
-        .arg(cuando)
-        .arg(path)
-        .status()
-        .expect("touch disponible");
-    assert!(estado.success(), "touch falló sobre {path:?}");
-}
+use comun::{dir_de_prueba, envejecer, Servidor};
 
 const UN_DIA: Duration = Duration::from_secs(24 * 3600);
+const DIEZ_DIAS: Duration = Duration::from_secs(10 * 24 * 3600);
+const TREINTA_DIAS: Duration = Duration::from_secs(30 * 24 * 3600);
 
 // --- backend local --------------------------------------------------------
 
@@ -44,8 +34,8 @@ fn un_part_viejo_se_borra_y_uno_reciente_no() {
     // También un `.part` con el esquema viejo (con PID).
     let viejo_pid = dir.path().join(".tercero.bin.ftpart.4242");
     fs::write(&viejo_pid, vec![3u8; 1024]).unwrap();
-    envejecer(&viejo, "10 days ago");
-    envejecer(&viejo_pid, "10 days ago");
+    envejecer(&viejo, DIEZ_DIAS);
+    envejecer(&viejo_pid, DIEZ_DIAS);
 
     let backend = LocalBackend::new();
     let gc = backend
@@ -66,7 +56,7 @@ fn un_part_con_lock_vivo_no_se_toca() {
     fs::write(&part, vec![1u8; 4096]).unwrap();
     fs::write(&lock, b"").unwrap();
     // El `.part` es viejo pero el lock es reciente: hay un escritor.
-    envejecer(&part, "10 days ago");
+    envejecer(&part, DIEZ_DIAS);
 
     let backend = LocalBackend::new();
     let gc = backend
@@ -76,7 +66,7 @@ fn un_part_con_lock_vivo_no_se_toca() {
     assert!(part.exists() && lock.exists());
 
     // Si el lock también está viejo, se van los dos.
-    envejecer(&lock, "10 days ago");
+    envejecer(&lock, DIEZ_DIAS);
     let gc = backend
         .gc_parts(&Location::local(dir.path()), UN_DIA)
         .expect("barrido");
@@ -89,7 +79,7 @@ fn ttl_cero_desactiva_el_gc() {
     let dir = dir_de_prueba();
     let viejo = dir.path().join(".datos.bin.ftpart");
     fs::write(&viejo, vec![1u8; 1024]).unwrap();
-    envejecer(&viejo, "30 days ago");
+    envejecer(&viejo, TREINTA_DIAS);
     let backend = LocalBackend::new();
     let gc = backend
         .gc_parts(&Location::local(dir.path()), Duration::ZERO)
@@ -112,8 +102,8 @@ fn el_gc_no_toca_symlinks_ni_sale_del_directorio() {
     // Y un archivo normal (no es un temporal): no se toca.
     let normal = dentro.join("documento.txt");
     fs::write(&normal, b"importante").unwrap();
-    envejecer(&enlace, "10 days ago");
-    envejecer(&normal, "10 days ago");
+    envejecer(&enlace, DIEZ_DIAS);
+    envejecer(&normal, DIEZ_DIAS);
 
     let backend = LocalBackend::new();
     let gc = backend
@@ -135,7 +125,7 @@ fn el_servidor_barre_con_gcparts() {
     let nuevo = servidor.dir().join(".reciente.bin.ftpart");
     fs::write(&viejo, vec![1u8; 8192]).unwrap();
     fs::write(&nuevo, vec![2u8; 8192]).unwrap();
-    envejecer(&viejo, "10 days ago");
+    envejecer(&viejo, DIEZ_DIAS);
 
     let dir = servidor.loc(".");
     let gc = servidor.backend().gc_parts(&dir, UN_DIA).expect("GcParts");
@@ -145,7 +135,7 @@ fn el_servidor_barre_con_gcparts() {
     assert!(nuevo.exists());
 
     // `--part-ttl 0` en el frame: no borra nada más.
-    envejecer(&nuevo, "10 days ago");
+    envejecer(&nuevo, DIEZ_DIAS);
     let gc = servidor
         .backend()
         .gc_parts(&dir, Duration::ZERO)
@@ -161,7 +151,7 @@ fn el_servidor_no_toca_lo_que_tiene_lock_vivo() {
     let lock = servidor.dir().join(".datos.bin.ftpart.lock");
     fs::write(&part, vec![1u8; 4096]).unwrap();
     fs::write(&lock, b"").unwrap();
-    envejecer(&part, "10 days ago");
+    envejecer(&part, DIEZ_DIAS);
 
     let gc = servidor
         .backend()

@@ -13,10 +13,21 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 > v1.5.0. Las iteraciones anteriores (v1.0–v1.4) no llevan número en el script;
 > su historial se reconstruye desde los mensajes de commit.
 
-## [Unreleased] — `rosh_tunnel` 0.4.0, `port_tunnel` 0.2.0, `file_tunnel` 2.1.0 y núcleo `tunnel_core` 0.5.0
+## [Unreleased]
+
+## [5.1.0] — 2026-12-14 · `file_tunnel` 2.2.0 (macOS nativo y deploy por plataforma) · `rosh_tunnel` 0.4.0 y `port_tunnel` 0.2.0
 
 ### Fixed
 
+- **`opencode.sh --restart` — argumento vacío al reemitir el argv**: `podman
+  inspect` cierra la salida del template con un salto de línea propio, así que
+  `mapfile` dejaba un último elemento vacío. Ese `""` llegaba como argumento al
+  comando del contenedor (`serve --port 6096 --hostname 0.0.0.0 ""`), opencode lo
+  leía como error de uso, imprimía la ayuda y salía: el contenedor recreado moría
+  en el arranque y, con `--rm`, Podman lo borraba junto con sus logs. Ahora se
+  descartan los vacíos del final del argv, y si un arranque falla y el contenedor
+  ya no existe el launcher lo dice en vez de mostrar el error crudo de `podman
+  logs`.
 - **`file_tunnel` — compresión remoto→remoto en el mismo endpoint**: ahora se
   hace **en el servidor** (protocolo `FT/1` v8: `Compress`, `CompressStarted`,
   `CompressProgress`, `CompressOk`, `CompressErr`). El archivo ya no se
@@ -50,6 +61,24 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   comando propio se valida mientras se escribe.
 
 ### Added
+
+- **`filetunnel` — el deploy elige el artefacto por el sistema del destino**
+  (`--dist-dir <carpeta>`): además del ejecutable en curso se escanean los
+  `filetunnel-*` de su carpeta y cada uno se identifica por su **cabecera**
+  (ELF o Mach-O), no por el nombre. Así una Mac compilada nativamente sube el
+  musl a un servidor Linux y su propio binario a otra Mac; sin artefacto para
+  esa plataforma, sigue en `exec`. El hash del remoto pasó a ser portable
+  (`sha256sum`/`shasum`/`openssl`) y, cuando el artefacto es de otra plataforma
+  (no se puede ejecutar localmente), un `probe` posterior al deploy confirma
+  que arranca y que la versión coincide.
+- **`filetunnel` — compilación nativa en macOS (arm64/x86_64)**: los shims por
+  plataforma quedan detrás de `#[cfg]` sin tocar el camino Linux —`ptsname`
+  (con candado: es buffer estático del proceso), `getpeereid`, `POLLHUP` en
+  lugar de `POLLRDHUP`, `TCP_INFO` ausente, `close_range` ausente y el
+  `O_NONBLOCK` que el socket aceptado hereda en BSD (sin
+  `set_nonblocking(false)` el enlace directo se cerraba al instante)—.
+  Degradaciones en macOS: sin sparse en APFS, sin compresión adaptativa en el
+  enlace directo y half-close por `POLLHUP`.
 
 - **`opencode.sh --restart <patrón>`**: detiene un contenedor y lo vuelve a crear
   con **exactamente** los parámetros del arranque original, sin repetir flags:
@@ -213,6 +242,22 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Changed
 
+- **`filetunnel` — `Esc` deja el resultado parcial** en la búsqueda profunda
+  (`S`) y en el uso de disco (`d`): antes descartaba el conteo y volvía al
+  listado (o cerraba la pantalla). Ahora corta el hilo y **conserva lo contado**,
+  que se muestra como si hubiera terminado, con `detenido: parcial` en rojo
+  (`Event::Done{parcial}`, `SearchState::parcial`, `Medicion::parcial`). La
+  búsqueda sigue abierta y la pantalla de uso queda navegable; con el conteo
+  terminado, `Esc`/`q`/`d` cierran como siempre. Si el corte llega antes de la
+  primera entrada, el aviso dice `detenido sin resultados`.
+- **`filetunnel` — `--deep-limit` deja de ser un tope duro**: el valor (200 000
+  por defecto, `0` = sin aviso) pasa a ser un **umbral de advertencia** para la
+  búsqueda profunda (`S`) y el uso de disco (`d`). Al superarlo, el conteo se
+  dibuja en rojo y la cabecera dice `puede tardar`, pero el recorrido sigue: se
+  cuenta el árbol entero y los totales son completos (`Medicion::truncado` y el
+  cartel `TOPE N alcanzado` desaparecen; `SearchState::truncated` también). El
+  corte duro sólo queda en `FsBackend::deep_scan(limit)`, el contrato que
+  protege al servidor frente a un cliente hostil.
 - **Binarios sin guión bajo**: `file_tunnel` → `filetunnel`, `rosh_tunnel` →
   `roshtunnel`, `port_tunnel` → `porttunnel` (y el banco `roshtunnelbench`).
   Cambian los `[[bin]]` de Cargo, los artefactos de `src/tools/`, el

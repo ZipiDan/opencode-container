@@ -334,7 +334,7 @@ fn la_busqueda_profunda_muestra_el_conteo_y_como_cancelar() {
 }
 
 #[test]
-fn esc_cancela_el_conteo_de_la_busqueda_profunda() {
+fn esc_detiene_el_conteo_y_muestra_lo_parcial() {
     let dir = tempfile::tempdir().unwrap();
     let left = dir.path().join("izquierda");
     let right = dir.path().join("derecha");
@@ -348,21 +348,28 @@ fn esc_cancela_el_conteo_de_la_busqueda_profunda() {
     assert!(app.scan_progress().is_some());
 
     press(&mut app, KeyCode::Esc);
+    assert!(app.scan_deteniendo(), "queda en «deteniendo…»");
+    wait_scan(&mut app);
     assert!(app.scan_progress().is_none(), "el conteo se cortó");
-    assert!(!app.is_searching(), "vuelve al listado normal");
 
+    // Lo contado hasta el corte se muestra como resultado (o, si el corte llegó
+    // antes de la primera entrada, queda el aviso): nunca se descarta en
+    // silencio. El caso con entradas lo cubre `app::tests`.
     let screen = render(&mut app, 120, 30);
     assert!(screen.contains("Ubicaciones"), "{screen}");
-    assert!(screen.contains("visible.txt"), "restaura el listado");
-    assert!(
-        app.message_text()
-            .is_some_and(|text| text.contains("cancelada")),
-        "avisa la cancelación"
-    );
+    if app.is_searching() {
+        assert!(screen.contains("Buscar en"), "resultado parcial: {screen}");
+    } else {
+        assert!(
+            app.message_text()
+                .is_some_and(|texto| texto.contains("detenido")),
+            "sin entradas, el aviso de corte: {screen}"
+        );
+    }
 }
 
 #[test]
-fn la_busqueda_profunda_avisa_si_se_trunca() {
+fn la_busqueda_profunda_no_se_corta_por_el_umbral() {
     let dir = tempfile::tempdir().unwrap();
     let left = dir.path().join("izquierda");
     let right = dir.path().join("derecha");
@@ -378,10 +385,11 @@ fn la_busqueda_profunda_avisa_si_se_trunca() {
     press(&mut app, KeyCode::Char('S'));
     wait_scan(&mut app);
     let screen = render(&mut app, 120, 30);
-    assert!(
-        screen.contains("TOPE 1"),
-        "falta el aviso de tope:\n{screen}"
-    );
+    // El umbral ya no corta: aparecen los tres archivos y no hay cartel de tope.
+    for nombre in ["a.txt", "b.txt", "c.txt"] {
+        assert!(screen.contains(nombre), "falta {nombre}:\n{screen}");
+    }
+    assert!(!screen.contains("TOPE"), "ya no se corta:\n{screen}");
 }
 
 #[test]

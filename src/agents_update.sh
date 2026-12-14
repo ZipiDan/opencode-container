@@ -303,10 +303,18 @@ install_tools() {
   echo ""
 
   local installed=0
-  local src dst
+  local src dst nombre
   while IFS= read -r src; do
-    [[ "$(basename "$src")" == "README.md" ]] && continue
-    dst="${dest}/$(basename "$src")"
+    nombre="$(basename "$src")"
+    [[ "$nombre" == "README.md" ]] && continue
+    # En macOS el `filetunnel` del repo es el musl de Linux x86_64, no un binario
+    # nativo: se instala con sufijo para no pisar el build de la Mac (que es el
+    # que se ejecuta como `filetunnel`). El deploy lo encuentra igual: busca los
+    # `filetunnel-*` del directorio del ejecutable y los identifica por cabecera.
+    if [[ "$nombre" == "filetunnel" && "$(uname -s)" == "Darwin" ]]; then
+      nombre="filetunnel-linux-x86_64"
+    fi
+    dst="${dest}/${nombre}"
     if ! cp -f "$src" "$dst"; then
       echo "  [ERROR] Failed to copy $(basename "$src")" >&2
       exit 1

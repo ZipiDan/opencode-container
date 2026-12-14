@@ -840,6 +840,10 @@ mod tests {
     }
 
     #[test]
+    // `TIOCOUTQ` sobre un AF_UNIX sólo informa la cola en Linux: en Darwin
+    // devuelve 0 siempre, el estimador cae al `None` contemplado y el nivel no
+    // sube (es la degradación documentada, no un fallo).
+    #[cfg(target_os = "linux")]
     fn un_pipe_lento_sube_el_nivel_y_respeta_el_techo() {
         let (cliente, mut servidor) = UnixStream::pair().unwrap();
         // El otro extremo drena despacio: las escrituras bloquean y esa es la

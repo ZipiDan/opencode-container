@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use file_tunnel_core::fs::extents;
 use file_tunnel_core::remote::backend::FsBackend;
@@ -26,32 +27,49 @@ use file_tunnel_core::remote::location::{Location, RemotePath};
 use file_tunnel_core::remote::server::{self, LogLevel, ServerConfig};
 use tempfile::TempDir;
 
-/// Directorio en un FS que informe huecos de verdad.
-///
-/// Verifica con una sonda: si el FS miente, el test falla con un mensaje claro
-/// en vez de dar un falso verde.
+/// Directorio de trabajo en el FS del build (el de `/tmp` en el contenedor es
+/// `fuse-overlayfs`). No exige huecos: para eso está [`dir_con_huecos`].
 pub fn dir_de_prueba() -> TempDir {
     let base = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    let dir = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix("ft-h05-")
         .tempdir_in(base)
-        .expect("directorio de prueba");
+        .expect("directorio de prueba")
+}
+
+/// Directorio en un FS que informe huecos de verdad, o `None` si la plataforma
+/// no puede darlos.
+///
+/// La sonda es la de siempre: si el FS miente, en Linux el test **falla** con un
+/// mensaje claro (entorno de build mal configurado) en vez de dar un falso
+/// verde. En Darwin/APFS `SEEK_HOLE` devuelve el archivo entero como datos: no
+/// hay huecos que medir y el test se omite con un aviso.
+pub fn dir_con_huecos() -> Option<TempDir> {
+    let dir = dir_de_prueba();
     let sonda = dir.path().join("sonda");
     File::create(&sonda)
         .expect("sonda")
         .set_len(1024 * 1024)
         .expect("set_len");
-    match extents::extents(&sonda) {
-        Ok(tramos) if tramos.is_empty() => {}
-        otra => panic!(
-            "el FS de {} no informa huecos ({otra:?}): los tests de sparse no \
-             pueden verificar nada acá",
-            dir.path().display()
-        ),
+    if matches!(extents::extents(&sonda), Ok(tramos) if tramos.is_empty()) {
+        return Some(dir);
     }
-    dir
+    #[cfg(target_os = "linux")]
+    panic!(
+        "el FS de {} no informa huecos: los tests de sparse no pueden \
+         verificar nada acá",
+        dir.path().display()
+    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!(
+            "aviso: el FS de {} no informa huecos (APFS): el test de sparse se omite",
+            dir.path().display()
+        );
+        None
+    }
 }
 
 /// Archivo disperso con datos en los tramos dados y tamaño lógico `total`.
@@ -74,6 +92,38 @@ pub fn contenido(path: &Path) -> Vec<u8> {
 pub fn bloques(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(path).expect("metadata").blocks()
+}
+
+/// Envejece un archivo `hace` segundos (mtime y atime), vía `utimensat`.
+///
+/// POSIX y sin herramientas externas: `touch -d` es GNU y en BSD/macOS no
+/// existe (su equivalente sería `-t`), así que el test no podía correr ahí.
+pub fn envejecer(ruta: &Path, hace: Duration) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let segundos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("reloj del sistema")
+        .as_secs()
+        .saturating_sub(hace.as_secs()) as libc::time_t;
+    let tiempos = [
+        libc::timespec {
+            tv_sec: segundos,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: segundos,
+            tv_nsec: 0,
+        },
+    ];
+    let nombre = CString::new(ruta.as_os_str().as_bytes()).expect("ruta sin NUL");
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, nombre.as_ptr(), tiempos.as_ptr(), 0) };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat {ruta:?}: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 /// Servidor del crate (`serve --stdio`) sobre un `UnixStream`, en su hilo.

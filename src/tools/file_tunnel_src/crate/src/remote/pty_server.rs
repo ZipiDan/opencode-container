@@ -111,7 +111,10 @@ impl PtyServer {
             // --- hijo: sólo syscalls async-signal-safe + exec ---------------
             unsafe {
                 libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                // `as _`: el `request` de `ioctl` es `c_int` en musl y
+                // `c_ulong` en glibc/Darwin (donde `TIOCSCTTY` es `c_uint`).
+                // El número es el mismo: sólo cambia el tipo del sobre.
+                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
                 // 0/1/2 al slave; el resto de los descriptores **se cierra**
                 // para no filtrar los del servidor (canal, logs, archivos).
                 if slave != 0 {
@@ -310,7 +313,7 @@ fn abrir_par() -> Result<(RawFd, RawFd), FsError> {
         return Err(FsError::from_io(error));
     }
     let mut nombre = [0 as libc::c_char; 128];
-    let rc = unsafe { libc::ptsname_r(master, nombre.as_mut_ptr(), nombre.len()) };
+    let rc = nombre_esclavo(master, &mut nombre);
     if rc != 0 {
         let error = io::Error::from_raw_os_error(rc);
         cerrar(master);
@@ -323,6 +326,37 @@ fn abrir_par() -> Result<(RawFd, RawFd), FsError> {
         return Err(FsError::from_io(error));
     }
     Ok((master, slave))
+}
+
+/// Nombre del `slave` del par PTY. Devuelve 0 con `buf` lleno o un errno.
+#[cfg(target_os = "linux")]
+fn nombre_esclavo(master: RawFd, buf: &mut [libc::c_char]) -> libc::c_int {
+    unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) }
+}
+
+/// Darwin no tiene `ptsname_r` y `ptsname` devuelve un buffer **estático** del
+/// proceso: dos aperturas simultáneas (una por conexión) pueden pisarse entre la
+/// consulta y la copia. El candado cubre justo eso (consulta + copia) y va en el
+/// padre, **antes** del `fork`; el hijo no lo hereda ni lo toca.
+#[cfg(not(target_os = "linux"))]
+fn nombre_esclavo(master: RawFd, buf: &mut [libc::c_char]) -> libc::c_int {
+    static CANDADO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Un pánico con el candado tomado no puede dejar los PTY inutilizables.
+    let _guardia = CANDADO
+        .lock()
+        .unwrap_or_else(|envenenado| envenenado.into_inner());
+    let nombre = unsafe { libc::ptsname(master) };
+    if nombre.is_null() {
+        return io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+    }
+    let largo = unsafe { libc::strlen(nombre) };
+    if largo >= buf.len() {
+        return libc::ENAMETOOLONG;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(nombre, buf.as_mut_ptr(), largo + 1) };
+    0
 }
 
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
@@ -366,7 +400,9 @@ fn cerrar_opcional(fd: Option<RawFd>) {
 /// async-signal-safe y en un proceso multihilo puede quedarse esperando el lock
 /// del asignador que otro hilo tenía al hacer `fork` (D-09).
 unsafe fn cerrar_desde(desde: RawFd, tope: RawFd) {
-    // `close_range` (Linux 5.9+) cierra de una; el bucle queda de respaldo.
+    // `close_range` (Linux 5.9+) cierra de una; el bucle queda de respaldo y es
+    // el único camino fuera de Linux (Darwin no tiene la syscall).
+    #[cfg(target_os = "linux")]
     if libc::syscall(
         libc::SYS_close_range,
         desde as libc::c_uint,

@@ -24,7 +24,7 @@ use file_tunnel_core::remote::location::Location;
 use file_tunnel_core::remote::manifest::ManifestV1;
 use file_tunnel_core::remote::relay::{self, Opciones};
 
-use comun::{dir_de_prueba, Servidor};
+use comun::{dir_de_prueba, envejecer, Servidor};
 
 /// Estado de reanudación del binario de tests (el manifiesto vive en
 /// `$XDG_STATE_HOME`). Se fija una vez y no se toca más.
@@ -274,15 +274,9 @@ fn un_lock_viejo_no_bloquea() {
     let backend = servidor.backend();
     backend.lock(&candado).expect("lock viejo");
     let ruta = servidor.dir().join(".copia.bin.ftpart.lock");
-    // Envejecer el lock: `filetime` no está disponible (sin dependencias
-    // nuevas), así que se usa `touch -d` del sistema.
-    let estado = std::process::Command::new("touch")
-        .arg("-d")
-        .arg("10 days ago")
-        .arg(&ruta)
-        .status()
-        .expect("touch");
-    assert!(estado.success());
+    // Envejecer el lock: `envejecer` usa `utimensat` (POSIX), así que no
+    // depende de `touch -d` (GNU) y recorre lo mismo en cualquier plataforma.
+    envejecer(&ruta, Duration::from_secs(10 * 24 * 3600));
 
     // Con `part_ttl` de 1 día, el lock viejo se descarta y la copia entra.
     let mut progreso = |_bytes: u64, _loc: &Location| {};

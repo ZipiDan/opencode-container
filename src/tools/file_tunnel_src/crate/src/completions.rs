@@ -18,7 +18,7 @@
 
 /// Opciones de la TUI, en el orden del `--help`. Es lo que ofrecen los dos
 /// scripts; si se agrega una bandera, ésta es la lista que hay que tocar.
-const OPCIONES: [&str; 20] = [
+const OPCIONES: [&str; 21] = [
     "--verify",
     "--hidden",
     "--no-sparse",
@@ -33,6 +33,7 @@ const OPCIONES: [&str; 20] = [
     "--compress-max-level",
     "--bind",
     "--log-file",
+    "--dist-dir",
     "--vault",
     "--vault-list",
     "--vault-ins",

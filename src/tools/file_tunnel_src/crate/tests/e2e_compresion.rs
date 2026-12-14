@@ -124,6 +124,7 @@ fn opciones() -> Opciones {
         credenciales: Default::default(),
         escaladas: Default::default(),
         binario: Some(binario_estatico()),
+        dist_dir: None,
     }
 }
 

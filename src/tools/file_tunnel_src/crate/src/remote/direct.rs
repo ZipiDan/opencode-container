@@ -218,6 +218,11 @@ pub fn aceptar(
     tokens: &TokenRam,
     techo: i32,
 ) -> Result<CanalNoise, FsError> {
+    // En BSD/Darwin el socket aceptado **hereda `O_NONBLOCK`** del listener; en
+    // Linux no. El listener escucha en no bloqueante, así que sin esto el
+    // `try_read` del handshake devuelve `EAGAIN` y la conexión se cerraría al
+    // instante. En Linux es un no-op: el socket ya viene bloqueante.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(ESPERA_HANDSHAKE));
     let preambulo =

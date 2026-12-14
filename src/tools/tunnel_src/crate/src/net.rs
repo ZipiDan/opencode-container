@@ -443,6 +443,14 @@ impl Tasa {
     }
 }
 
+/// `POLLRDHUP` sólo existe en Linux: fuera se pide nada y `revents` igual
+/// informa `POLLHUP`/`POLLERR` en el cierre real (no distingue un half-close,
+/// pero sí el cierre). Vive acá porque lo usan el canal y el relay del agent.
+#[cfg(target_os = "linux")]
+pub(crate) const POLL_RDHUP: libc::c_short = libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const POLL_RDHUP: libc::c_short = 0;
+
 /// Canal cifrado en modo transporte. El socket se lee con timeout corto para
 /// que el dueño del canal pueda multiplexar (socket + salida del comando) en
 /// un solo hilo: así el estado de Noise nunca se comparte entre hilos.
@@ -501,6 +509,7 @@ impl<W: Wire> Channel<W> {
 
     /// Cola de envío y bytes confirmados (`TCP_INFO`). `None` si el getsockopt
     /// no está disponible.
+    #[cfg(target_os = "linux")]
     fn socket_info(&self) -> Option<SocketInfo> {
         use std::os::unix::io::AsRawFd;
         let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
@@ -521,6 +530,15 @@ impl<W: Wire> Channel<W> {
         } else {
             None
         }
+    }
+
+    /// Fuera de Linux no hay equivalente de `tcpi_bytes_acked`: `TCP_CONNECTION_INFO`
+    /// de Darwin informa tx/rx, no lo confirmado por el par. El canal reporta
+    /// `None`: la transferencia progresa con sus `Ack`/`Fin` y la estimación de
+    /// tasa queda apagada (sin compresión adaptativa en el enlace directo).
+    #[cfg(not(target_os = "linux"))]
+    fn socket_info(&self) -> Option<SocketInfo> {
+        None
     }
 
     /// Bytes confirmados por el otro extremo en esta conexión. Es la medida
@@ -547,14 +565,14 @@ impl<W: Wire> Channel<W> {
         use std::os::unix::io::AsRawFd;
         let mut pfd = libc::pollfd {
             fd: self.stream.as_raw_fd(),
-            events: libc::POLLRDHUP,
+            events: POLL_RDHUP,
             revents: 0,
         };
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         if rc <= 0 {
             return false;
         }
-        pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        pfd.revents & (POLL_RDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
 
     pub fn set_read_timeout(&self, d: std::time::Duration) -> Result<(), String> {

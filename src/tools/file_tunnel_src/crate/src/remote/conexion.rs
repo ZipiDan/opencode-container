@@ -88,6 +88,13 @@ pub struct Opciones {
     /// Lo usa el E2E para desplegar el binario estático (`build_static.sh`) en
     /// vez del ejecutable de los tests, que es dinámico y el servidor rechaza.
     pub binario: Option<PathBuf>,
+    /// Carpeta donde buscar los artefactos por plataforma (`filetunnel-*`).
+    /// `None` = la del ejecutable en curso.
+    ///
+    /// Es lo que permite que una Mac deploye el musl a un Linux: deja
+    /// `filetunnel-linux-x86_64` al lado del binario y se elige por el `uname`
+    /// del destino, nunca por la plataforma del cliente.
+    pub dist_dir: Option<PathBuf>,
 }
 
 /// Backend resuelto de una zona remota.
@@ -138,7 +145,7 @@ pub fn por_ssh(id: &EndpointId, resuelto: Option<&Resuelto>, opts: &Opciones) ->
     // Probe + deploy: la falla no es fatal, decide si hay enlace o `exec`.
     let bootstrap = match &opts.binario {
         Some(binario) => Bootstrap::with_binary(runner.clone(), binario.clone()),
-        None => Bootstrap::new(runner.clone()),
+        None => Bootstrap::new(runner.clone(), opts.dist_dir.clone()),
     };
     let outcome = bootstrap.boot(id, &ssh);
     let mut avisos: Vec<String> = outcome
@@ -716,6 +723,7 @@ mod tests {
     use super::*;
 
     /// Lo que la barra muestra de una zona: el `modo` y, si falló, el motivo.
+    #[cfg(feature = "direct")]
     fn formato_de_la_zona(conexion: &Conexion) -> String {
         match &conexion.error {
             Some(error) => format!("{} · {error}", conexion.modo),
@@ -746,6 +754,9 @@ mod tests {
     }
 
     #[test]
+    // El aviso vive en el camino `direct`: sin la feature, `por_directo` es el
+    // stub que sólo dice «sin enlace directo».
+    #[cfg(feature = "direct")]
     fn un_listener_fuera_de_loopback_avisa_en_la_barra() {
         // G3-05: el `stderr` del servidor no llega al operador; el aviso se
         // repite en el `modo` de la zona.
@@ -804,6 +815,7 @@ mod tests {
             credenciales: Default::default(),
             escaladas: Default::default(),
             binario: None,
+            dist_dir: None,
         };
         let mut ssh = SshOptions::from_endpoint(&endpoint());
         ssh.no_deploy = opts.no_deploy;

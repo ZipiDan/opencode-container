@@ -112,8 +112,8 @@ pub struct SearchState {
     pub target: Focus,
     /// `S`: resultados de subcarpetas en vez del listado vivo de la zona.
     pub deep: bool,
-    /// La búsqueda profunda se detuvo por el tope.
-    pub truncated: bool,
+    /// El conteo se detuvo con Esc: lo que se ve es parcial.
+    pub parcial: bool,
     /// Cursor del panel antes de insertar la fila `./`.
     pub origin_cursor: usize,
 }
@@ -830,6 +830,8 @@ struct DeepScanRun {
     handle: deep_scan::Handle,
     index: usize,
     scanned: usize,
+    /// Se pidió el corte con Esc: el `Done` que llegue es el resultado parcial.
+    detenido: bool,
 }
 
 /// Entrada del histórico de estados que se mostraron en la barra.
@@ -1655,7 +1657,7 @@ impl App {
             query: String::new(),
             target: self.focus,
             deep: false,
-            truncated: false,
+            parcial: false,
             origin_cursor,
         });
     }
@@ -1743,20 +1745,18 @@ impl App {
                 Focus::Right
             },
             deep: true,
-            truncated: false,
+            parcial: false,
             origin_cursor: 0,
         });
         self.deep_scan = Some(DeepScanRun {
             // Con el `Arc` de la zona el recorrido corre en su hilo también en
             // remoto (una `List` por carpeta).
-            handle: deep_scan::spawn(
-                self.backend_arc(&root),
-                root,
-                self.show_hidden,
-                self.deep_limit,
-            ),
+            // Sin tope: el árbol se recorre entero y `--deep-limit` sólo
+            // decide cuándo la cabecera avisa que puede tardar.
+            handle: deep_scan::spawn(self.backend_arc(&root), root, self.show_hidden),
             index,
             scanned: 0,
+            detenido: false,
         });
     }
 
@@ -1765,25 +1765,41 @@ impl App {
         self.deep_scan.as_ref().map(|run| run.scanned)
     }
 
-    /// Esc durante el conteo: corta el hilo y devuelve el listado original.
-    fn cancel_deep_scan(&mut self) {
-        let Some(run) = self.deep_scan.take() else {
+    /// ¿El conteo de `S` pasó el umbral de `--deep-limit`? La cabecera lo
+    /// muestra en rojo con el aviso de que puede tardar. `0` = sin aviso.
+    pub fn deep_scan_avisa(&self) -> bool {
+        self.scan_progress()
+            .is_some_and(|contadas| deep_scan::umbral_superado(self.deep_limit, contadas))
+    }
+
+    /// ¿El conteo de `S` está terminando por un Esc? (el hilo ya no cuenta).
+    pub fn scan_deteniendo(&self) -> bool {
+        self.deep_scan.as_ref().is_some_and(|run| run.detenido)
+    }
+
+    /// Esc durante el conteo: corta el hilo pero **conserva lo contado**. El
+    /// resultado parcial llega en el próximo `tick` y se muestra como si hubiera
+    /// terminado, marcado en la cabecera.
+    fn stop_deep_scan(&mut self) {
+        let Some(run) = self.deep_scan.as_mut() else {
             return;
         };
         run.handle.stop();
-        self.restore_search_backup(run.index);
-        self.search = None;
-        self.set_message("búsqueda profunda cancelada");
+        run.detenido = true;
     }
 
-    fn finish_deep_scan(&mut self, mut entries: Vec<Entry>, truncated: bool) {
+    fn finish_deep_scan(&mut self, mut entries: Vec<Entry>, parcial: bool) {
         let Some(run) = self.deep_scan.take() else {
             return;
         };
         if entries.is_empty() {
             self.restore_search_backup(run.index);
             self.search = None;
-            self.set_message("no hay archivos en las subcarpetas");
+            self.set_message(if parcial {
+                "detenido sin resultados"
+            } else {
+                "no hay archivos en las subcarpetas"
+            });
             return;
         }
         entries.insert(0, search_cancel_entry(&self.panes[run.index].cwd));
@@ -1792,7 +1808,7 @@ impl App {
         self.panes[run.index].state = TableState::default();
         self.panes[run.index].scroll = 0;
         if let Some(search) = &mut self.search {
-            search.truncated = truncated;
+            search.parcial = parcial;
         }
     }
 
@@ -2243,8 +2259,8 @@ impl App {
                         run.scanned = count;
                     }
                 }
-                deep_scan::Event::Done { entries, truncated } => {
-                    self.finish_deep_scan(entries, truncated)
+                deep_scan::Event::Done { entries, parcial } => {
+                    self.finish_deep_scan(entries, parcial)
                 }
             }
         }
@@ -2449,7 +2465,7 @@ impl App {
         // Mientras la búsqueda profunda cuenta, sólo se puede cancelar o salir.
         if self.deep_scan.is_some() {
             match key.code {
-                KeyCode::Esc => self.cancel_deep_scan(),
+                KeyCode::Esc => self.stop_deep_scan(),
                 KeyCode::Char('q') | KeyCode::F(10) => self.request_quit(),
                 KeyCode::Char('Q') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.request_quit_with_dir()
@@ -7369,7 +7385,61 @@ mod tests {
     }
 
     #[test]
-    fn limite_cero_no_trunca() {
+    fn el_aviso_del_umbral_vive_mientras_se_cuenta() {
+        let (_dir, mut app) = setup();
+        let root = app.panes[0].cwd.clone();
+        let backend = app.backend_arc(&root);
+        let en_curso = |scanned: usize| DeepScanRun {
+            handle: deep_scan::spawn(Arc::clone(&backend), root.clone(), false),
+            index: 0,
+            scanned,
+            detenido: false,
+        };
+        app.deep_limit = 2;
+        app.deep_scan = Some(en_curso(2));
+        assert!(app.deep_scan_avisa(), "2 alcanza el umbral");
+        app.deep_scan = Some(en_curso(1));
+        assert!(!app.deep_scan_avisa(), "1 no llega");
+        // `0` = sin aviso, aunque haya contado mucho.
+        app.deep_limit = 0;
+        app.deep_scan = Some(en_curso(1_000_000));
+        assert!(!app.deep_scan_avisa());
+        // Terminado el conteo no queda aviso que mostrar.
+        app.deep_scan = None;
+        assert!(!app.deep_scan_avisa());
+    }
+
+    #[test]
+    fn esc_en_el_conteo_deja_el_resultado_parcial() {
+        let (_dir, mut app) = setup();
+        let root = app.panes[0].cwd.clone();
+        let entrada = app.panes[0].entries[0].clone();
+        app.search = Some(SearchState {
+            query: String::new(),
+            target: Focus::Left,
+            deep: true,
+            parcial: false,
+            origin_cursor: 0,
+        });
+        app.deep_scan = Some(DeepScanRun {
+            handle: deep_scan::spawn(app.backend_arc(&root), root, false),
+            index: 0,
+            scanned: 1,
+            detenido: false,
+        });
+
+        app.stop_deep_scan();
+        assert!(app.scan_deteniendo(), "la cabecera dice «deteniendo»");
+        // El hilo entrega lo contado y el panel lo muestra como resultado.
+        app.finish_deep_scan(vec![entrada], true);
+        let search = app.search.as_ref().expect("la búsqueda sigue abierta");
+        assert!(search.parcial, "queda marcado como parcial");
+        assert_eq!(app.panes[0].entries.len(), 2, "la fila ./ + lo contado");
+        assert!(app.deep_scan.is_none());
+    }
+
+    #[test]
+    fn limite_cero_no_avisa() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("izquierda");
         let right = dir.path().join("derecha");
@@ -7384,13 +7454,14 @@ mod tests {
 
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
-        assert!(!app.search.as_ref().unwrap().truncated);
+        // `0` = sin umbral: nunca avisa, y el conteo no se toca.
+        assert!(!app.deep_scan_avisa());
         assert_eq!(progress(&mut app), (3, 3));
         assert_eq!(app.panes[0].entries.len(), 4, "tres resultados + ./");
     }
 
     #[test]
-    fn el_tope_profundo_avisa_y_no_cuenta_la_fila() {
+    fn el_umbral_profundo_no_corta_ni_cuenta_la_fila_punto() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("izquierda");
         let right = dir.path().join("derecha");
@@ -7405,9 +7476,12 @@ mod tests {
 
         press(&mut app, KeyCode::Char('S'));
         wait_scan(&mut app);
-        assert!(app.search.as_ref().unwrap().truncated);
-        assert_eq!(progress(&mut app), (2, 2));
-        assert_eq!(app.panes[0].entries.len(), 3, "dos resultados + ./");
+        // El umbral (2) ya no corta: los tres archivos aparecen igual y la
+        // fila `./` no se cuenta.
+        assert_eq!(progress(&mut app), (3, 3));
+        assert_eq!(app.panes[0].entries.len(), 4, "tres resultados + ./");
+        // Terminado el conteo no hay aviso que mostrar.
+        assert!(!app.deep_scan_avisa());
     }
 
     #[test]
@@ -7499,21 +7573,19 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancela_el_conteo_profundo_y_restaura_el_listado() {
+    fn esc_detiene_el_conteo_sin_cerrar_la_busqueda() {
         let (_dir, mut app) = setup();
-        app.panes[0].cursor = 1;
-        let original_cursor = app.panes[0].cursor;
-        let original_len = app.panes[0].entries.len();
-
         press(&mut app, KeyCode::Char('S'));
         assert!(app.scan_progress().is_some());
         press(&mut app, KeyCode::Esc);
 
-        assert!(app.scan_progress().is_none());
-        assert!(!app.is_searching());
-        assert_eq!(app.panes[0].entries.len(), original_len);
-        assert_eq!(app.panes[0].cursor, original_cursor);
-        assert!(app.message_text().unwrap().contains("cancelada"));
+        // El corte se pide, pero la búsqueda no se cierra: el resultado
+        // parcial llega en el próximo tick (lo cubre
+        // `esc_en_el_conteo_deja_el_resultado_parcial`).
+        assert!(app.scan_deteniendo(), "queda en «deteniendo»");
+        assert!(app.is_searching(), "la búsqueda sigue abierta");
+        wait_scan(&mut app);
+        assert!(app.deep_scan.is_none());
     }
 
     #[test]
@@ -7528,8 +7600,12 @@ mod tests {
         let root = app.panes[0].cwd.clone();
 
         press(&mut app, KeyCode::Char('S'));
+        // Con el conteo terminado, la fila `./` sigue arriba y Esc la usa para
+        // descartar la búsqueda y volver al listado.
+        wait_scan(&mut app);
         assert_eq!(app.panes[0].entries[0].kind, EntryKind::SearchCancel);
-        press(&mut app, KeyCode::Esc); // cancelar con ./ seleccionado
+        assert_eq!(app.panes[0].cursor, 0, "el cursor queda en ./");
+        press(&mut app, KeyCode::Esc);
 
         assert!(!app.is_searching());
         assert_eq!(app.panes[0].cwd, root);

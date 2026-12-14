@@ -72,7 +72,7 @@ set -u
 RED=$'\033[0;31m'
 GREEN=$'\033[0;32m'
 YELLOW=$'\033[1;33m'
-BLUE=$'\033[0;34m'
+BOLD=$'\033[1m'
 NC=$'\033[0m' # No Color
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -828,7 +828,7 @@ for kind in "${pending_kind[@]}"; do
   [[ "$kind" == "REMOVE" ]] && has_remove=true
 done
 
-echo "The following ${RED}custom files changed${NC} in the repo compared to your installed copies:"
+echo "The following ${YELLOW}custom files changed${NC} in the repo compared to your installed copies:"
 echo ""
 for i in "${!pending_rel[@]}"; do
   case "${pending_kind[$i]}" in
@@ -837,7 +837,7 @@ for i in "${!pending_rel[@]}"; do
     REPLACE) note="was modified locally and will be replaced (${pending_ver[$i]})" ;;
     REMOVE) note="will be backed up and removed (${pending_ver[$i]})" ;;
   esac
-  printf '%s  %s\n' "${RED}- [${pending_stage[$i]}] ${pending_rel[$i]}${NC}" "$note"
+  printf '%s  %s\n' "${YELLOW}- [${pending_stage[$i]}] ${pending_rel[$i]}${NC}" "$note"
 done
 
 echo ""

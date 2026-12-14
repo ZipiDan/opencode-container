@@ -369,7 +369,7 @@ para los propios agentes.
 
 ```bash
 git clone <url-del-repo>
-cd opencode-container
+cd opencode-container/src
 chmod +x opencode.sh
 ```
 

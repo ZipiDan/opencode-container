@@ -15,6 +15,8 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [5.1.1] — 2026-12-14 · `/explorar-opciones` pasa a `/agent-relax`
+
 ### Changed
 
 - **`/explorar-opciones` pasa a llamarse `/agent-relax`**: mismo prompt (fase de

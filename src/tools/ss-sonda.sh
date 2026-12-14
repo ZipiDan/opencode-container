@@ -1,4 +1,9 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
+# SPDX-License-Identifier: MPL-2.0
+#
+# Sonda de `ss -tin` para mirar cwnd/ssthresh/retrans/delivery de una conexión
+# en vivo (diagnóstico de la compresión por trama de los túneles).
 FILTRO='( dport = :4599 or sport = :4599 )'
 prev=0
 printf '%-9s %5s %6s %5s %10s %6s %9s %9s\n' hora cwnd ssthresh rto Δretrans lost notsent delivery

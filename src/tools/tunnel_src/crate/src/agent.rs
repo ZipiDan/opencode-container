@@ -179,6 +179,7 @@ pub fn uid_efectivo() -> u32 {
 
 /// uid del otro extremo del socket (`SO_PEERCRED`): `peer_cred()` de std todavía
 /// es inestable, así que se consulta directo al kernel.
+#[cfg(target_os = "linux")]
 pub fn uid_del_par(local: &UnixStream) -> Option<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -194,16 +195,26 @@ pub fn uid_del_par(local: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(cred.uid)
 }
 
+/// Darwin/BSD no tienen `SO_PEERCRED`: `getpeereid` da la credencial del par que
+/// verificó el kernel al conectar (misma frontera: mismo uid).
+#[cfg(not(target_os = "linux"))]
+pub fn uid_del_par(local: &UnixStream) -> Option<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(local.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+
 /// ¿El cliente local cerró su extremo? `POLLRDHUP` lo marca aunque queden datos
 /// sin leer (mismo criterio que `Channel::peer_closed`).
 pub fn par_cerro(local: &UnixStream) -> bool {
     let mut pfd = libc::pollfd {
         fd: local.as_raw_fd(),
-        events: libc::POLLRDHUP,
+        events: net::POLL_RDHUP,
         revents: 0,
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-    rc > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    rc > 0 && pfd.revents & (net::POLL_RDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Espera una conexión sin dormir el bucle: `poll(2)` despierta apenas llega una

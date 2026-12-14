@@ -3,8 +3,10 @@
 
 //! Copia sparse (ADR-0007 / H05-01), sin red externa.
 //!
-//! Los huecos se prueban en el FS del build (ver `comun::dir_de_prueba`): un FS
-//! que no los informe hace fallar el test con un mensaje claro, no lo saltea.
+//! Los huecos se prueban en el FS del build (ver `comun::dir_con_huecos`). En
+//! Linux un FS que no los informe **falla** (entorno mal configurado); en
+//! Darwin/APFS, donde `SEEK_HOLE` no informa huecos reales, el test se omite
+//! con un aviso.
 
 mod comun;
 
@@ -15,7 +17,7 @@ use std::sync::atomic::AtomicBool;
 use file_tunnel_core::fs::copy::{copy_path, Options};
 use file_tunnel_core::fs::extents::{self, ErrorExtents};
 
-use comun::{bloques, contenido, dir_de_prueba, disperso};
+use comun::{bloques, contenido, dir_con_huecos, disperso};
 
 fn copiar(source: &Path, target: &Path, no_sparse: bool) -> Result<(), String> {
     let mut progreso = |_bytes: u64, _path: &Path| {};
@@ -36,7 +38,10 @@ fn copiar(source: &Path, target: &Path, no_sparse: bool) -> Result<(), String> {
 
 #[test]
 fn un_hueco_inicial_intermedio_y_final_conserva_contenido_y_tamano() {
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     let origen = disperso(
         dir.path(),
         "origen.img",
@@ -75,7 +80,10 @@ fn un_hueco_inicial_intermedio_y_final_conserva_contenido_y_tamano() {
 
 #[test]
 fn un_archivo_todo_hueco_copia_vacio_y_disperso() {
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     let origen = disperso(dir.path(), "vacio.img", &[], 8 * 1024 * 1024);
     let destino = dir.path().join("copia.img");
     copiar(&origen, &destino, false).expect("copia sparse");
@@ -89,7 +97,10 @@ fn el_fallback_por_bloques_produce_el_mismo_contenido() {
     // El fallback se ejercita directo: es lo que corre cuando el FS no informa
     // huecos (o el archivo no es regular). La detección es por bloque de 1 MiB,
     // así que el hueco tiene que ser mayor.
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     let origen = disperso(
         dir.path(),
         "origen.img",
@@ -121,7 +132,10 @@ fn el_fallback_por_bloques_produce_el_mismo_contenido() {
 
 #[test]
 fn no_sparse_materializa() {
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     let origen = disperso(dir.path(), "origen.img", &[(0, b"X")], 512 * 1024);
     let destino = dir.path().join("materializado.img");
     copiar(&origen, &destino, true).expect("copia materializada");
@@ -136,7 +150,10 @@ fn no_sparse_materializa() {
 
 #[test]
 fn sin_huecos_copia_igual_que_siempre() {
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     let origen = dir.path().join("normal.txt");
     fs::write(&origen, b"sin huecos").unwrap();
     let destino = dir.path().join("copia.txt");
@@ -146,7 +163,10 @@ fn sin_huecos_copia_igual_que_siempre() {
 
 #[test]
 fn una_carpeta_no_tiene_tramos() {
-    let dir = dir_de_prueba();
+    let Some(dir) = dir_con_huecos() else {
+        // El FS no informa huecos (APFS): no hay sparse que verificar.
+        return;
+    };
     assert!(matches!(
         extents::extents(dir.path()),
         Err(ErrorExtents::NoSoportado) | Err(ErrorExtents::Io(_))
@@ -331,7 +351,9 @@ fn el_flag_no_sparse_llega_al_motor() {
     use file_tunnel_core::app::App;
     use file_tunnel_core::cli::Config;
 
-    let raiz = dir_de_prueba();
+    let Some(raiz) = dir_con_huecos() else {
+        return;
+    };
     let izquierda = raiz.path().join("izquierda");
     let derecha = raiz.path().join("derecha");
     fs::create_dir(&izquierda).unwrap();

@@ -134,8 +134,10 @@ clave que el servidor acepta la guardo ahí sola.
 invento relays.
 
 **«El servidor es aarch64 / BSD / macOS.»**
-No hay binario para esa arquitectura: aviso y sigo en **modo `exec`** (un `ssh`
-por operación). Más lento, pero funciona igual.
+Si tengo el artefacto de esa plataforma lo copio; si no, aviso y sigo en **modo
+`exec`** (un `ssh` por operación). Más lento, pero funciona igual. El artefacto
+lo elige el **destino**: dejo `filetunnel-linux-x86_64` al lado del ejecutable
+(o en `--dist-dir`) y una Mac le copia el musl a cualquier Linux.
 
 **«Quiero buscar un archivo en un árbol enorme sin `find` a mano.»**
 `s` filtra en vivo la carpeta actual; `S` cuenta y busca **en todas las
@@ -220,7 +222,7 @@ El panel con foco se marca con borde cian y `▸` en la cabecera.
 | `Ctrl-H` | Mostrar u ocultar archivos ocultos |
 | `v` | Abrir la bóveda de credenciales (lista, detalle, alta, borrar, cambiar la maestra) |
 | `h` / `F1` | Ayuda |
-| `Esc` | Salir de la búsqueda, cortar el conteo, cancelar la transferencia o salir de la cola |
+| `Esc` | Salir de la búsqueda, detener el conteo (deja el parcial), cancelar la transferencia o salir de la cola |
 | `F10` / `q` | Salir |
 | `Q` | Salir dejando la carpeta de la zona para que tu shell haga `cd` |
 
@@ -283,14 +285,16 @@ de mayor a menor, como `ncdu`:
 
 - **Navegación**: `↑`/`↓` (o `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), `→`/`l`
   baja dentro de la medición, `←`/`Backspace` sube (el nivel de arriba queda
-  medido: volver es instantáneo), `r` vuelve a medir, `Esc`/`q`/`d` sale.
+  medido: volver es instantáneo), `r` vuelve a medir. Con la medición en curso,
+  `Esc` la corta y deja lo medido como resultado (en rojo `detenido: parcial`);
+  `Esc`/`q`/`d` con la medición terminada sale.
 - **`Enter` elige y sale**: cierra la pantalla y deja el panel **ahí** — en la
   carpeta del cursor, o en la carpeta con el archivo bajo el cursor. Es la forma
   de saltar desde el mapa de uso al panel sin buscar la ruta a mano.
 - **Progreso en vivo**: el recorrido corre en un hilo y la cabecera muestra una
   barra de avance real (hijos de primer nivel ya medidos), un indicador que gira
   y los contadores (`N/M hijos · entradas · bytes · carpetas en cola`),
-  actualizados **cada segundo**; `Esc` lo corta.
+  actualizados **cada segundo**; `Esc` lo corta y deja el parcial.
 - **Dos niveles en un solo pase**: mientras recorre, además del nivel que estás
   viendo mide el **segundo** (los hijos de cada carpeta). Bajar a una de ellas
   es instantáneo: no hay segundo recorrido ni consulta al servidor (medido:
@@ -307,9 +311,9 @@ de mayor a menor, como `ncdu`:
   `filetunnel` del otro extremo: cada carpeta es un `list` por el enlace (el
   mismo camino que la búsqueda profunda `S`). No hay protocolo nuevo.
 - Cuenta el tamaño **aparente** (el `st_size` del listado) e incluye los
-  archivos ocultos, que es donde suele estar lo que ocupa. El tope de entradas
-  es el de `--deep-limit` (200 000; `0` = sin tope) y, si se alcanza, la
-  cabecera lo dice.
+  archivos ocultos, que es donde suele estar lo que ocupa. Al pasar el umbral de
+  `--deep-limit` (200 000; `0` = sin aviso) el conteo pasa a rojo con un
+  `puede tardar` al costado: la medición **no se corta**.
 
 ## Buscar
 
@@ -321,10 +325,13 @@ donde estaba; la fila `./` de arriba cancela y no te mueve.
 
 `S` hace una **búsqueda profunda**: una foto recursiva del árbol (sin seguir
 symlinks) en un hilo aparte, con el conteo en la cabecera (`Contando… N
-entradas`, cada 5000) y `Esc` para cortar. Cada resultado muestra su subcarpeta
-(`(./sub)`) y `Esc` te lleva ahí. El tope es `--deep-limit` (200 000 por defecto,
-`0` sin límite). Con 200 000 resultados quedás en 0 % de CPU en reposo: sólo me
-repinto cuando algo cambia.
+entradas`, cada 5000) y `Esc` para detenerlo: lo contado queda como resultado
+(en rojo `detenido: parcial`) y se sigue operando como si hubiera terminado.
+Cada resultado muestra su subcarpeta
+(`(./sub)`) y `Esc` te lleva ahí. Al pasar el umbral de `--deep-limit` (200 000
+por defecto, `0` sin aviso) el conteo va en rojo y la cabecera dice `puede
+tardar`: no se corta, el árbol se recorre entero. Con 200 000 resultados quedás
+en 0 % de CPU en reposo: sólo me repinto cuando algo cambia.
 
 ## Histórico de estados (`e`)
 
@@ -402,11 +409,15 @@ segundo `ssh` con `ControlMaster` sobre la misma conexión. La barra te muestra
 
 ### Deploy
 
-Copio el binario al servidor la primera vez: `probe` para saber arquitectura y
-versión, y copia verificada con SHA-256 en
-`~/.cache/file_tunnel/bin/<hash>/file_tunnel` (temporal + `rename`). Si el
-servidor es de otra arquitectura, no intento nada y uso `exec`. `--no-deploy`
-saltea todo.
+Primero pregunto qué es el servidor (`uname -s -m`) y con eso elijo **qué**
+binario copiar: el ejecutable en curso o un `filetunnel-<os>-<arch>` de mi
+carpeta (`--dist-dir`), identificado por su cabecera (ELF o Mach-O), no por el
+nombre. Copia verificada con SHA-256 en
+`~/.cache/file_tunnel/bin/<hash>/file_tunnel` (temporal + `rename`), con hash
+portable en el remoto (`sha256sum`, `shasum` u `openssl`). Si el artefacto es de
+otra plataforma —una Mac subiendo el musl a Linux— no se puede ejecutar acá: un
+`probe` posterior al deploy confirma que arranca y que la versión coincide. Sin
+artefacto para ese destino, uso `exec`. `--no-deploy` saltea todo.
 
 ### Reanudación, sparse y límites
 
@@ -418,7 +429,8 @@ saltea todo.
 - **Copia server-side**: si origen y destino son del mismo endpoint, el servidor
   copia (o `rename` si es mover) y los bytes no viajan.
 - **Límites del servidor**: `--max-streams` (conexiones simultáneas),
-  `--deep-limit` (tope de la búsqueda profunda), `--idle-timeout` (corte por
+  `--deep-limit` (tope duro del `DeepScan` del protocolo: protege al servidor de
+  un cliente hostil), `--idle-timeout` (corte por
   inactividad, 1 h, deslizante y **no** corta un PTY con trabajo en curso) y
   `--session-lifetime` (tope duro).
 
@@ -437,7 +449,12 @@ cursor pase lo que pase.
 | Linux x86_64 (musl estático) | sí | sí | enlace SSH / directo / `exec` |
 | Linux aarch64, armv7 | — | — | `exec` |
 | FreeBSD / OpenBSD | — | — | `exec` |
-| macOS | — | — | `exec` |
+| macOS arm64 / x86_64 (build nativo) | sí | sí | enlace SSH / directo / `exec` |
+
+El binario que se copia lo elige el `uname` del **destino**, no la plataforma
+del cliente: una Mac con `filetunnel-linux-x86_64` al lado hace deploy completo
+contra un Linux, y contra otra Mac copia su propio Mach-O. Las degradaciones de
+macOS están en «Límites».
 
 ---
 
@@ -689,7 +706,12 @@ Para el servidor: `--log-file <ruta>` (nunca `stdout`, que es el canal) y
 - **Reconectar es reiniciar**: no hay reconexión automática (sí reanudación de
   la transferencia con el `.part`).
 - Un `.part` con huecos se reinicia en vez de reanudarse.
-- Sólo hay binario para `x86_64-unknown-linux-musl`; el resto cae a `exec`.
+- Se distribuye el binario `x86_64-unknown-linux-musl`; para otro destino hay
+  que dejar su artefacto (`filetunnel-<os>-<arch>` o `--dist-dir`) o se cae a
+  `exec`. El build de macOS es nativo y no se distribuye todavía.
+- En macOS: sin sparse en APFS (los huecos se materializan), sin compresión
+  adaptativa en el enlace directo (no hay `tcpi_bytes_acked`, el canal va sin
+  zstd) y el half-close se detecta con `POLLHUP`.
 - Un listener fuera de loopback es **shell remoto**: la única puerta es el token
   de un solo uso.
 

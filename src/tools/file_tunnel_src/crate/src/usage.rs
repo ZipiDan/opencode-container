@@ -35,7 +35,8 @@ pub const PROGRESO: Duration = Duration::from_secs(1);
 /// filas son ~10 MB, que es el techo de RAM que se acepta por nivel medido; más
 /// que eso se deja de precacular (se sigue sumando el total) y al bajar a esa
 /// carpeta se vuelve a medir. El primer nivel no se recorta: sin él no hay nada
-/// que mostrar y ya lo acota `--deep-limit`.
+/// que mostrar. `--deep-limit` no corta la medición: sólo hace que la pantalla
+/// avise que puede tardar.
 pub const TOPE_FILAS: usize = 100_000;
 
 /// Tope de filas cacheadas entre **todos** los niveles de la pila: cada fila
@@ -107,7 +108,7 @@ impl Hijo {
             total: self.bytes,
             archivos: self.archivos,
             carpetas: self.carpetas,
-            truncado: false,
+            parcial: false,
             recortado: false,
             error: None,
             filas: hijos.len(),
@@ -124,8 +125,8 @@ pub struct Medicion {
     pub total: u64,
     pub archivos: usize,
     pub carpetas: usize,
-    /// Se alcanzó el tope de entradas y el número es parcial.
-    pub truncado: bool,
+    /// La medición se detuvo con Esc: los números son lo medido hasta ahí.
+    pub parcial: bool,
     /// Se dejó de guardar el segundo nivel por [`TOPE_FILAS`]: al bajar a una de
     /// esas carpetas hay que volver a medir.
     pub recortado: bool,
@@ -173,6 +174,9 @@ pub struct Avance {
     pub total_hijos: usize,
     /// Carpetas que faltan recorrer.
     pub pendientes: usize,
+    /// Se superó el umbral de `--deep-limit`: la medición sigue, pero la
+    /// pantalla avisa que puede tardar.
+    pub aviso: bool,
 }
 
 impl Avance {
@@ -312,11 +316,12 @@ fn run(
         terminados,
         hijos.len(),
         pendientes.len(),
+        limit,
     )));
 
     'recorrido: while let Some((indice, nieto, carpeta)) = pendientes.pop() {
         if cancel.load(Ordering::SeqCst) {
-            return;
+            break;
         }
         // Una carpeta ilegible no corta la medición: se sigue con las demás.
         let Ok(listado) = backend.list(&carpeta, true) else {
@@ -325,7 +330,7 @@ fn run(
         por_hijo[indice] = por_hijo[indice].saturating_sub(1);
         for entry in listado {
             if cancel.load(Ordering::SeqCst) {
-                return;
+                break 'recorrido;
             }
             entradas += 1;
             if entry.kind == EntryKind::Dir {
@@ -393,10 +398,6 @@ fn run(
                     }
                 }
             }
-            if limit > 0 && entradas >= limit {
-                medicion.truncado = true;
-                break 'recorrido;
-            }
             if ultimo.elapsed() >= progreso {
                 let _ = tx.send(Event::Avance(avance_de(
                     entradas,
@@ -404,6 +405,7 @@ fn run(
                     terminados,
                     hijos.len(),
                     pendientes.len(),
+                    limit,
                 )));
                 ultimo = Instant::now();
             }
@@ -414,9 +416,6 @@ fn run(
         }
     }
 
-    if cancel.load(Ordering::SeqCst) {
-        return;
-    }
     // Un último avance al 100 %: la pantalla no queda a mitad de barra.
     let _ = tx.send(Event::Avance(avance_de(
         entradas,
@@ -424,6 +423,7 @@ fn run(
         terminados,
         hijos.len(),
         pendientes.len(),
+        limit,
     )));
     // Cada segundo nivel se ordena una vez (el que se abre al bajar lo muestra
     // tal cual) y se comparte con `Arc`: el nivel cacheado no copia filas.
@@ -434,6 +434,7 @@ fn run(
         }
     }
     medicion.hijos = Arc::new(hijos);
+    medicion.parcial = cancel.load(Ordering::SeqCst);
     medicion.recortado = recortado;
     medicion.ordenar();
     crate::traza!(
@@ -451,6 +452,7 @@ fn avance_de(
     terminados: usize,
     total_hijos: usize,
     pendientes: usize,
+    limite: usize,
 ) -> Avance {
     Avance {
         entradas,
@@ -458,6 +460,7 @@ fn avance_de(
         terminados: terminados.min(total_hijos),
         total_hijos,
         pendientes,
+        aviso: crate::deep_scan::umbral_superado(limite, entradas),
     }
 }
 
@@ -564,8 +567,17 @@ impl VistaUso {
         total
     }
 
+    /// Descarta la medición en curso (cerrar la pantalla o elegir una carpeta).
     pub fn cancelar(&mut self) {
         if let Some(handle) = self.escaneo.take() {
+            handle.stop();
+        }
+    }
+
+    /// Corta la medición **sin** descartarla: el `Listo` parcial que sigue se
+    /// aplica al nivel y la pantalla queda como si hubiera terminado.
+    pub fn detener(&mut self) {
+        if let Some(handle) = &self.escaneo {
             handle.stop();
         }
     }
@@ -647,6 +659,12 @@ impl VistaUso {
     pub fn tecla(&mut self, key: KeyEvent) -> Accion {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // Con una medición en curso, Esc la corta y deja la vista abierta
+            // con lo medido hasta ahí (marcado como parcial). `q`/`d` cierran.
+            KeyCode::Esc if self.escaneando() => {
+                self.detener();
+                return Accion::Nada;
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.cancelar();
                 self.cerrada = true;
@@ -805,7 +823,6 @@ mod tests {
         assert_eq!(medicion.archivos, 4);
         // grande, hondo y chico: las carpetas de este nivel y las de adentro.
         assert_eq!(medicion.carpetas, 3);
-        assert!(!medicion.truncado);
         assert!(medicion.error.is_none());
     }
 
@@ -869,10 +886,34 @@ mod tests {
     }
 
     #[test]
-    fn el_tope_corta_la_medicion_y_lo_dice() {
+    fn el_umbral_no_corta_la_medicion_y_avisa_en_el_avance() {
         let dir = arbol();
-        let medicion = medir(&dir, 2);
-        assert!(medicion.truncado, "con tope 2 tiene que cortarse");
+        let handle = spawn(local(), Location::local(dir.path()), 2, TOPE_FILAS);
+        let mut avisos = 0;
+        let medicion = loop {
+            match handle.rx.recv().expect("la medición termina") {
+                Event::Avance(avance) => avisos += usize::from(avance.aviso),
+                Event::Listo(medicion) => break medicion,
+            }
+        };
+        // Con umbral 2 el avance lo marca (hay más de dos entradas)…
+        assert!(avisos > 0, "el umbral tiene que avisar en el avance");
+        // …pero la medición es completa: nada de números parciales.
+        assert_eq!(medicion.total, 1150);
+        assert_eq!(medicion.archivos, 4);
+        assert_eq!(medicion.carpetas, 3);
+    }
+
+    #[test]
+    fn sin_umbral_nunca_avisa() {
+        let dir = arbol();
+        let handle = spawn(local(), Location::local(dir.path()), 0, TOPE_FILAS);
+        while let Ok(evento) = handle.rx.recv() {
+            match evento {
+                Event::Avance(avance) => assert!(!avance.aviso, "0 = sin aviso"),
+                Event::Listo(_) => break,
+            }
+        }
     }
 
     #[test]
@@ -893,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelar_no_entrega_resultado() {
+    fn cancelar_entrega_la_medicion_parcial() {
         let dir = arbol();
         let handle = spawn_con(
             local(),
@@ -904,11 +945,42 @@ mod tests {
         );
         handle.stop();
         let eventos: Vec<Event> = handle.rx.iter().collect();
-        assert!(
-            !eventos
-                .iter()
-                .any(|evento| matches!(evento, Event::Listo(_))),
-            "cancelado no puede entregar el resultado"
+        match eventos.last() {
+            Some(Event::Listo(medicion)) => {
+                assert!(medicion.parcial, "el corte manual tiene que quedar marcado");
+            }
+            _ => panic!("el corte manual entrega lo medido hasta ahí"),
+        }
+    }
+
+    #[test]
+    fn esc_con_la_medicion_en_curso_no_cierra_la_vista() {
+        let dir = arbol();
+        let backend = local();
+        let mut vista = VistaUso::nueva(0, Location::local(dir.path()), Arc::clone(&backend), 0);
+        // Fuerza un escaneo en curso (el real puede haber terminado ya).
+        vista.escaneo = Some(spawn(
+            backend,
+            Location::local(dir.path()),
+            0,
+            TOPE_FILAS,
+        ));
+
+        assert_eq!(
+            vista.tecla(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Accion::Nada,
+            "Esc corta la medición, no cierra la pantalla"
+        );
+        assert!(!vista.cerrada, "la vista sigue abierta");
+
+        // El resultado parcial llega y se puede seguir usando la pantalla.
+        esperar(&mut vista);
+        assert!(!vista.escaneando());
+        assert!(vista.nivel().medicion.parcial);
+        assert_eq!(
+            vista.tecla(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Accion::Cerrar,
+            "con la medición terminada, Esc sí cierra"
         );
     }
 
@@ -1018,9 +1090,10 @@ mod tests {
     }
 
     #[test]
-    fn esc_cierra_y_cancela() {
+    fn esc_con_la_medicion_terminada_cierra() {
         let dir = arbol();
         let mut vista = VistaUso::nueva(0, Location::local(dir.path()), local(), 0);
+        esperar(&mut vista);
         assert_eq!(
             vista.tecla(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Accion::Cerrar

@@ -108,6 +108,9 @@ fn avisa_y_sale_cuando_se_corta_el_cliente() {
 }
 
 #[test]
+// `--listen` es el listener del enlace directo: sin la feature el binario
+// responde «este binario no trae enlace directo» y sale con 2.
+#[cfg(feature = "direct")]
 fn serve_listen_imprime_el_token_y_sale_por_vida() {
     // Modo manual (H08): el servidor genera el token, lo imprime en su
     // terminal y escucha. Con `--session-lifetime` sale solo, sin señal.

@@ -9,6 +9,11 @@
 //! temporal: no hay red, no se toca el `PATH` global y el deploy se prueba de
 //! verdad (umask, `chmod`, `sha256sum`, `mv`).
 
+// El fixture corre el comando remoto con el userland **local** y asume el de un
+// remoto GNU (`sha256sum`, `stat -c`, `touch -d`). En Darwin se omite: portarlo
+// pide shims de esas utilidades por `PATH`, igual que `exec_sh.rs`.
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,6 +46,10 @@ n=$((n + 1))
 printf '%s' "$n" > "$dir/n"
 cat > "$dir/stdin.$n" 2>/dev/null || true
 {hook}
+# `uname` determinista: sin esto el escenario depende del host (en una Mac
+# diría Darwin y elegiría otro artefacto). Un `hook` que lo intercepte sale
+# antes y gana.
+case "$*" in *uname*) printf 'Linux x86_64\n'; exit 0;; esac
 # Modelo de sshd: se salta `--`, el destino y se une el resto con espacios
 # (OpenSSH hace exactamente eso); después lo ejecuta con `sh -c`.
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
@@ -140,6 +149,62 @@ fn endpoint() -> EndpointId {
     EndpointId::parse("yo@h:2222").unwrap()
 }
 
+/// Mach-O 64 con el `cputype` dado: alcanza la cabecera para identificar la
+/// plataforma (el deploy no lo ejecuta acá).
+fn macho(cpu: u32) -> Vec<u8> {
+    let mut datos = vec![0u8; 64];
+    datos[..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    datos[4..8].copy_from_slice(&cpu.to_le_bytes());
+    datos
+}
+
+/// El artefacto lo elige el **destino**, no el cliente: un cliente Linux con el
+/// Mach-O al lado sube ese binario a un remoto Darwin, sin exigirle ser ELF.
+#[test]
+fn el_artefacto_lo_elige_el_destino_y_no_el_cliente() {
+    let dist = tempfile::tempdir().unwrap();
+    let mac = dist.path().join("filetunnel-darwin-arm64");
+    escribir(&mac, &macho(0x0100_000C));
+    // Un ELF también en la carpeta: no tiene que ser el elegido.
+    escribir(&dist.path().join("filetunnel-linux-x86_64"), &elf(false));
+
+    let probe_json = format!(r#"{{"ver":"{VERSION}","arch":"aarch64","os":"Darwin","features":0}}"#);
+    // `uname` dice Darwin; el probe posterior al deploy lo intercepta el hook.
+    let falso = Falso::nuevo(&format!(
+        "case \"$*\" in *uname*) printf 'Darwin arm64\\n'; exit 0;; \
+         *probe*) printf '%s\\n' '{probe_json}'; exit 0;; esac"
+    ));
+    let home = falso.home();
+    let bootstrap = Bootstrap::new(falso.runner(&home), Some(dist.path().to_path_buf()));
+
+    let outcome = bootstrap.boot(&endpoint(), &SshOptions::default());
+    let binario = outcome.resultado.expect("deploya el artefacto de Darwin");
+    assert!(binario.deployed, "el remoto no tenía el binario");
+    assert_eq!(
+        fs::read(&binario.path).unwrap(),
+        fs::read(&mac).unwrap(),
+        "se sube el Mach-O byte por byte"
+    );
+    // La carpeta de caché es la del hash **de ese** artefacto.
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(fs::read(&mac).unwrap());
+        format!("{:x}", hasher.finalize())
+    };
+    assert!(
+        binario.path.to_string_lossy().contains(&hash[..16]),
+        "{:?}",
+        binario.path
+    );
+    // No se le exigió un ELF estático: el deploy llegó a subir.
+    let invocaciones = falso.invocaciones();
+    assert!(
+        invocaciones.iter().any(|argv| contiene(argv, "mkdir -p")),
+        "{invocaciones:?}"
+    );
+}
+
 fn contiene(argv: &[String], aguja: &str) -> bool {
     argv.iter().any(|arg| arg.contains(aguja))
 }
@@ -213,14 +278,15 @@ fn el_argv_lleva_batchmode_y_ejecuta_sin_sh_c() {
     assert_eq!(binario.version, VERSION);
 
     let invocaciones = falso.invocaciones();
-    // G3-04: primero el hash (verificación), después el probe.
-    assert_eq!(invocaciones.len(), 2, "hash + probe: {invocaciones:?}");
+    // `uname` elige el artefacto; después el hash (G3-04) y el probe.
+    assert_eq!(invocaciones.len(), 3, "uname + hash + probe: {invocaciones:?}");
+    assert!(contiene(&invocaciones[0], "uname"), "{:?}", invocaciones[0]);
     assert!(
-        contiene(&invocaciones[0], "sha256sum"),
+        contiene(&invocaciones[1], "sha256sum"),
         "{:?}",
-        invocaciones[0]
+        invocaciones[1]
     );
-    let argv = &invocaciones[1];
+    let argv = &invocaciones[2];
     assert_eq!(argv[0], "-T", "sin PTY");
     assert!(argv.windows(2).any(|par| par == ["-o", "BatchMode=yes"]));
     assert!(contiene(argv, "ConnectTimeout="));
@@ -478,20 +544,21 @@ fn deploy_completo_verifica_hash_y_deja_0700() {
     assert!(aviso.contains("deploy: "), "{aviso}");
     assert!(aviso.contains("v"), "{aviso}");
 
-    // Invocaciones exactas: caché, **hash antes de ejecutar** (G3-04, que
-    // falla porque no hay binario y evita el probe), uname, subida con hash,
-    // mv y re-verificación (L-03/L-11).
+    // Invocaciones exactas: `uname` (elige el artefacto), caché, **hash antes
+    // de ejecutar** (G3-04, que falla porque no hay binario y evita el probe),
+    // subida con hash, mv y re-verificación (L-03/L-11). El artefacto es de la
+    // plataforma local, así que no hay probe posterior al deploy.
     let invocaciones = falso.invocaciones();
     assert_eq!(invocaciones.len(), 6, "{invocaciones:?}");
+    assert!(contiene(&invocaciones[0], "uname"), "{invocaciones:?}");
     assert!(
-        contiene(&invocaciones[0], "XDG_CACHE_HOME"),
+        contiene(&invocaciones[1], "XDG_CACHE_HOME"),
         "base de caché"
     );
     assert!(
-        contiene(&invocaciones[1], "sha256sum"),
+        contiene(&invocaciones[2], "sha256sum"),
         "hash del existente antes de cualquier ejecución"
     );
-    assert!(contiene(&invocaciones[2], "uname"));
     let subida = invocaciones
         .iter()
         .position(|argv| contiene(argv, "mkdir -p"))
@@ -632,7 +699,10 @@ fn una_arquitectura_fuera_de_la_matriz_no_deploya() {
 
     let outcome = bootstrap.boot(&endpoint(), &SshOptions::default());
     match outcome.resultado {
-        Err(Failure::NoBinary { arch }) => assert_eq!(arch, "Linux aarch64"),
+        Err(Failure::NoBinary { arch }) => {
+            assert!(arch.starts_with("Linux aarch64"), "{arch}");
+            assert!(arch.contains("linux x86_64"), "y qué artefactos hay: {arch}");
+        }
         otro => panic!("esperaba NoBinary, vino {otro:?}"),
     }
     assert!(outcome.events.iter().any(|evento| matches!(
@@ -679,10 +749,11 @@ fn no_se_ejecuta_un_binario_remoto_con_otro_hash() {
         invocaciones.iter().all(|argv| !contiene(argv, "probe")),
         "nunca se ejecuta el binario ajeno: {invocaciones:?}"
     );
-    // Con `server_path` fijo no hay que resolver el caché: la primera
-    // invocación es el hash, antes de cualquier ejecución.
+    // Con `server_path` fijo no hay que resolver el caché: después de `uname`
+    // (que elige el artefacto) va el hash, antes de cualquier ejecución.
+    assert!(contiene(&invocaciones[0], "uname"), "{invocaciones:?}");
     assert!(
-        contiene(&invocaciones[0], "sha256sum"),
+        contiene(&invocaciones[1], "sha256sum"),
         "hash antes de ejecutar: {invocaciones:?}"
     );
 }

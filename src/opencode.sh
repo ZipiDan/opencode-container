@@ -9,8 +9,8 @@
 # ==========================
 # CONFIGURACIÓN GENERAL (EDITABLE)
 # ==========================
-VERSION="5.0.0"
-TAG_RELEASE="v5.0.0"
+VERSION="5.1.0"
+TAG_RELEASE="v5.1.0"
 # Ruta fija para la configuración global (opencode.json con API keys, providers, etc.)
 # No se ve afectada por -config, siempre en $HOME/.config/opencode/
 GLOBAL_CONFIG_DIR="${HOME}/.config/opencode"
@@ -808,6 +808,19 @@ restart_opencode_container() {
   local -a create_args=()
   mapfile -t create_args < <(podman inspect -f '{{range .Config.CreateCommand}}{{println .}}{{end}}' "$name" 2>/dev/null)
 
+  # Podman cierra la salida del template con su propio salto de línea, así que
+  # mapfile agrega un último elemento vacío. Ese "" viajaría como argumento al
+  # comando del contenedor (p. ej. `serve --port 6096 --hostname 0.0.0.0 ""`):
+  # opencode lo lee como error de uso, imprime la ayuda y sale, y el contenedor
+  # muere en el arranque. Se descartan los vacíos del final; uno legítimo en el
+  # medio del argv se conserva.
+  local last_idx
+  last_idx=$((${#create_args[@]} - 1))
+  while [[ "$last_idx" -ge 0 && -z "${create_args[$last_idx]}" ]]; do
+    unset 'create_args[last_idx]'
+    last_idx=$((last_idx - 1))
+  done
+
   # Fallback: podman no expone el argv (contenedor creado por otra vía).
   # 'podman restart' conserva todos los parámetros, pero no cambia la imagen.
   if [[ ${#create_args[@]} -lt 2 || "${create_args[1]}" != "run" ]]; then
@@ -1116,7 +1129,11 @@ wait_for_web_server() {
   for ((i = 1; i <= attempts; i++)); do
     if ! podman inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
       echo -e "${RED}[ERROR]${NC} El contenedor '${name}' se detuvo durante el arranque." >&2
-      podman logs --tail 50 "$name" 2>&1 | tail -n 50 >&2 || true
+      if podman inspect "$name" >/dev/null 2>&1; then
+        podman logs --tail 50 "$name" 2>&1 | tail -n 50 >&2 || true
+      else
+        echo -e "${YELLOW}[AVISO]${NC} El contenedor ya no existe (se lanzó con --rm): Podman descartó sus logs." >&2
+      fi
       return 1
     fi
     if http_get_ok "http://127.0.0.1:${port}/api/info" opencode "$pass"; then

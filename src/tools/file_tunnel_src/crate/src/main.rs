@@ -318,6 +318,7 @@ fn start_tui(run: cli::RunConfig) -> i32 {
         escaladas: file_tunnel_core::remote::Escaladas::nuevas(),
         // El binario que corre ahora es el que se despliega.
         binario: None,
+        dist_dir: run.remote.dist_dir.clone(),
     };
     match run_tui(run.app, zones, &remotas, run.vault) {
         Ok(()) => 0,

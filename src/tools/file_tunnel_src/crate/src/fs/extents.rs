@@ -132,6 +132,9 @@ mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
 
+    // Darwin: `SEEK_HOLE` de APFS no distingue huecos (devuelve el archivo
+    // entero como datos), así que los casos con huecos reales van sólo en Linux.
+
     /// Directorio en un FS que informe huecos de verdad.
     ///
     /// `std::env::temp_dir()` puede caer en un FS que no los soporta (el
@@ -181,6 +184,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn hueco_inicial_intermedio_y_final() {
         // 1 MiB de total: datos en 0..4 KiB, hueco, datos en 512 KiB..516 KiB,
         // hueco hasta el final.
@@ -208,6 +212,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn un_archivo_todo_hueco_no_tiene_tramos() {
         let (_dir, ruta) = archivo_con(&[], 1024 * 1024);
         let tramos = extents(&ruta).expect("el FS soporta SEEK_HOLE");

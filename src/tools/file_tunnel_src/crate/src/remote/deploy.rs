@@ -39,37 +39,49 @@ if [ -z "${HOME:-}" ]; then exit 4; fi
 printf '%s\n' "$HOME/.cache"
 "#;
 
-/// Sube stdin al temporal y devuelve el SHA-256 calculado **en el remoto**.
-/// `$1` = directorio por hash, `$2` = archivo temporal.
+/// Hash del remoto, portable: GNU `sha256sum`, BSD/macOS `shasum -a 256` u
+/// `openssl`. Un remoto Darwin no trae `sha256sum`, y sin hash no hay deploy
+/// verificado.
+const HASH_REMOTO: &str = r#"hash_de() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"
+  else openssl dgst -sha256 -r -- "$1"; fi
+}"#;
+
+/// Guion que imprime el SHA-256 (hex, 64) de `archivo` —una expresión POSIX:
+/// `"$1"` o `"$2"`—. `encabezado` es lo que hace el guion antes de hashear.
 ///
 /// GNU `sha256sum` prefija la línea con `\` cuando el nombre tiene `\n` o `\`:
 /// se quita antes de imprimir (L-04).
-const GUION_SUBIDA: &str = r#"set -eu
+fn guion_con_hash(encabezado: &str, archivo: &str) -> String {
+    format!(
+        r#"{encabezado}
 LC_ALL=C
 export LC_ALL
-umask 077
-mkdir -p "$1"
-chmod 700 "$1"
-cat > "$2"
-chmod 700 "$2"
-sha256sum -- "$2" | {
+{HASH_REMOTO}
+hash_de {archivo} | {{
   read -r suma resto
-  case $suma in \\*) suma=${suma#\\} ;; esac
+  case $suma in \\*) suma=${{suma#\\}} ;; esac
   printf '%s' "$suma"
+}}
+"#
+    )
 }
-"#;
+
+/// Sube stdin al temporal y devuelve el SHA-256 calculado **en el remoto**.
+/// `$1` = directorio por hash, `$2` = archivo temporal.
+fn guion_subida() -> String {
+    guion_con_hash(
+        "set -eu\numask 077\nmkdir -p \"$1\"\nchmod 700 \"$1\"\ncat > \"$2\"\nchmod 700 \"$2\"",
+        "\"$2\"",
+    )
+}
 
 /// SHA-256 del archivo final, para re-verificar después del `mv` (L-03).
 /// `$1` = archivo.
-const GUION_VERIFICAR: &str = r#"set -eu
-LC_ALL=C
-export LC_ALL
-sha256sum -- "$1" | {
-  read -r suma resto
-  case $suma in \\*) suma=${suma#\\} ;; esac
-  printf '%s' "$suma"
+fn guion_verificar() -> String {
+    guion_con_hash("set -eu", "\"$1\"")
 }
-"#;
 
 /// `mv` atómico dentro del mismo directorio. `$1` temporal, `$2` final.
 const GUION_MOVER: &str = r#"set -eu
@@ -129,15 +141,108 @@ impl Arch {
         Ok(Arch { os, arch })
     }
 
-    /// v1 sólo distribuye `Linux x86_64-musl` (ADR-0012). El `os` se compara sin
-    /// distinguir mayúsculas: `uname` dice `Linux` y el `probe` informa
-    /// `consts::OS` (`linux`).
-    pub fn supported(&self) -> bool {
-        self.os.eq_ignore_ascii_case("linux") && self.arch == "x86_64"
+    /// Plataforma canónica del remoto, o `None` si no es una que sepamos
+    /// emparejar con un artefacto. Normaliza lo que dicen `uname` y el `probe`
+    /// (`Darwin arm64`, `linux aarch64`, …).
+    pub fn plataforma(&self) -> Option<Plataforma> {
+        let os = match self.os.to_ascii_lowercase().as_str() {
+            "linux" => "linux",
+            "darwin" => "darwin",
+            _ => return None,
+        };
+        let arch = match (os, self.arch.to_ascii_lowercase().as_str()) {
+            ("linux", "x86_64") | ("linux", "amd64") => "x86_64",
+            ("linux", "aarch64") | ("linux", "arm64") => "aarch64",
+            ("linux", "armv7l") | ("linux", "armv7") => "armv7",
+            ("darwin", "arm64") | ("darwin", "aarch64") => "aarch64",
+            ("darwin", "x86_64") => "x86_64",
+            _ => return None,
+        };
+        Some(Plataforma { os, arch })
     }
 
     pub fn texto(&self) -> String {
         format!("{} {}", self.os, self.arch)
+    }
+}
+
+/// Plataforma de un binario o de un endpoint, en forma canónica: lo que se lee
+/// de la cabecera y lo que dice `uname` se comparan con esto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plataforma {
+    pub os: &'static str,
+    pub arch: &'static str,
+}
+
+impl Plataforma {
+    pub fn texto(&self) -> String {
+        format!("{} {}", self.os, self.arch)
+    }
+}
+
+/// Plataforma que declara la **cabecera** de un binario (ELF o Mach-O 64).
+///
+/// El nombre del archivo no decide nada: un `filetunnel` renombrado sigue
+/// siendo lo que dice su cabecera. Devuelve `None` si no es ninguno de los dos.
+fn plataforma_de(datos: &[u8]) -> Option<Plataforma> {
+    // ELF (Linux): `e_machine` en el offset 18, sólo little-endian.
+    if datos.starts_with(b"\x7fELF") {
+        if datos.len() < 20 || datos[5] != 1 {
+            return None;
+        }
+        let maquina = u16::from_le_bytes([datos[18], datos[19]]);
+        let arch = match maquina {
+            0x3E => "x86_64",
+            0xB7 => "aarch64",
+            0x28 => "armv7",
+            _ => return None,
+        };
+        return Some(Plataforma {
+            os: "linux",
+            arch,
+        });
+    }
+    // Mach-O 64 (Darwin): magic `0xFEEDFACF` y `cputype` en el offset 4.
+    if datos.len() >= 8 {
+        let magic = u32::from_le_bytes([datos[0], datos[1], datos[2], datos[3]]);
+        if magic == 0xFEED_FACF {
+            let cpu = u32::from_le_bytes([datos[4], datos[5], datos[6], datos[7]]);
+            let arch = match cpu {
+                0x0100_000C => "aarch64",
+                0x0100_0007 => "x86_64",
+                _ => return None,
+            };
+            return Some(Plataforma {
+                os: "darwin",
+                arch,
+            });
+        }
+    }
+    None
+}
+
+/// Cabecera de un archivo (los primeros 64 bytes alcanzan para las dos).
+fn plataforma_de_archivo(ruta: &Path) -> Option<Plataforma> {
+    let mut cabecera = [0u8; 64];
+    let mut archivo = std::fs::File::open(ruta).ok()?;
+    let leidos = archivo.read(&mut cabecera).ok()?;
+    plataforma_de(&cabecera[..leidos])
+}
+
+fn artefacto(ruta: PathBuf) -> Artefacto {
+    let plataforma = plataforma_de_archivo(&ruta);
+    Artefacto { ruta, plataforma }
+}
+
+/// Plataforma de este proceso, en la misma forma canónica que [`Plataforma`].
+/// `consts::OS` dice `macos` y acá `Darwin`/`darwin` es `darwin`.
+fn plataforma_local() -> Plataforma {
+    Plataforma {
+        os: match std::env::consts::OS {
+            "macos" => "darwin",
+            otro => otro,
+        },
+        arch: std::env::consts::ARCH,
     }
 }
 
@@ -247,7 +352,7 @@ impl SkipReason {
         match self {
             SkipReason::NoDeploy => "--no-deploy",
             SkipReason::SinCache => "el remoto no tiene caché escribible",
-            SkipReason::Arch => "arquitectura sin binario en v1",
+            SkipReason::Arch => "sin binario para la plataforma del destino",
         }
     }
 }
@@ -336,32 +441,72 @@ pub struct BootOutcome {
     pub resultado: Result<BinarioRemoto, Failure>,
 }
 
+/// Un binario propio, con la plataforma que declara su cabecera.
+#[derive(Debug, Clone)]
+struct Artefacto {
+    ruta: PathBuf,
+    /// `None` = la cabecera no se reconoce. Un artefacto así sólo se usa si es
+    /// el único disponible: es el caso de `with_binary` (tests), que pasan
+    /// cualquier archivo y esperan el comportamiento de antes.
+    plataforma: Option<Plataforma>,
+}
+
+/// Prefijo de los binarios propios que se escanean junto al ejecutable.
+const PREFIJO_ARTEFACTO: &str = "filetunnel";
+
 /// Probe + deploy sobre un endpoint.
+///
+/// El artefacto se elige por la plataforma del **remoto** (`uname`), no por la
+/// del cliente: una Mac deploya el musl a un Linux y su propio Mach-O a otra Mac.
 pub struct Bootstrap {
     pub runner: SshRunner,
-    /// Binario local a subir; por defecto `current_exe()`.
-    pub local_bin: PathBuf,
-    /// Hash del binario local; `None` = calcularlo. Los tests lo fijan para
-    /// saber de antemano el directorio por hash.
+    /// Binarios disponibles; el primero es el ejecutable en curso.
+    artefactos: Vec<Artefacto>,
+    /// Hash fijado por el test (para saber de antemano la carpeta por hash).
+    /// `None` = calcularlo del artefacto elegido.
     pub local_hash: Option<[u8; 32]>,
 }
 
 impl Bootstrap {
-    /// Con el binario en ejecución como origen del deploy.
-    pub fn new(runner: SshRunner) -> Bootstrap {
-        let local_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("filetunnel"));
+    /// Con el ejecutable en curso más los `filetunnel-*` de su carpeta (o de
+    /// `dist_dir`, si se pasó).
+    pub fn new(runner: SshRunner, dist_dir: Option<PathBuf>) -> Bootstrap {
+        let actual = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(PREFIJO_ARTEFACTO));
+        let dir = dist_dir.or_else(|| actual.parent().map(Path::to_path_buf));
+        let mut artefactos = vec![artefacto(actual.clone())];
+        if let Some(dir) = dir {
+            for entrada in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let ruta = entrada.path();
+                let es_nuestro = ruta
+                    .file_name()
+                    .and_then(|nombre| nombre.to_str())
+                    .is_some_and(|nombre| nombre.starts_with(PREFIJO_ARTEFACTO));
+                // Un symlink o un directorio con el mismo prefijo no es un artefacto.
+                if ruta == actual || !es_nuestro || !entrada.path().is_file() {
+                    continue;
+                }
+                let candidato = artefacto(ruta);
+                // Un archivo del mismo prefijo sin cabecera reconocida (un `.d`
+                // de cargo) no es un artefacto: no se ofrece para ningún destino.
+                if candidato.plataforma.is_some() {
+                    artefactos.push(candidato);
+                }
+            }
+        }
+        // Orden estable: el primero es siempre el ejecutable en curso.
+        artefactos[1..].sort_by(|a, b| a.ruta.cmp(&b.ruta));
         Bootstrap {
             runner,
-            local_bin,
+            artefactos,
             local_hash: None,
         }
     }
 
-    /// Con un binario explícito (tests y `--bin` futuro).
+    /// Con un binario explícito (tests y el `--bin` interno del E2E).
     pub fn with_binary(runner: SshRunner, local_bin: impl Into<PathBuf>) -> Bootstrap {
         Bootstrap {
             runner,
-            local_bin: local_bin.into(),
+            artefactos: vec![artefacto(local_bin.into())],
             local_hash: None,
         }
     }
@@ -388,9 +533,22 @@ impl Bootstrap {
         opts: &SshOptions,
         events: &mut Vec<BootEvent>,
     ) -> Result<BinarioRemoto, Failure> {
-        // La ruta se resuelve una sola vez: resolverla cuesta un comando
-        // remoto (la base del caché) y no cambia a lo largo del arranque.
-        let path = match self.ruta_servidor(id, opts) {
+        // 1) Qué es el remoto. Se pregunta primero porque de eso depende qué
+        //    artefacto se sube (una Mac manda el musl a Linux y su Mach-O a Mac).
+        let arch = self.arch(id, opts)?;
+        let Some(artefacto) = self.artefacto_para(&arch) else {
+            events.push(BootEvent::DeploySkipped {
+                id: id.clone(),
+                reason: SkipReason::Arch,
+            });
+            return Err(Failure::NoBinary {
+                arch: self.sin_artefacto(&arch),
+            });
+        };
+
+        // 2) La ruta en el remoto: la del caché por hash del artefacto elegido.
+        //    Cuesta un comando remoto y no cambia a lo largo del arranque.
+        let path = match self.ruta_servidor(id, opts, artefacto) {
             Ok(path) => path,
             // Sin caché no hay ni dónde probar: ADR-0008 manda a `exec`.
             Err(Failure::NoCache) => {
@@ -403,11 +561,11 @@ impl Bootstrap {
             Err(failure) => return Err(failure),
         };
 
-        // 1) ¿Ya hay **nuestro** binario? Primero el hash, después `probe`
+        // 3) ¿Ya hay **nuestro** binario? Primero el hash, después `probe`
         //    (G3-04): nunca se ejecuta un archivo del remoto que no sea
         //    exactamente el local. Sin `sha256sum` (o si no coincide) se trata
         //    como ausente y sigue el deploy.
-        let local = self.hash_local().ok();
+        let local = self.hash_de(artefacto).ok();
         let remoto = self.hash_remoto(id, opts, &path);
         let verificado = matches!(
             (&local, &remoto),
@@ -427,17 +585,7 @@ impl Bootstrap {
             }
         }
 
-        // 2) Arquitectura: fuera de la matriz no se deploya (ADR-0012).
-        let arch = self.arch(id, opts)?;
-        if !arch.supported() {
-            events.push(BootEvent::DeploySkipped {
-                id: id.clone(),
-                reason: SkipReason::Arch,
-            });
-            return Err(Failure::NoBinary { arch: arch.texto() });
-        }
-
-        // 3) `--no-deploy`: no se escribe nada en el remoto.
+        // 4) `--no-deploy`: no se escribe nada en el remoto.
         if opts.no_deploy {
             events.push(BootEvent::DeploySkipped {
                 id: id.clone(),
@@ -446,7 +594,7 @@ impl Bootstrap {
             return Err(Failure::NoBinary { arch: arch.texto() });
         }
 
-        // 4) Está ahí con **nuestro** hash y aun así el probe falló: subirlo
+        // 5) Está ahí con **nuestro** hash y aun así el probe falló: subirlo
         //    otra vez no cambia nada, se corta con un error claro en vez de
         //    re-deployar en cada arranque (L-11).
         if verificado {
@@ -460,13 +608,79 @@ impl Bootstrap {
             )));
         }
 
-        // 5) Deploy verificado.
-        self.deploy_en(id, opts, &path, events)
+        // 6) Deploy verificado. Si el artefacto es de **otra** plataforma (una
+        //    Mac mandando el musl a Linux, o al revés), acá no se puede ejecutar:
+        //    el remoto confirma que arranca y que es la misma versión. Con un
+        //    artefacto de la plataforma local ese chequeo no agrega nada.
+        let binario = self.deploy_en(id, opts, &path, artefacto, events)?;
+        if artefacto.plataforma.is_some_and(|p| p != plataforma_local()) {
+            return match self.probe_en(id, opts, &binario.path) {
+                Ok(info) if info.ver == VERSION => Ok(BinarioRemoto {
+                    version: info.ver,
+                    ..binario
+                }),
+                Ok(info) => Err(Failure::DeployFailed(format!(
+                    "el artefacto de {} es v{} y el cliente v{VERSION}: compilá los dos \
+                     con la misma versión",
+                    arch.texto(),
+                    info.ver
+                ))),
+                Err(_) => Err(Failure::DeployFailed(format!(
+                    "el artefacto de {} no arranca en el remoto: no es un binario de esa \
+                     arquitectura o está corrupto",
+                    arch.texto()
+                ))),
+            };
+        }
+        Ok(binario)
+    }
+
+    /// Artefacto que corresponde a la plataforma del remoto.
+    fn artefacto_para(&self, arch: &Arch) -> Option<&Artefacto> {
+        if let Some(plataforma) = arch.plataforma() {
+            if let Some(artefacto) = self
+                .artefactos
+                .iter()
+                .find(|artefacto| artefacto.plataforma == Some(plataforma))
+            {
+                return Some(artefacto);
+            }
+        }
+        // Sin coincidencia: un único artefacto con cabecera desconocida se usa
+        // igual (tests con un archivo cualquiera). Con más de uno, no se adivina.
+        match self.artefactos.as_slice() {
+            [unico] if unico.plataforma.is_none() => Some(unico),
+            _ => None,
+        }
+    }
+
+    /// Texto de la falla cuando no hay artefacto: dice qué se buscó y qué hay.
+    fn sin_artefacto(&self, arch: &Arch) -> String {
+        let mut disponibles: Vec<String> = self
+            .artefactos
+            .iter()
+            .filter_map(|artefacto| artefacto.plataforma.map(|p| p.texto()))
+            .collect();
+        disponibles.sort();
+        disponibles.dedup();
+        format!(
+            "{} (artefactos: {})",
+            arch.texto(),
+            if disponibles.is_empty() {
+                "ninguno".to_string()
+            } else {
+                disponibles.join(", ")
+            }
+        )
     }
 
     /// `<bin> probe --json` con la ruta del servidor.
     pub fn probe(&self, id: &EndpointId, opts: &SshOptions) -> Result<ProbeInfo, Failure> {
-        let path = self.ruta_servidor(id, opts)?;
+        let artefacto = self
+            .artefactos
+            .first()
+            .ok_or_else(|| Failure::DeployFailed("no hay artefacto que probar".to_string()))?;
+        let path = self.ruta_servidor(id, opts, artefacto)?;
         self.probe_en(id, opts, &path)
     }
 
@@ -488,15 +702,20 @@ impl Bootstrap {
         Arch::from_uname(&salida.texto())
     }
 
-    /// Sube, verifica y mueve el binario. Deja el aviso en `events`.
+    /// Sube, verifica y mueve el artefacto que corresponde al remoto. Deja el
+    /// aviso en `events`.
     pub fn deploy(
         &self,
         id: &EndpointId,
         opts: &SshOptions,
         events: &mut Vec<BootEvent>,
     ) -> Result<BinarioRemoto, Failure> {
-        let path = self.ruta_servidor(id, opts)?;
-        self.deploy_en(id, opts, &path, events)
+        let arch = self.arch(id, opts)?;
+        let artefacto = self.artefacto_para(&arch).ok_or_else(|| Failure::NoBinary {
+            arch: self.sin_artefacto(&arch),
+        })?;
+        let path = self.ruta_servidor(id, opts, artefacto)?;
+        self.deploy_en(id, opts, &path, artefacto, events)
     }
 
     fn deploy_en(
@@ -504,9 +723,10 @@ impl Bootstrap {
         id: &EndpointId,
         opts: &SshOptions,
         final_path: &Path,
+        artefacto: &Artefacto,
         events: &mut Vec<BootEvent>,
     ) -> Result<BinarioRemoto, Failure> {
-        let hash = self.hash_local()?;
+        let hash = self.hash_de(artefacto)?;
         let final_path = final_path.to_path_buf();
         let dir = final_path
             .parent()
@@ -519,27 +739,30 @@ impl Bootstrap {
             hash_prefix: prefijo_hex(&hash),
         });
 
-        let datos = std::fs::read(&self.local_bin).map_err(|err| {
+        let datos = std::fs::read(&artefacto.ruta).map_err(|err| {
             Failure::DeployFailed(format!(
                 "no se pudo leer {}: {err}",
-                self.local_bin.display()
+                artefacto.ruta.display()
             ))
         })?;
         // L-11: un binario dinámico no corre en un remoto con otra glibc y el
-        // arranque quedaría en probe→deploy para siempre.
-        match es_estatico(&datos) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(Failure::DeployFailed(format!(
-                    "{} es un ELF dinámico: usá el build musl (`build_static.sh`)",
-                    self.local_bin.display()
-                )))
-            }
-            Err(motivo) => {
-                return Err(Failure::DeployFailed(format!(
-                    "{}: {motivo}",
-                    self.local_bin.display()
-                )))
+        // arranque quedaría en probe→deploy para siempre. Sólo aplica a los
+        // artefactos Linux: un Mach-O no es un ELF y no se valida así.
+        if artefacto.plataforma.map(|p| p.os) != Some("darwin") {
+            match es_estatico(&datos) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Failure::DeployFailed(format!(
+                        "{} es un ELF dinámico: usá el build musl (`build_static.sh`)",
+                        artefacto.ruta.display()
+                    )))
+                }
+                Err(motivo) => {
+                    return Err(Failure::DeployFailed(format!(
+                        "{}: {motivo}",
+                        artefacto.ruta.display()
+                    )))
+                }
             }
         }
 
@@ -548,7 +771,7 @@ impl Bootstrap {
         // de crear el temporal lo borra (L-02), y si el `rm` también falla se
         // informa en vez de ignorarse.
         let resultado = self
-            .correr_guion(id, opts, GUION_SUBIDA, &[&dir, &temp], Some(&datos))
+            .correr_guion(id, opts, &guion_subida(), &[&dir, &temp], Some(&datos))
             .and_then(|salida| {
                 let obtenido = salida.texto();
                 if obtenido != esperado {
@@ -561,7 +784,7 @@ impl Bootstrap {
                 // Re-verificación del archivo **final**: cierra la ventana entre
                 // el hash y el `mv` si otro cliente escribió el temporal (L-03).
                 let verificado = self
-                    .correr_guion(id, opts, GUION_VERIFICAR, &[&final_path], None)?
+                    .correr_guion(id, opts, &guion_verificar(), &[&final_path], None)?
                     .texto();
                 if verificado != esperado {
                     return Err(Failure::DeployMismatch {
@@ -597,13 +820,19 @@ impl Bootstrap {
         })
     }
 
-    /// Ruta del binario en el remoto: la del operador o la del caché por hash.
-    fn ruta_servidor(&self, id: &EndpointId, opts: &SshOptions) -> Result<PathBuf, Failure> {
+    /// Ruta del binario en el remoto: la del operador o la del caché por el
+    /// hash del artefacto elegido.
+    fn ruta_servidor(
+        &self,
+        id: &EndpointId,
+        opts: &SshOptions,
+        artefacto: &Artefacto,
+    ) -> Result<PathBuf, Failure> {
         if let Some(path) = &opts.server_path {
             return Ok(path.clone());
         }
         let base = self.cache_base(id, opts)?;
-        Ok(ruta_deploy(&base, &prefijo_hex(&self.hash_local()?)))
+        Ok(ruta_deploy(&base, &prefijo_hex(&self.hash_de(artefacto)?)))
     }
 
     fn cache_base(&self, id: &EndpointId, opts: &SshOptions) -> Result<PathBuf, Failure> {
@@ -626,7 +855,7 @@ impl Bootstrap {
     /// SHA-256 del archivo en el remoto, si existe y `sha256sum` está.
     fn hash_remoto(&self, id: &EndpointId, opts: &SshOptions, path: &Path) -> Option<String> {
         let salida = self
-            .correr_guion(id, opts, GUION_VERIFICAR, &[path], None)
+            .correr_guion(id, opts, &guion_verificar(), &[path], None)
             .ok()?;
         let texto = salida.texto();
         if texto.len() == 64 {
@@ -636,11 +865,11 @@ impl Bootstrap {
         }
     }
 
-    fn hash_local(&self) -> Result<[u8; 32], Failure> {
+    fn hash_de(&self, artefacto: &Artefacto) -> Result<[u8; 32], Failure> {
         if let Some(hash) = self.local_hash {
             return Ok(hash);
         }
-        copy::sha256_file(&self.local_bin, None).map_err(Failure::DeployFailed)
+        copy::sha256_file(&artefacto.ruta, None).map_err(Failure::DeployFailed)
     }
 
     fn run(&self, id: &EndpointId, opts: &SshOptions, comando: &OsStr) -> Result<Salida, Failure> {
@@ -1042,7 +1271,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archivo = dir.path().join("a\nb");
         std::fs::write(&archivo, b"contenido").unwrap();
-        let comando = comando_guion(GUION_VERIFICAR, &[&archivo]);
+        let comando = comando_guion(&guion_verificar(), &[&archivo]);
         let salida = std::process::Command::new("sh")
             .arg("-c")
             .arg(&comando)
@@ -1061,11 +1290,13 @@ mod tests {
         let arch = Arch::from_uname("Lin\x1b[31mux x86_64\n").unwrap();
         assert_eq!(arch.os, "Lin·[31mux");
         assert!(!arch.texto().contains('\x1b'));
-        // Un `os` con basura no es «Linux»: no se da por soportado.
-        assert!(!arch.supported());
+        // Un `os` con basura no es una plataforma conocida.
+        assert!(arch.plataforma().is_none());
         // Y `uname` (`Linux`) y el `probe` (`linux`) coinciden igual.
-        assert!(Arch::from_uname("Linux x86_64").unwrap().supported());
-        assert!(Arch::from_uname("linux x86_64").unwrap().supported());
+        for texto in ["Linux x86_64", "linux x86_64", "Darwin arm64", "Linux aarch64"] {
+            let arch = Arch::from_uname(texto).unwrap();
+            assert!(arch.plataforma().is_some(), "{texto}");
+        }
 
         let con_control = Arch::from_uname("Linux x86\x07_64").unwrap();
         assert!(!con_control.texto().contains('\x07'));
@@ -1122,6 +1353,30 @@ mod tests {
         datos
     }
 
+    fn elf_de(maquina: u16) -> Vec<u8> {
+        let mut datos = elf(false);
+        datos[18..20].copy_from_slice(&maquina.to_le_bytes());
+        datos
+    }
+
+    /// Mach-O 64 con el `cputype` dado (sólo la cabecera).
+    fn macho(cpu: u32) -> Vec<u8> {
+        let mut datos = vec![0u8; 64];
+        datos[..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        datos[4..8].copy_from_slice(&cpu.to_le_bytes());
+        datos
+    }
+
+    /// Artefacto de prueba con la ruta derivada de su plataforma.
+    fn artefacto_de(plataforma: Option<Plataforma>) -> Artefacto {
+        let ruta = PathBuf::from(
+            plataforma
+                .map(|p| p.texto())
+                .unwrap_or_else(|| "x".to_string()),
+        );
+        Artefacto { ruta, plataforma }
+    }
+
     #[test]
     fn solo_los_elf_estaticos_sirven() {
         assert_eq!(es_estatico(&elf(false)), Ok(true));
@@ -1150,22 +1405,153 @@ mod tests {
     #[test]
     fn arch_de_uname() {
         let arch = Arch::from_uname("Linux x86_64\n").unwrap();
-        assert!(arch.supported());
         assert_eq!(arch.texto(), "Linux x86_64");
+        assert_eq!(
+            arch.plataforma(),
+            Some(Plataforma {
+                os: "linux",
+                arch: "x86_64"
+            })
+        );
 
-        for (os, maquina) in [
-            ("Linux", "aarch64"),
-            ("FreeBSD", "amd64"),
-            ("Darwin", "arm64"),
+        // `uname` y el `probe` no coinciden en la forma: los dos se normalizan.
+        for (texto, os, arch) in [
+            ("Linux aarch64", "linux", "aarch64"),
+            ("Linux armv7l", "linux", "armv7"),
+            ("Darwin arm64", "darwin", "aarch64"),
+            ("Darwin x86_64", "darwin", "x86_64"),
         ] {
-            let otro = Arch::from_uname(&format!("{os} {maquina}")).unwrap();
-            assert!(
-                !otro.supported(),
-                "{os} {maquina} no está en la matriz de v1"
+            let leido = Arch::from_uname(texto).unwrap();
+            assert_eq!(
+                leido.plataforma(),
+                Some(Plataforma { os, arch }),
+                "{texto}"
             );
         }
+        // Un OS que no está en la matriz no se empareja con nada.
+        let otro = Arch::from_uname("FreeBSD amd64").unwrap();
+        assert!(otro.plataforma().is_none());
         assert!(Arch::from_uname("").is_err());
         assert!(Arch::from_uname("Linux").is_err());
+    }
+
+    #[test]
+    fn la_plataforma_sale_de_la_cabecera() {
+        // ELF (Linux) por `e_machine`, Mach-O (Darwin) por `cputype`.
+        assert_eq!(
+            plataforma_de(&elf(false)),
+            Some(Plataforma {
+                os: "linux",
+                arch: "x86_64"
+            })
+        );
+        assert_eq!(
+            plataforma_de(&elf_de(0xB7)),
+            Some(Plataforma {
+                os: "linux",
+                arch: "aarch64"
+            })
+        );
+        assert_eq!(
+            plataforma_de(&elf_de(0x28)),
+            Some(Plataforma {
+                os: "linux",
+                arch: "armv7"
+            })
+        );
+        assert_eq!(
+            plataforma_de(&macho(0x0100_000C)),
+            Some(Plataforma {
+                os: "darwin",
+                arch: "aarch64"
+            })
+        );
+        assert_eq!(
+            plataforma_de(&macho(0x0100_0007)),
+            Some(Plataforma {
+                os: "darwin",
+                arch: "x86_64"
+            })
+        );
+        // Un script no es un artefacto, ni un ELF big-endian, ni otra máquina.
+        assert!(plataforma_de(b"#!/bin/sh\n").is_none());
+        assert!(plataforma_de(&[]).is_none());
+        let mut big_endian = elf(false);
+        big_endian[5] = 2;
+        assert!(plataforma_de(&big_endian).is_none());
+        assert!(plataforma_de(&elf_de(0x03)).is_none(), "i386 no se empareja");
+    }
+
+    #[test]
+    fn el_artefacto_se_elige_por_la_plataforma_del_remoto() {
+        let bootstrap = Bootstrap {
+            runner: SshRunner::new(),
+            artefactos: vec![
+                artefacto_de(Some(Plataforma {
+                    os: "darwin",
+                    arch: "aarch64",
+                })),
+                artefacto_de(Some(Plataforma {
+                    os: "linux",
+                    arch: "x86_64",
+                })),
+            ],
+            local_hash: None,
+        };
+        let remoto = |texto: &str| Arch::from_uname(texto).unwrap();
+        // El cliente es irrelevante: decide el destino. Una Mac manda el musl a
+        // Linux y su Mach-O a otra Mac.
+        assert_eq!(
+            bootstrap.artefacto_para(&remoto("Linux x86_64")).map(|a| &a.ruta),
+            Some(&PathBuf::from("linux x86_64"))
+        );
+        assert_eq!(
+            bootstrap.artefacto_para(&remoto("Darwin arm64")).map(|a| &a.ruta),
+            Some(&PathBuf::from("darwin aarch64"))
+        );
+        // Sin artefacto para el destino no se adivina, y el motivo dice qué hay.
+        assert!(bootstrap.artefacto_para(&remoto("Linux aarch64")).is_none());
+        let motivo = bootstrap.sin_artefacto(&remoto("Linux aarch64"));
+        assert!(motivo.contains("Linux aarch64"), "{motivo}");
+        assert!(motivo.contains("linux x86_64"), "{motivo}");
+        assert!(motivo.contains("darwin aarch64"), "{motivo}");
+    }
+
+    #[test]
+    fn un_artefacto_sin_cabecera_solo_sirve_si_es_el_unico() {
+        let remoto = Arch::from_uname("Linux x86_64").unwrap();
+        let uno = Bootstrap {
+            runner: SshRunner::new(),
+            artefactos: vec![artefacto_de(None)],
+            local_hash: None,
+        };
+        assert_eq!(
+            uno.artefacto_para(&remoto).map(|a| &a.ruta),
+            Some(&PathBuf::from("x"))
+        );
+        let dos = Bootstrap {
+            runner: SshRunner::new(),
+            artefactos: vec![artefacto_de(None), artefacto_de(None)],
+            local_hash: None,
+        };
+        assert!(dos.artefacto_para(&remoto).is_none());
+    }
+
+    #[test]
+    fn el_guion_de_hash_trae_las_tres_herramientas() {
+        // Un remoto Darwin no tiene `sha256sum`: el guion tiene que poder
+        // verificar con `shasum` (BSD) o `openssl`.
+        for guion in [guion_subida(), guion_verificar()] {
+            assert!(guion.contains("command -v sha256sum"), "{guion}");
+            assert!(guion.contains("shasum -a 256"), "{guion}");
+            assert!(guion.contains("openssl dgst -sha256"), "{guion}");
+        }
+        assert!(guion_subida().contains("hash_de \"$2\""));
+        assert!(guion_verificar().contains("hash_de \"$1\""));
+        assert!(
+            guion_subida().contains("chmod 700 \"$2\""),
+            "el temporal nace 700"
+        );
     }
 
     #[test]
@@ -1235,7 +1621,10 @@ mod tests {
         .aviso()
         .unwrap()
         .contains("--no-deploy"));
-        assert_eq!(SkipReason::Arch.texto(), "arquitectura sin binario en v1");
+        assert_eq!(
+            SkipReason::Arch.texto(),
+            "sin binario para la plataforma del destino"
+        );
     }
 
     #[test]

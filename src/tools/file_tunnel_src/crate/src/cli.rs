@@ -175,6 +175,8 @@ pub struct RemoteConfig {
     /// Dirección donde escucha el servidor; `None` = loopback.
     pub bind: Option<SocketAddr>,
     pub log_file: Option<PathBuf>,
+    /// Carpeta de artefactos por plataforma; `None` = la del ejecutable.
+    pub dist_dir: Option<PathBuf>,
 }
 
 impl Default for RemoteConfig {
@@ -189,6 +191,7 @@ impl Default for RemoteConfig {
             compress_max_level: None,
             bind: None,
             log_file: None,
+            dist_dir: None,
         }
     }
 }
@@ -227,7 +230,8 @@ pub struct ServeConfig {
     pub vida: Option<Duration>,
     /// `--max-streams`: streams simultáneos por conexión (ADR-0018).
     pub max_streams: usize,
-    /// `--deep-limit`: tope de entradas de un `DeepScan`.
+    /// `--deep-limit`: umbral de aviso de la búsqueda profunda y del uso de
+    /// disco (`0` = sin aviso). No corta el recorrido.
     pub deep_limit: usize,
 }
 
@@ -397,6 +401,7 @@ struct Pendientes {
     compress_max_level: Option<i32>,
     bind: Option<SocketAddr>,
     log_file: Option<PathBuf>,
+    dist_dir: Option<PathBuf>,
     /// `--vault` (ruta por defecto) o `--vault=<archivo>`.
     vault: Option<PathBuf>,
 }
@@ -415,6 +420,7 @@ fn parse_tui(args: &[String]) -> Result<Action, String> {
             "--no-deploy" => est.no_deploy = true,
             "--cwd-file" => est.cwd_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
             "--log-file" => est.log_file = Some(PathBuf::from(valor(&mut iter, actual)?)),
+            "--dist-dir" => est.dist_dir = Some(PathBuf::from(valor(&mut iter, actual)?)),
             // `--vault` a secas toma el archivo de siempre; con ruta explícita
             // va `--vault=<archivo>`, porque lo que sigue puede ser una zona.
             "--vault" => est.vault = Some(vault::ruta_por_defecto()),
@@ -504,6 +510,7 @@ fn parse_tui(args: &[String]) -> Result<Action, String> {
         compress_max_level: est.compress_max_level,
         bind: est.bind,
         log_file: est.log_file,
+        dist_dir: est.dist_dir,
     };
 
     let app = Config {
@@ -1029,7 +1036,10 @@ pub fn help_text() -> String {
     out.push_str("  --hidden          Muestra archivos ocultos al arrancar\n");
     out.push_str("  --cwd-file <ruta> Con Q, escribe la carpeta elegida para hacer cd\n");
     out.push_str(
-        "  --deep-limit <n>  Tope de la búsqueda profunda (0 = sin límite; default 200000)\n",
+        "  --deep-limit <n>  Aviso de escaneo grande: conteo en rojo y «puede tardar»\n",
+    );
+    out.push_str(
+        "                    (0 = sin aviso; default 200000; no corta el recorrido)\n",
     );
     out.push_str("  --dump-ui [AxA]   Dibuja la pantalla en stdout y sale (dev)\n");
     out.push_str("  --jump <a,b>      Saltos SSH para las zonas que no traen «//via=»\n");
@@ -1054,6 +1064,9 @@ pub fn help_text() -> String {
         "  --bind <ip:puerto>        Listener que se le pide al servidor (enlace directo)\n",
     );
     out.push_str("  --log-file <ruta>         Archivo de log (nunca stdout)\n");
+    out.push_str(
+        "  --dist-dir <carpeta>      Artefactos por plataforma (filetunnel-<os>-<arch>)\n",
+    );
     out.push_str("  --log-level <nivel>       error|warn|info|debug (default warn)\n");
     out.push_str("  -h, --help        Esta ayuda\n");
     out.push_str("  -V, --version     Versión\n");
@@ -1178,6 +1191,18 @@ mod tests {
         );
         assert_eq!(arranque(&[]).vault, None);
         assert!(parse(&args(&["--vault="])).is_err());
+    }
+
+    #[test]
+    fn el_dist_dir_de_artefactos_llega_a_la_capa_remota() {
+        let run = arranque(&["--dist-dir", "/opt/filetunnel", "/tmp"]);
+        assert_eq!(run.remote.dist_dir, Some(PathBuf::from("/opt/filetunnel")));
+        // Sin el flag se busca junto al ejecutable.
+        assert_eq!(arranque(&[]).remote.dist_dir, None);
+        assert!(
+            parse(&args(&["--dist-dir"])).is_err(),
+            "necesita una carpeta"
+        );
     }
 
     #[test]

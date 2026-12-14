@@ -191,7 +191,7 @@ Note: with v2, copying `auth.json` only helps **before** the first v2 start of a
 
 The canonical copies of the custom agents live in `src/agents/<agent>/` — one subfolder per agent (even multi-file agents such as `investigador`, which also ships subagents) — each `.md` carrying an integer `version:` in its frontmatter. `agents_update.sh` applies a **hybrid layout** to the host's global config: the owner file (`<agent>/<agent>.md` or a root file) deploys flat (`~/.config/opencode/agents/<agent>.md`) and any other file in an agent folder (subagent) keeps its path (`~/.config/opencode/agents/<agent>/<subagent>.md`). This is decided by **file role, not by `mode:`** (an owner can be `primary` or `all`). OpenCode V2 derives each ID from the relative path and **ignores the `name:` frontmatter field**, so owners get clean IDs (`investigador`) and subagents keep the ownership prefix (`investigador/investigador-en`). Old nested owner files are backed up and removed during migration. OpenCode scans `{agent,agents}/**/*.md` recursively — no registry entry needed in `opencode.json`. Since v2.7.0-pre1 `agent-builder` also supports **local scope**: agents/skills/commands developed in `/tmp` and, after approval, copied to `<proyecto>/.opencode/` (`/workspace/.opencode/...` inside container) — primary at `.opencode/agents/<agent>.md`, subagents under `.opencode/agents/<agent>/` — versioned in the project's git. Global remains default; local is per-project and does not go through `agents_update.sh`.
 
-`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`) into the user's local bin (only needed for host-only opencode installs); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
+`agents_update.sh` runs **only from the repo** and is independent of `opencode.sh` (the launcher is typically installed to `/usr/bin` and cannot locate the repo at runtime, so it is never modified by this mechanism). It manages **five stages** (agents → skills → styles → commands, plus tools on demand), showing a per-stage summary and asking one confirmation per stage. Use `--no-skills` to skip the skills stage, `--no-styles` to skip the styles stage, `--no-commands` to skip the commands stage, and `--install-tools [dir]` to install the tool scripts and binaries (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`) into the user's local bin (only needed for host-only opencode installs; en macOS el `filetunnel` del repo es el musl de Linux, así que se instala como `filetunnel-linux-x86_64` y no pisa el build nativo); exclusive `--update-directory <dir>` migrates legacy root dirs of `<dir>` into `documents/` (mandatory dir; pass a project dir to migrate it, e.g. from its container), nothing else:
 
 | Stage | Source (repo) | Destino (global) | Detección de cambios |
 |-------|---------------|------------------|----------------------|
@@ -418,7 +418,13 @@ paso— y viaja en `src/tools/`.
   muestra queda en un histórico acotado (`App::status_history`) para la TUI.
 - **Deploy**: `probe` + copia verificada del binario local a
   `~/.cache/file_tunnel/bin/<prefijo>/file_tunnel` (SHA-256, chequeo de
-  arquitectura, `.tmp` + `rename`); `--no-deploy` lo salta y usa `exec`. Los
+  arquitectura, `.tmp` + `rename`); `--no-deploy` lo salta y usa `exec`. El
+  **artefacto lo elige el `uname` del destino**, no el cliente: entre el
+  ejecutable en curso y los `filetunnel-*` de su carpeta (`--dist-dir`),
+  identificados por cabecera (ELF/Mach-O) y no por el nombre. El hash del
+  remoto es portable (`sha256sum`/`shasum`/`openssl`) y un artefacto de otra
+  plataforma se confirma con un `probe` posterior al deploy (versión incluida).
+  Los
   saltos son **`ssh -J`** (`--jump a,b` o `//via=a,b`); no hay relay propio y
   el `ttl` de las tramas de control está reservado e se ignora (ADR-0010).
 - **Enlace directo (Noise)**: token de 32 bytes **de un solo uso y atómico**
@@ -498,13 +504,18 @@ paso— y viaja en `src/tools/`.
   conserva el cursor. `Tab` cambia de panel sin cortar la búsqueda.
 - **Búsqueda profunda `S`**: foto recursiva del árbol de la carpeta actual
   (sin seguir symlinks) que corre en un hilo (`deep_scan`): la cabecera muestra
-  `Contando… N entradas` cada 5000, `Esc` corta el conteo y devuelve el listado
-  original, y el panel queda con la fila `./` mientras cuenta; cada fila muestra `(./subcarpeta)`
+  `Contando… N entradas` cada 5000, y `Esc` corta el conteo **sin descartarlo**:
+  lo contado hasta ahí queda como resultado parcial (`Event::Done{parcial}`,
+  `SearchState::parcial` en rojo como `detenido: parcial`) y la búsqueda sigue
+  abierta; recién con el conteo terminado `Esc` sale. Mientras cuenta el panel
+  queda con la fila `./`; cada fila muestra `(./subcarpeta)`
   o `(./...final)`. Se oculta `..`; la fila `./` cancela con `Esc` y restaura
   el listado original; sobre un resultado, `Esc` abre su carpeta y lo selecciona (sin
-  coincidencias, vuelve a la raíz). Solo paneles: en la Cola no aplica. Tope
-  configurable con `--deep-limit` (200 000 por defecto; `0` = sin límite); al alcanzarlo la
-  cabecera avisa `TOPE N alcanzado`. El conteo no incluye `./` ni `..`. El ancho
+  coincidencias, vuelve a la raíz). Solo paneles: en la Cola no aplica. El
+  umbral de `--deep-limit` (200 000 por defecto; `0` = sin aviso) **no corta**:
+  al pasarlo el conteo va en rojo y la cabecera dice `puede tardar`; el árbol se
+  recorre entero (el corte duro sólo queda en el `deep_scan` del trait, que
+  protege al servidor). El conteo no incluye `./` ni `..`. El ancho
   del hint se adapta a la columna de nombre.
 - **Rutas de zona `1`/`2`**: editor de la ruta de la Zona 1 o 2 con
   autocompletado por `Tab` (una coincidencia la escribe; varias muestran una
@@ -621,9 +632,12 @@ paso— y viaja en `src/tools/`.
   `poll_timeout` despierta cada segundo (eso es lo que se ve actualizar).
   Navegación con pila de niveles (`VistaUso::niveles`): `→`/`l` baja
   (`Accion::Medir`, el `App` consigue el backend con `backend_arc`), `←` sube
-  sin volver a medir (el nivel queda cacheado), `r` remide, `Esc`/`q`/`d` sale y
-  cancela. Tope `--deep-limit` (`truncado` en la cabecera), archivos ocultos
-  incluidos y tamaño **aparente** (`st_size`; el protocolo no trae bloques).
+  sin volver a medir (el nivel queda cacheado), `r` remide. Con la medición en
+  curso `Esc` la corta y aplica lo medido (`Medicion::parcial`, en rojo
+  `detenido: parcial`) sin cerrar la pantalla; `Esc`/`q`/`d` con la medición
+  terminada cierran. Umbral `--deep-limit` (`Avance::aviso`: conteo en rojo y `puede
+  tardar` mientras mide; no corta), archivos ocultos incluidos y tamaño
+  **aparente** (`st_size`; el protocolo no trae bloques).
   `d` no se abre desde la cola ni con una operación en curso (comparten canal).
   `Enter` no navega: **elige y sale** (`Accion::Elegir { carpeta, nombre }`) y
   `App::elegir_carpeta` deja el panel en esa carpeta, o en la del archivo con el
@@ -684,9 +698,15 @@ paso— y viaja en `src/tools/`.
   sobre el enlace **directo** (Noise). `tests/e2e_dos_contenedores.sh` levanta
   dos contenedores Podman en red interna (sin `pull`, limpieza garantizada) y
   verifica el enlace directo entre ellos; sin Podman sale 0 con aviso.
-- **Matriz v1**: sólo `x86_64-unknown-linux-musl` tiene binario; aarch64/armv7,
-  BSD y macOS caen a `exec` (post-v1: build musl/nativo). No hay toolchain
-  cruzada en v1.
+- **Matriz v1**: se distribuye `x86_64-unknown-linux-musl`; aarch64/armv7 y BSD
+  caen a `exec`. El build de macOS (arm64/x86_64) es nativo y no se distribuye
+  todavía: los shims están detrás de `#[cfg(target_os)]` (`ptsname` con mutex,
+  `getpeereid`, `POLL_RDHUP`, `TCP_INFO`, `close_range`, y `set_nonblocking(false)`
+  en el `accept` porque BSD hereda `O_NONBLOCK`), el camino Linux no cambia y
+  `TIOCSCTTY` viaja como `as _` (el `request` de `ioctl` es `c_int` en musl y
+  `c_ulong` en glibc/Darwin). Degradaciones en macOS: sparse materializado,
+  sin compresión adaptativa en el directo y half-close por `POLLHUP`. No hay
+  toolchain cruzada en v1.
 - **Límites v1**: cola secuencial, conflicto detectado sólo en el destino de
   primer nivel, sin relay propio (`ssh -J`), reconexión = reiniciar, y un
   `.part` con huecos se reinicia en vez de reanudarse. Un listener fuera de

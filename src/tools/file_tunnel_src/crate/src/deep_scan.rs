@@ -24,11 +24,21 @@ use crate::remote::location::Location;
 /// Cada cuántas entradas se informa el avance del escaneo.
 pub const PROGRESS_EVERY: usize = 5000;
 
+/// ¿El conteo superó el umbral de `--deep-limit`? `0` = sin aviso.
+///
+/// El umbral **no corta** nada: sólo decide cuándo la UI avisa que el escaneo
+/// puede tardar. Lo comparten la búsqueda profunda (`S`) y el uso de disco
+/// (`d`), que leen el mismo `--deep-limit`.
+pub fn umbral_superado(limite: usize, contadas: usize) -> bool {
+    limite > 0 && contadas >= limite
+}
+
 pub enum Event {
     Progress(usize),
     Done {
         entries: Vec<Entry>,
-        truncated: bool,
+        /// El conteo se cortó con Esc: `entries` es lo que había hasta ahí.
+        parcial: bool,
     },
 }
 
@@ -43,35 +53,20 @@ impl Handle {
     }
 }
 
-/// Lanza el escaneo con el backend de la zona; `limit == 0` = sin límite.
-pub fn spawn(backend: Backend, root: Location, show_hidden: bool, limit: usize) -> Handle {
-    spawn_every(backend, root, show_hidden, limit, PROGRESS_EVERY)
+/// Lanza el escaneo con el backend de la zona. **No** corta: recorre el árbol
+/// entero (el `--deep-limit` sólo avisa, ver [`umbral_superado`]).
+pub fn spawn(backend: Backend, root: Location, show_hidden: bool) -> Handle {
+    spawn_every(backend, root, show_hidden, PROGRESS_EVERY)
 }
 
-fn spawn_every(
-    backend: Backend,
-    root: Location,
-    show_hidden: bool,
-    limit: usize,
-    every: usize,
-) -> Handle {
+fn spawn_every(backend: Backend, root: Location, show_hidden: bool, every: usize) -> Handle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
 
     thread::Builder::new()
         .name("filetunnel-deep-scan".to_string())
-        .spawn(move || {
-            run(
-                backend.as_ref(),
-                &root,
-                show_hidden,
-                limit,
-                every,
-                tx,
-                worker_cancel,
-            )
-        })
+        .spawn(move || run(backend.as_ref(), &root, show_hidden, every, tx, worker_cancel))
         .expect("no se pudo crear el hilo de búsqueda profunda");
 
     Handle { rx, cancel }
@@ -81,32 +76,32 @@ fn run(
     backend: &dyn FsBackend,
     root: &Location,
     show_hidden: bool,
-    limit: usize,
     every: usize,
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
-    let found = recorrer(backend, root, show_hidden, limit, &cancel, |contadas| {
+    // `0`: sin corte. El umbral de `--deep-limit` es informativo y lo evalúa la
+    // UI con el avance, así que una búsqueda grande termina igual.
+    let found = recorrer(backend, root, show_hidden, 0, &cancel, |contadas| {
         if contadas % every == 0 {
             let _ = tx.send(Event::Progress(contadas));
         }
     });
-    // Cancelado justo al terminar (o a mitad): el resultado no se entrega.
-    if cancel.load(Ordering::SeqCst) {
-        return;
-    }
-    let truncated = limit > 0 && found.len() >= limit;
+    // Cancelado con Esc: lo contado hasta el corte se entrega igual, marcado
+    // como parcial, así el panel muestra un resultado usable.
+    let parcial = cancel.load(Ordering::SeqCst);
     let _ = tx.send(Event::Done {
         entries: found,
-        truncated,
+        parcial,
     });
 }
 
 /// Recorrido del árbol con un backend cualquiera: la subcarpeta relativa queda
 /// en `hint` y `avance` recibe cuántas entradas van.
 ///
-/// Lo usan el hilo de la UI y el `deep_scan` sincrónico del backend local, así
-/// hay **una** forma de recorrer y ordenar el árbol.
+/// Lo usan el hilo de la UI (`S`, que pasa `limit = 0`: no corta) y el
+/// `deep_scan` sincrónico del backend local (que sí conserva el tope del
+/// contrato del trait), así hay **una** forma de recorrer y ordenar el árbol.
 pub fn recorrer(
     backend: &dyn FsBackend,
     root: &Location,
@@ -118,9 +113,9 @@ pub fn recorrer(
     let mut found = Vec::new();
     // `(carpeta, subcarpeta relativa)`: la relativa arma el `hint` de cada fila.
     let mut pendientes: Vec<(Location, PathBuf)> = vec![(root.clone(), PathBuf::new())];
-    while let Some((carpeta, relativo)) = pendientes.pop() {
+    'recorrido: while let Some((carpeta, relativo)) = pendientes.pop() {
         if cancel.load(Ordering::SeqCst) {
-            return found;
+            break;
         }
         let Ok(entries) = backend.list(&carpeta, show_hidden) else {
             continue;
@@ -132,12 +127,11 @@ pub fn recorrer(
             }
             found.push(entry);
             avance(found.len());
-            if limit > 0 && found.len() >= limit {
-                break;
+            // El corte se mira por entrada: el resultado parcial de un Esc sale
+            // enseguida aunque la carpeta tenga miles de hijos.
+            if cancel.load(Ordering::SeqCst) || (limit > 0 && found.len() >= limit) {
+                break 'recorrido;
             }
-        }
-        if limit > 0 && found.len() >= limit {
-            break;
         }
     }
     found.sort_by(|a, b| {
@@ -170,7 +164,7 @@ mod tests {
     #[test]
     fn informa_el_avance_y_entrega_el_resultado() {
         let dir = arbol(5);
-        let handle = spawn_every(local(), Location::local(dir.path()), false, 0, 2);
+        let handle = spawn_every(local(), Location::local(dir.path()), false, 2);
         let events: Vec<Event> = handle.rx.iter().collect();
 
         let avances: Vec<usize> = events
@@ -183,9 +177,9 @@ mod tests {
         assert_eq!(avances, vec![2, 4, 6], "avisa cada dos entradas");
 
         match events.last() {
-            Some(Event::Done { entries, truncated }) => {
+            Some(Event::Done { entries, parcial }) => {
                 assert_eq!(entries.len(), 6, "cinco archivos + la carpeta");
-                assert!(!truncated);
+                assert!(!parcial, "terminó solo");
                 assert!(entries.iter().all(|entry| entry.hint.is_some()));
                 // El `hint` del archivo dentro de `sub` es la subcarpeta.
                 let nieto = entries
@@ -199,30 +193,57 @@ mod tests {
     }
 
     #[test]
-    fn cancelado_no_entrega_resultado() {
+    fn cancelado_entrega_lo_que_habia() {
         let dir = arbol(50);
-        let handle = spawn_every(local(), Location::local(dir.path()), false, 0, 2);
+        let handle = spawn_every(local(), Location::local(dir.path()), false, 2);
         handle.stop();
         let eventos: Vec<Event> = handle.rx.iter().collect();
-        assert!(
-            !eventos
-                .iter()
-                .any(|event| matches!(event, Event::Done { .. })),
-            "cancelado no hay resultado"
-        );
+        match eventos.last() {
+            Some(Event::Done { entries, parcial }) => {
+                assert!(parcial, "el corte manual queda marcado");
+                assert!(entries.len() < 51, "no recorrió el árbol entero");
+            }
+            _ => panic!("el corte manual tiene que entregar lo parcial"),
+        }
     }
 
     #[test]
-    fn el_tope_corta_y_marca_truncado() {
+    fn el_hilo_de_la_ui_no_corta() {
+        // `S` recorre el árbol entero: el umbral de `--deep-limit` no es un
+        // tope, sólo avisa (lo decide la UI con el avance).
         let dir = arbol(8);
-        let handle = spawn_every(local(), Location::local(dir.path()), false, 3, 2);
+        let handle = spawn_every(local(), Location::local(dir.path()), false, 2);
         let eventos: Vec<Event> = handle.rx.iter().collect();
         match eventos.last() {
-            Some(Event::Done { entries, truncated }) => {
-                assert_eq!(entries.len(), 3);
-                assert!(truncated);
+            Some(Event::Done { entries, .. }) => {
+                assert_eq!(entries.len(), 9, "ocho archivos + la carpeta")
             }
             _ => panic!("esperaba el resultado"),
         }
+    }
+
+    #[test]
+    fn el_recorrido_sincronico_conserva_el_tope_del_trait() {
+        // `LocalBackend::deep_scan(limit)` sigue cortando: es el contrato que
+        // protege al servidor, no el umbral que se muestra.
+        let dir = arbol(8);
+        let sin_cancelar = AtomicBool::new(false);
+        let entradas = recorrer(
+            local().as_ref(),
+            &Location::local(dir.path()),
+            false,
+            3,
+            &sin_cancelar,
+            |_| {},
+        );
+        assert_eq!(entradas.len(), 3);
+    }
+
+    #[test]
+    fn el_umbral_avisa_solo_si_es_positivo() {
+        assert!(!umbral_superado(0, 1_000_000), "0 = sin aviso");
+        assert!(!umbral_superado(200_000, 199_999));
+        assert!(umbral_superado(200_000, 200_000));
+        assert!(umbral_superado(2, 3));
     }
 }

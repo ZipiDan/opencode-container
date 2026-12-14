@@ -169,6 +169,10 @@ fn una_ruta_que_es_un_archivo_falla_en_el_padre() {
 }
 
 #[test]
+// `ls /proc/self/fd` enumera los descriptores del shell: `/proc` no existe en
+// Darwin y no hay reemplazo equivalente (`/dev/fd` no enumera). El cierre de
+// descriptores se sigue probando: si filtrara el canal, el shell no arrancaría.
+#[cfg(target_os = "linux")]
 fn el_hijo_no_hereda_descriptores_del_servidor() {
     let servidor = servidor();
     // Con `cwd`, el padre tiene abierto el fd de la carpeta: tiene que cerrarse

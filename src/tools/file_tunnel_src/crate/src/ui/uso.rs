@@ -92,16 +92,17 @@ fn cabecera(vista: &VistaUso, ancho: usize) -> Vec<Line<'static>> {
             ETIQUETA,
         ),
     ];
-    if nivel.medicion.truncado {
-        primera.push(Span::styled(
-            "  ·  TOPE alcanzado",
-            Style::new().fg(Color::Yellow),
-        ));
-    }
     if let Some(error) = nivel.medicion.error.as_deref() {
         primera.push(Span::styled(
             format!("  ·  {}", sanitize(error)),
             Style::new().fg(Color::LightRed),
+        ));
+    }
+    // Medición cortada con Esc: los números son lo medido hasta ahí.
+    if nivel.medicion.parcial {
+        primera.push(Span::styled(
+            "  ·  detenido: parcial",
+            Style::new().fg(Color::Red),
         ));
     }
     // Observación de memoria: sólo cuando el precálculo pesa o se recortó.
@@ -152,11 +153,15 @@ fn segunda_linea(vista: &VistaUso, ancho: usize) -> Line<'static> {
     let llenas = (porcentaje * ANCHO_PROGRESO / 100).min(ANCHO_PROGRESO);
     let vacias = ANCHO_PROGRESO - llenas;
     let giro = GIRO[vista.giro % GIRO.len()];
+    // Superado el umbral de `--deep-limit` el conteo va en rojo y se avisa que
+    // puede tardar: no se corta nada, la medición sigue.
+    let aviso = if avance.aviso { " · puede tardar" } else { "" };
     let detalle = format!(
-        " {porcentaje:>3}% · {}/{} hijos · {} entradas · {} · {} carpetas en cola",
+        " {porcentaje:>3}% · {}/{} hijos · {} entradas{} · {} · {} carpetas en cola",
         avance.terminados,
         avance.total_hijos,
         avance.entradas,
+        aviso,
         format_bytes(avance.bytes),
         avance.pendientes
     );
@@ -164,6 +169,11 @@ fn segunda_linea(vista: &VistaUso, ancho: usize) -> Line<'static> {
     // para los contadores.
     let fijos = "Recorriendo ".len() + 2 + 2 + ANCHO_PROGRESO;
     let detalle = truncate_middle(&detalle, ancho.saturating_sub(fijos).max(10));
+    let estilo_detalle = if avance.aviso {
+        Style::new().fg(Color::Red)
+    } else {
+        ETIQUETA
+    };
     Line::from(vec![
         Span::styled("Recorriendo ", Style::new().fg(Color::Yellow)),
         Span::styled(format!("{giro} "), Style::new().fg(Color::Yellow)),
@@ -171,7 +181,7 @@ fn segunda_linea(vista: &VistaUso, ancho: usize) -> Line<'static> {
         Span::styled("█".repeat(llenas), BARRA),
         Span::styled("░".repeat(vacias), BARRA_FONDO),
         Span::styled("]", BARRA_FONDO),
-        Span::styled(detalle, ETIQUETA),
+        Span::styled(detalle, estilo_detalle),
     ])
 }
 

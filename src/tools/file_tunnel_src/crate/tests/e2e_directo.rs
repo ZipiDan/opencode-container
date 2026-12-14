@@ -298,6 +298,7 @@ fn opciones(ip: IpAddr, part_ttl: Duration) -> Opciones {
         credenciales: Default::default(),
         escaladas: Default::default(),
         binario: Some(binario_estatico()),
+        dist_dir: None,
     }
 }
 

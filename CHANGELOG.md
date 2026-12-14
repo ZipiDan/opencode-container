@@ -15,10 +15,28 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`/explorar-opciones` pasa a llamarse `/agent-relax`**: mismo prompt (fase de
+  divergencia antes de planificar, con mecanismo distinto, títulos primero, "no
+  construir" siempre, sin plan ni estimaciones), sólo cambia el nombre del
+  archivo (`src/commands/agent-relax.md`). `agents_update.sh` instala la nueva
+  pero **no borra** lo que salió de `src/commands/`, así que en un host donde ya
+  estaba desplegada queda `~/.config/opencode/commands/explorar-opciones.md`
+  respondiendo al nombre viejo: borralo a mano (el contenido es idéntico).
+
 ## [5.1.0] — 2026-12-14 · `file_tunnel` 2.2.0 (macOS nativo y deploy por plataforma) · `rosh_tunnel` 0.4.0 y `port_tunnel` 0.2.0
 
 ### Fixed
 
+- **`filetunnel` 2.1.1 — el cursor del editor**: los diálogos insertaban un `▏`
+  en la línea (ocupaba una columna y partía el texto, así que al corregir un
+  nombre sugerido el resto se movía un lugar); ahora el cursor es la celda
+  invertida del carácter que tiene debajo, el texto queda contiguo y al final
+  reserva una celda para no hacer wrap. `edicion::Editor::ventana` +
+  `ui::spans_editor` unifican las cuatro copias de la misma cuenta (diálogos,
+  formulario `Ctrl-R`, bóveda y buscador de la cabecera); en los campos secretos
+  el cursor sigue la posición real.
 - **`opencode.sh --restart` — argumento vacío al reemitir el argv**: `podman
   inspect` cierra la salida del template con un salto de línea propio, así que
   `mapfile` dejaba un último elemento vacío. Ese `""` llegaba como argumento al

@@ -41,9 +41,6 @@ path = [
   "src/tools/landlock_rosh",
   "src/tools/landlock/SHA256SUMS",
   "src/tools/landlock/crate/Cargo.lock",
-  "src/tools/roshtunnel",
-  "src/tools/porttunnel",
-  "src/tools/filetunnel",
   "src/tools/tunnel_src/SHA256SUMS",
   "src/tools/tunnel_src/crate/Cargo.lock",
   "src/tools/tunnel_src/wire/Cargo.lock",
@@ -56,6 +53,24 @@ path = [
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
 SPDX-License-Identifier = "MPL-2.0"
+
+# --- Propio: binarios estáticos distribuidos ---
+# Enlazan código BSD-3-Clause (curve25519-dalek, subtle, zstd-sys) y
+# `filetunnel` además MIT-0 (constant_time_eq): el artefacto contiene las tres.
+[[annotations]]
+path = [
+  "src/tools/roshtunnel",
+  "src/tools/porttunnel",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
+SPDX-License-Identifier = "MPL-2.0 AND BSD-3-Clause"
+
+[[annotations]]
+path = ["src/tools/filetunnel"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
+SPDX-License-Identifier = "MPL-2.0 AND BSD-3-Clause AND MIT-0"
 
 # --- Propio: documentación generada y material visual (CC BY-SA 4.0) ---
 [[annotations]]

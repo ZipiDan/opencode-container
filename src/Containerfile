@@ -42,6 +42,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     python3-markdown \
     weasyprint \
     ffmpeg \
+    libpulse0 \
+    tini \
     nodejs \
     npm \
     iputils-ping \
@@ -66,7 +68,8 @@ RUN printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/xdg-open && chmod +x /usr/loca
 # Crear la estructura de directorios usada por opencode.sh para XDG
 RUN mkdir -p /home/opencode/.config \
              /home/opencode/.local/state \
-             /home/opencode/.local/share
+             /home/opencode/.local/share \
+             /run/opencode-pulse
 
 # Instalar opencode mediante el instalador oficial v2 (descarga desde registry.npmjs.org;
 # instala el binario en /root/.opencode/bin, igual que el instalador v1)
@@ -198,6 +201,16 @@ RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/porttunnel --version; f
 COPY --chmod=755 tools/filetunnel /usr/local/bin/filetunnel
 RUN if [ "$(uname -m)" = "x86_64" ]; then /usr/local/bin/filetunnel --version; fi
 
+# speak: texto a voz local con Kitten TTS (modelo, voces y espeak-ng embebidos)
+# y control de reproducción en el mismo binario Rust (play/pause/resume/stop/
+# status). `speak` es un symlink al mismo ejecutable: no hay script Python.
+# Usa libpulse-simple por dlopen (libpulse0) contra el socket del host que
+# opencode.sh monta en /run/opencode-pulse/native.
+COPY --chmod=755 tools/tts-kitten-portable /usr/local/bin/tts-kitten-portable
+RUN ln -sf /usr/local/bin/tts-kitten-portable /usr/local/bin/speak \
+    && tts-kitten-portable --list-voices >/dev/null \
+    && speak voices >/dev/null
+
 # Copiar y preparar el entrypoint que decide entre modo web y TUI
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint.sh
 
@@ -215,5 +228,7 @@ EXPOSE 4096
 # Por defecto se arranca el servidor web en 0.0.0.0:4096.
 # El modo TUI se activa con OPENCODE_MODE=tui (lo hace opencode.sh con
 # --tui/--no-web, o OPENCODE_GUI=tui; --web fuerza el modo web).
-ENTRYPOINT ["/usr/local/bin/opencode-entrypoint.sh"]
+# tini como PID 1 reapa los workers huérfanos de `speak play` (y cualquier
+# hijo en segundo plano) y reenvía señales al entrypoint, que hace exec a opencode.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/opencode-entrypoint.sh"]
 CMD ["serve", "--port", "4096", "--hostname", "0.0.0.0"]

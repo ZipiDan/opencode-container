@@ -9,8 +9,8 @@
 # ==========================
 # CONFIGURACIÓN GENERAL (EDITABLE)
 # ==========================
-VERSION="5.1.1"
-TAG_RELEASE="v5.1.1"
+VERSION="5.2.0"
+TAG_RELEASE="v5.2.0"
 # Ruta fija para la configuración global (opencode.json con API keys, providers, etc.)
 # No se ve afectada por -config, siempre en $HOME/.config/opencode/
 GLOBAL_CONFIG_DIR="${HOME}/.config/opencode"
@@ -1767,6 +1767,48 @@ ENV_VARS=(
   -e "AGENT_GIT_NAME=${AGENT_GIT_NAME}"
   -e "AGENT_GIT_EMAIL=${AGENT_GIT_EMAIL}"
 )
+
+# Audio del host para /speak (PulseAudio o PipeWire con compatibilidad Pulse):
+# se monta el socket nativo del host y, si existe, su cookie. El contenedor
+# recibe sólo ese socket (puede reproducir y controlar el audio del usuario);
+# OPENCODE_NO_AUDIO=1 evita el montaje. Sin socket, /speak muestra el texto
+# pero no suena (el binario avisa en su log).
+if [[ "${OPENCODE_NO_AUDIO:-0}" != "1" ]]; then
+  HOST_PULSE_SOCKET=""
+  pulse_candidates=()
+  if [[ -n "${PULSE_SERVER:-}" ]]; then
+    pulse_first="${PULSE_SERVER%% *}"
+    if [[ "$pulse_first" == unix:* ]]; then
+      pulse_candidates+=("${pulse_first#unix:}")
+    fi
+  fi
+  pulse_runtime="${PULSE_RUNTIME_PATH:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse}"
+  pulse_candidates+=("${pulse_runtime}/native" "/run/user/$(id -u)/pulse/native")
+  for candidate in "${pulse_candidates[@]}"; do
+    if [[ -S "$candidate" ]]; then
+      HOST_PULSE_SOCKET="$candidate"
+      break
+    fi
+  done
+  if [[ -n "$HOST_PULSE_SOCKET" ]]; then
+    MOUNTS+=(-v "${HOST_PULSE_SOCKET}:/run/opencode-pulse/native")
+    ENV_VARS+=(-e "PULSE_SERVER=unix:/run/opencode-pulse/native")
+    HOST_PULSE_COOKIE=""
+    for cookie in "${PULSE_COOKIE:-}" "${XDG_CONFIG_HOME:-$HOME/.config}/pulse/cookie"; do
+      if [[ -n "$cookie" && -f "$cookie" ]]; then
+        HOST_PULSE_COOKIE="$cookie"
+        break
+      fi
+    done
+    if [[ -n "$HOST_PULSE_COOKIE" ]]; then
+      MOUNTS+=(-v "${HOST_PULSE_COOKIE}:/run/opencode-pulse/cookie:ro")
+      ENV_VARS+=(-e "PULSE_COOKIE=/run/opencode-pulse/cookie")
+    fi
+    echo -e "${GREEN}[OK]${NC} Audio del host: ${HOST_PULSE_SOCKET} → /run/opencode-pulse/native (Pulse/PipeWire)."
+  else
+    echo -e "${YELLOW}[AVISO]${NC} Sin socket PulseAudio/PipeWire del host; /speak mostrará el texto pero no tendrá sonido."
+  fi
+fi
 
 # Permisos del contenedor: auto-aprobación por defecto (sandbox aislado).
 # Prioridad: env OPENCODE_PERMISSION del host > flag --auto/--no-auto.

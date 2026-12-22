@@ -15,7 +15,7 @@
 #             (excluye tests/, __pycache__/ y *.pyc: no se despliegan)
 #   styles    src/tools/css-styles/** → ~/.config/opencode/css-styles/** (por defecto: SÍ)
 #   commands  src/commands/**       → ~/.config/opencode/commands/**   (por defecto: SÍ)
-#   tools     src/tools/* (solo la raíz, p. ej. md2pdf.py)
+#   tools     src/tools/* (solo la raíz, p. ej. md2pdf.py, tts-kitten-portable)
 #                                   → ~/.local/bin (u otro dir) — NO se instalan
 #                                     por defecto, solo con --install-tools.
 #
@@ -23,8 +23,9 @@
 # (ver Containerfile: COPY tools/md2pdf.py /usr/local/bin/md2pdf), por lo que NO se
 # instalan en el host a menos que se pida explícitamente con --install-tools. Ese
 # flag instala SOLO las tools de la raíz de src/tools/ (en el directorio indicado
-# o, por defecto, en ~/.local/bin) y no hace ninguna otra acción. Se usa para
-# compatibilidad con entornos opencode que corren directo en el host.
+# o, por defecto, en ~/.local/bin), crea el alias symlink `speak` -> `tts-kitten-portable`,
+# y no hace ninguna otra acción. Se usa para compatibilidad con entornos opencode
+# que corren directo en el host.
 #
 # La migración del layout (carpetas legacy de la raíz del proyecto a documents/)
 # NO viaja con el deploy: tiene su modo exclusivo --update-directory <dir>,
@@ -148,8 +149,9 @@ Options:
   --completions-rc            With --install-tools: also add the (idempotent)
                               zsh block to ~/.zshrc so the completion loads
                               without editing anything by hand.
-  --install-tools [<dir>]     Install ONLY the tool scripts from the root of
-                              src/tools/ (e.g. md2pdf.py) into <dir> and do
+  --install-tools [<dir>]     Install ONLY the tool files/binaries from the root of
+                              src/tools/ (e.g. md2pdf.py, tts-kitten-portable) into
+                              <dir>, alias `speak` -> `tts-kitten-portable`, and do
                               nothing else. If <dir> is omitted, installs into
                               ~/.local/bin. Verifies that <dir> is in your PATH
                               so the tool is invocable (warns if it is not).
@@ -314,6 +316,12 @@ install_tools() {
     if [[ "$nombre" == "filetunnel" && "$(uname -s)" == "Darwin" ]]; then
       nombre="filetunnel-linux-x86_64"
     fi
+    # El binario `tts-kitten-portable` del repo es Linux x86_64; en macOS se
+    # guarda con sufijo y el alias `speak` queda para el build nativo (CoreAudio)
+    # si existe en el destino.
+    if [[ "$nombre" == "tts-kitten-portable" && "$(uname -s)" == "Darwin" ]]; then
+      nombre="tts-kitten-portable-linux-x86_64"
+    fi
     dst="${dest}/${nombre}"
     if ! cp -f "$src" "$dst"; then
       echo "  [ERROR] Failed to copy $(basename "$src")" >&2
@@ -323,6 +331,21 @@ install_tools() {
     echo "  [INSTALLED] $(basename "$src") -> $dst"
     installed=$((installed + 1))
   done < <(find "$TOOLS_SRC" -maxdepth 1 -type f | sort)
+
+  # `speak` es el mismo binario Rust que `tts-kitten-portable` (sin script
+  # Python): el alias es un symlink relativo en el mismo directorio.
+  if [[ -x "${dest}/tts-kitten-portable" ]]; then
+    rm -f "${dest}/speak"
+    if ln -s "tts-kitten-portable" "${dest}/speak"; then
+      echo "  [LINKED] speak -> tts-kitten-portable"
+    else
+      echo "  [ERROR] Could not create alias ${dest}/speak" >&2
+      exit 1
+    fi
+  elif [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "  [INFO] tts-kitten-portable del repo es Linux; para tener 'speak' nativo"
+    echo "         en macOS, compilá la fuente (ver src/tools/tts-kitten-portable-src/README.md)."
+  fi
 
   echo ""
   echo "Done. $installed tool(s) installed."

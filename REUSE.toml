@@ -48,6 +48,7 @@ path = [
   "src/tools/tunnel_src/bench/.gitignore",
   "src/tools/file_tunnel_src/SHA256SUMS",
   "src/tools/file_tunnel_src/crate/Cargo.lock",
+  "src/tools/tts-kitten-portable-src/Cargo.lock",
   "documents/reports/arquitecto-flujo-2026-09-08/backup-drift/*.instalado-predeploy",
 ]
 precedence = "closest"
@@ -71,6 +72,16 @@ path = ["src/tools/filetunnel"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
 SPDX-License-Identifier = "MPL-2.0 AND BSD-3-Clause AND MIT-0"
+
+# --- Binario `tts-kitten-portable`: embebe Kitten TTS 2 Mini (Apache-2.0),
+# espeak-ng y ucd-tools (GPL-3.0-or-later; datos Unicode), ONNX Runtime (MIT),
+# espeak-rs-sys (MIT), crates MIT/Apache-2.0 y libloading (ISC). Detalle en
+# THIRD-PARTY.md; textos en LICENSES/.
+[[annotations]]
+path = ["src/tools/tts-kitten-portable"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
+SPDX-License-Identifier = "MPL-2.0 AND GPL-3.0-or-later AND Apache-2.0 AND MIT AND ISC AND BSD-3-Clause AND Unicode-3.0"
 
 # --- Propio: documentación generada y material visual (CC BY-SA 4.0) ---
 [[annotations]]

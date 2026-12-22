@@ -28,6 +28,12 @@ reemplaza esos textos: los referencia.
 | Debian | Debian Project y mantenedores de cada paquete | Diversas (GPL, LGPL, Apache, BSD, MIT…) | imagen base del contenedor | No |
 | Cripto de `roshtunnel` y `porttunnel` | Trevor Perrin (Noise), RustCrypto, dalek-cryptography | MIT / Apache-2.0 / BSD-3-Clause | enlazadas estáticamente en `src/tools/roshtunnel` y `src/tools/porttunnel` | No |
 | UI y utilidades de `filetunnel` | The Ratatui Developers, crossterm, RustCrypto, rust-lang | MIT / Apache-2.0 | enlazadas estáticamente en `src/tools/filetunnel` | No |
+| Kitten TTS 2 Mini (modelo, voces, léxico) | KittenML | Apache-2.0 | embebido en `src/tools/tts-kitten-portable` | No |
+| espeak-ng | Jonathan Duddington, Reece H. Dunn y contribuyentes de eSpeak NG | GPL-3.0-or-later | compilado estático en `src/tools/tts-kitten-portable` | No |
+| ucd-tools (en espeak-ng) | contribuyentes de eSpeak NG / Unicode, Inc. | GPL-3.0 / Unicode-3.0 (datos) | compilado estático en `src/tools/tts-kitten-portable` | No |
+| espeak-rs-sys | thewh1teagle (piper-rs) | MIT | wrapper de compilación en `src/tools/tts-kitten-portable` | No |
+| ONNX Runtime 1.31 | Microsoft | MIT | enlazado estático en `src/tools/tts-kitten-portable` | No |
+| crates de `tts-kitten-portable` | autores de cada crate (`ort`, `ndarray`, `hound`, `serde_json`, `libloading`, …) | MIT / Apache-2.0 / ISC | enlazadas en `src/tools/tts-kitten-portable` | No |
 
 ## OpenCode
 
@@ -119,10 +125,12 @@ las copias.
 ## Código fuente de los componentes MPL-2.0
 
 MPL-2.0 exige que quien reciba un binario cubierto pueda obtener su código
-fuente. El fuente de todo lo MPL-2.0 de este proyecto (incluido el binario
-`landlock_rosh` que viaja en la imagen) está en el repositorio del proyecto,
-desde el que se construyó la imagen. La ruta exacta de cada pieza está en la
-tabla de arriba.
+fuente. El fuente de todo lo MPL-2.0 de este proyecto (incluidos los binarios
+`landlock_rosh` y `tts-kitten-portable` que viajan en la imagen) está en el
+repositorio del proyecto, desde el que se construyó la imagen. La ruta exacta
+de cada pieza está en la tabla de arriba; para `tts-kitten-portable` el código
+Rust propio (y el `build.rs` que embute los datos de espeak-ng) está en
+`src/tools/tts-kitten-portable-src/`.
 
 ## Cripto de `roshtunnel` y `porttunnel`
 
@@ -205,6 +213,56 @@ El mismo binario estático suma, para `--vault`:
 - El AEAD es el **ChaCha20-Poly1305** que ya viaja por `snow` (ver la sección de
   cripto de los túneles); no agrega una crate nueva.
 - No se modifica ninguna: se enlazan sin cambios.
+
+## `tts-kitten-portable`, la tool `speak` y la skill `speak`
+
+`src/tools/tts-kitten-portable` es un binario Linux x86_64 no estático (enlaza
+`libstdc++`, `libgcc_s`, `libm` y `libc`) que embute el modelo, las voces, el
+léxico, espeak-ng y ONNX Runtime y que además implementa los subcomandos de
+control (`play`/`pause`/`resume`/`stop`/`status`/`voices`); `speak` es un
+symlink al mismo ejecutable, sin script Python. El código propio que lo
+construye está en `src/tools/tts-kitten-portable-src/` (MPL-2.0); la skill y
+los comandos son MPL-2.0. La compilación para macOS usa el framework
+`AudioToolbox` (CoreAudio) del sistema, no embeber bibliotecas adicionales.
+
+- **Kitten TTS 2 Mini** — <https://huggingface.co/KittenML/kitten-tts-2-mini>
+  (Apache-2.0): pesos `kitten_tts_2_mini.onnx` (int8), voces seleccionadas
+  (extraídas de `voices_es.npz`/`voices_en.npz`) y léxico
+  `g2p/cmu_misaki_us.json`, embebidos sin modificar. Texto de la licencia en
+  `LICENSES/Apache-2.0.txt`.
+- **eSpeak NG** — <https://github.com/espeak-ng/espeak-ng> (GPL-3.0-or-later;
+  Copyright © Jonathan Duddington, Reece H. Dunn y contribuyentes): compilado
+  estáticamente desde las fuentes incluidas en el crate `espeak-rs-sys` 0.2.0
+  (crates.io) mediante `espeak-rs-sys` (MIT, thewh1teagle/piper-rs). Se
+  embebe también la data mínima generada (`espeak-ng-data`: `phondata`,
+  `phonindex`, `phontab`, `intonations`, `en_dict`, `es_dict`, `lang/`,
+  `voices/`). `ucd-tools`, incluido en eSpeak NG, queda bajo GPL-3.0 y los
+  datos Unicode bajo los términos de `LICENSES/Unicode-3.0.txt`.
+- **ONNX Runtime 1.31** — <https://github.com/microsoft/onnxruntime> (MIT):
+  biblioteca estática precompilada que `ort`/`ort-sys` descargan en el build;
+  sus dependencias de terceros y avisos viajan en la distribución upstream.
+- **Crates Rust enlazadas**: `ort`/`ort-sys` (MIT OR Apache-2.0; se elige MIT),
+  `ndarray`, `matrixmultiply`, `num-complex`, `num-integer`, `num-traits`,
+  `rawpointer`, `smallvec`, `pin-project-lite`, `itoa`, `serde_core`/
+  `serde_json` (MIT OR Apache-2.0), `cfg-if`, `memchr` (Unlicense OR MIT; se
+  elige MIT), `tracing`/`tracing-core`, `zmij` (MIT), `hound` 3.5 (Apache-2.0),
+  `libc` 0.2 (MIT OR Apache-2.0) y `libloading` 0.8.9 (ISC; Copyright © 2015
+  Simonas Kazlauskas). Las crates de build (`bindgen`, `cc`, `cmake`, `ureq`,
+  `openssl`, `clang-sys`, `which`) se ejecutan al compilar y no forman parte
+  del binario.
+- **`libpulse-simple.so.0`** (PulseAudio/PipeWire, **LGPL-2.1-or-later**) se
+  carga en tiempo de ejecución con `libloading` desde el sistema; no se embebe
+  ni se enlaza al binario. En macOS, el framework del sistema `AudioToolbox`
+  (CoreAudio) se enlaza dinámicamente y no se distribuye con el repo.
+- **Cumplimiento GPL-3.0**: al incluir espeak-ng compilado estáticamente, el
+  binario combinado queda alcanzado por GPL-3.0; el código correspondiente de
+  espeak-ng es el del crate `espeak-rs-sys` 0.2.0 (con `espeak-ng/` completo)
+  y el wrapper/build propios están en `src/tools/tts-kitten-portable-src/`.
+  Los textos están en `LICENSES/GPL-3.0-or-later.txt`,
+  `LICENSES/Apache-2.0.txt`, `LICENSES/MIT.txt`, `LICENSES/ISC.txt`,
+  `LICENSES/BSD-3-Clause.txt` y `LICENSES/Unicode-3.0.txt`.
+- Los assets binarios no versionados y el procedimiento de reconstrucción
+  están documentados en `src/tools/tts-kitten-portable-src/README.md`.
 
 ## Agradecimientos
 

@@ -116,6 +116,8 @@ All three verbs run `opencode-credentials` **inside the image** (`podman run --r
 | `~/.config/opencode/share/` | `/home/opencode/.local/share/opencode-global/` | global |
 | `<project>/.opencode/data/` | `/home/opencode/.local/share/opencode/` | project |
 | `<project>/.opencode/state/` | `/home/opencode/.local/state` | project |
+| Host Pulse/PipeWire socket (if present) | `/run/opencode-pulse/native` | host, `speak` only |
+| Host Pulse cookie (if present) | `/run/opencode-pulse/cookie` (ro) | host, `speak` only |
 
 Inside the container, `entrypoint.sh` creates the following symlinks inside `/home/opencode/.local/share/opencode/`:
 
@@ -143,6 +145,9 @@ The global share mount must exist before the symlinks are created.
 | `OPENCODE_MODE` | `web` / `tui` | Interface: flags `--tui`/`--no-web` or `--web` > host env `OPENCODE_GUI` (`tui`/`web`) > default web |
 | `OPENCODE_SERVER_PASSWORD` | `opencode` (default) | Web basic auth password: `--password` > host env > default. Always passed in web mode and printed at startup |
 | `OPENCODE_CREDENTIALS_SEED` | `1` (default) | `0` (from `--no-credentials-seed`) skips the `auth.json` seed at container start |
+| `PULSE_SERVER` | `unix:/run/opencode-pulse/native` | Host Pulse/PipeWire socket mounted for `speak` (when detected) |
+| `PULSE_COOKIE` | `/run/opencode-pulse/cookie` | Host Pulse cookie mounted read-only (when it exists) |
+| `OPENCODE_NO_AUDIO` | `1` (host env) | Skips mounting the host Pulse/PipeWire socket/cookie for `speak` |
 
 Web basic auth: the `--password` flag on `opencode.sh` wins over the host env var `OPENCODE_SERVER_PASSWORD`; if neither is set, the launcher uses `opencode` as the default and prints it. The username is always `opencode`: opencode v2 hardcodes it in `ServerAuthConfig` and ignores `OPENCODE_SERVER_USERNAME`, so the `--user` flag was removed from the launcher. Only applies to web mode; ignored (with a warning) in TUI mode.
 
@@ -718,7 +723,7 @@ paso— y viaja en `src/tools/`.
 
 Custom commands are deployed to `~/.config/opencode/commands/` (e.g. the `/md2pdf` PDF converter) and custom tools to `~/.config/opencode/scripts/` (e.g. `md2pdf.py`). Because `~/.config/opencode/` is bind-mounted into every container (`opencode.sh` mounts it at `/home/opencode/.config/opencode/`), both commands and tools are available inside the container **and** on any host opencode install, keeping behavior consistent across environments.
 
-The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`) and never the `css-styles/` folder, which travels via the styles stage and the image.
+The `md2pdf` tool ships with alternate CSS styles in `src/tools/css-styles/` (`github.css`, `pandoc.css`, `newsprint.css`, `notion.css`, `paper.css`), selectable with `md2pdf <entrada.md> --style <nombre>`; `--html` generates an HTML file instead of PDF, `--custom-css <archivo.css>` overrides the style with a custom CSS, and `--list-styles` lists the detected styles. The styles are resolved by precedence: config global of the user (`~/.config/opencode/css-styles/`, deployed by `agents_update.sh` and mounted into the container) wins over the ones baked into the image (`/usr/local/share/md2pdf/css-styles/`); if none is found, the embedded default CSS is used. `--install-tools` copies only the root files of `src/tools/` (e.g. `md2pdf.py`, `landlock_rosh`, `roshtunnel`, `porttunnel`, `filetunnel`, `tts-kitten-portable`), creates the `speak` symlink alias to `tts-kitten-portable` (on Linux; on macOS the Linux binary is copied with a suffix and `speak` is left for a native CoreAudio build), and never copies the `css-styles/` folder (which travels via the styles stage and the image) or subdirectories such as `src/tools/tts-kitten-portable-src/`.
 
 ### Agente `arquitecto` (software architect)
 
@@ -790,6 +795,16 @@ Arquitectura → Planificación → Tareas.
   `documents/reports/cyberseguridad-2026-11-06-*.md`.
 - **Tests**: `cd src/skills/handoff-brief && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests`
   (32 casos, sin red).
+
+### Voz local: binario Rust `tts-kitten-portable` (alias `speak`), skill `speak` y comandos `/speak` / `/speack`
+
+- **Un solo binario, sin Python**: `src/tools/tts-kitten-portable` (Rust, ~116 MiB, MPL-2.0) absorbe todo `speak`: subcomandos `play` (síntesis y audio en segundo plano, devuelve enseguida), `pause`, `resume`, `stop`, `status` y `voices`; los flags directos (`--text`, `--file`, `--no-play`, `--out-dir`, `--list-voices`, …) siguen disponibles. `speak` es un symlink al mismo ejecutable (lo crean `Containerfile` y `agents_update.sh --install-tools`), no un script intermedio. El texto entra por `--file` o stdin, **nunca** por `argv`; `--consume` borra el `--file` propio tras lanzar.
+- **Backend**: Kitten TTS 2 Mini int8, voces (`es`: `carmen`, `diego` [defecto]; `en`: `iris`, `edith`, `max`, `otis` [defecto]), léxico, espeak-ng y ONNX Runtime embebidos; no requiere red ni instalar eSpeak/ffmpeg. Sólo sintetiza es/en. Audio por plataforma: Linux `libpulse-simple.so.0` por dlopen (`libpulse0` en la imagen) contra PulseAudio/PipeWire; macOS CoreAudio (`AudioQueue` + framework `AudioToolbox`, compilación nativa) — el módulo macOS se chequeó con `rustc --emit=metadata` para x86_64/aarch64-apple-darwin, falta prueba con audio real. Fuente, assets y reconstrucción: `src/tools/tts-kitten-portable-src/README.md` (los assets no se versionan por tamaño).
+- **Control y estado**: `play` lanza `__worker` (mismo binario) con `setsid`, le pasa el texto por stdin y redirige su salida a `speak.log`; el worker atiende un socket Unix (`control.sock`) en `$XDG_RUNTIME_DIR/speak` o `/tmp/speak-<uid>` (`0700`, lock `flock`, archivos `0600`). `pause`/`resume` usan un `PlaybackGate` cooperativo (rodajas de audio de 100 ms y espera antes de cada trozo); `stop` responde y sale con `process::exit(0)`; `status` consulta el socket y lee avisos del log. Sin `/proc` ni validación de PIDs; un socket huérfano se limpia al consultar. Un `play` nuevo detiene el worker anterior. El worker huérfano necesita reape: en el contenedor `tini` es PID 1 (`ENTRYPOINT`), en host lo hace el init.
+- **Skill y comandos**: `src/skills/speak/SKILL.md` (global, anunciada) resume el pedido en 1–4 oraciones aptas para escuchar, lo muestra y lo pasa por `write` a `.opencode/speak/request.txt` (ignorado por git) -> `speak play --lang es|en --file … --consume`. Los pedidos de control ejecutan directo `speak pause|resume|stop|status` sin generar texto nuevo. `src/commands/speak.md` y su alias `src/commands/speack.md` cargan la skill. La salida del agente nunca se interpola en `bash`.
+- **Contenedor**: `src/opencode.sh` detecta el socket del host (`PULSE_SERVER`, `PULSE_RUNTIME_PATH`, `$XDG_RUNTIME_DIR/pulse/native`, `/run/user/$(id -u)/pulse/native`) y la cookie (`PULSE_COOKIE`, `${XDG_CONFIG_HOME:-$HOME/.config}/pulse/cookie`), los monta en `/run/opencode-pulse/` y exporta `PULSE_SERVER=unix:/run/opencode-pulse/native` + `PULSE_COOKIE`; `OPENCODE_NO_AUDIO=1` omite el montaje. `src/Containerfile` crea `/run/opencode-pulse`, agrega `libpulse0` y `tini`, copia `tools/tts-kitten-portable`, crea el symlink `speak` y hace smoke test con `--list-voices`/`speak voices`. Sin servidor de audio, el binario avisa en `speak.log` y `speak status` muestra el último aviso.
+- **Tests**: `cargo test` en la fuente con assets (`test/tts-kitten-portable` en este workspace) = 31 tests (27 unitarios: texto/G2P/motor + control por socket/lock/directorio/avisos; 4 de integración CLI: inactivo/voces, validaciones, ciclo `play`/`pause`/`resume`/`stop` con `--consume`, y reemplazo de worker). Además `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` y `src/check-skill-wiring.sh`. Sin audio real en este contenedor (no hay Pulse/PipeWire); macOS solo typecheck.
+- **Licencias**: binario y fuentes anotados en `REUSE.toml` y `THIRD-PARTY.md` (Kitten TTS 2 Mini Apache-2.0; espeak-ng/ucd-tools GPL-3.0-or-later con datos Unicode; ONNX Runtime MIT; crates MIT/Apache-2.0, `libc` MIT/Apache-2.0; libloading ISC; `libpulse-simple` LGPL dinámica no embebida; CoreAudio/AudioToolbox framework del sistema). Textos en `LICENSES/`.
 
 ## Notes
 

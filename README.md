@@ -65,6 +65,9 @@ tal como estaba.
 - **Seguridad opcional por kernel**: el agente `sysadmin` puede desplegar
   `landlock_rosh` para dejar un servidor remoto en solo lectura, incluso para
   root, cuando la tarea es diagnosticar y no tocar.
+- **Respuestas habladas con `/speak`**: convierte el pedido en un resumen breve
+  para escuchar, lo muestra y lo reproduce con Kitten TTS local (sin red). Se
+  controla desde la skill `speak`: pausar, reanudar y detener.
 - **Tus carpetas locales, primero**: el contenedor trabaja sobre tus directorios
   reales; nada de islas desconectadas.
 - **Un solo flujo de actualización** para el contenedor y para opencode tradicional.
@@ -165,6 +168,40 @@ línea de comandos.
 Una salvedad: si invocás el comando desde `arquitecto`, su permiso de delegación sólo
 permite `investigador*` y `explore`; para delegar a otro agente, hacelo desde una sesión con
 `developer`, `cyberseguridad`, `investigador`, `sysadmin` o `agent-builder`.
+
+## Escuchar respuestas: `/speak` (alias `/speack`)
+
+El comando global `/speak <pedido>` (o `/speack <pedido>`) pide una respuesta **breve,
+clara y pensada para ser escuchada**. El agente resume el pedido, muestra ese texto en
+la sesión y lo reproduce en segundo plano con voz local, sin servicios de nube ni
+dependencias extra:
+
+```text
+/speak explicá por qué el contenedor no ve un servicio en 127.0.0.1 del host
+/speack contame qué hace /hand-off en dos oraciones
+```
+
+- **Local y embebido**: `tts-kitten-portable` lleva dentro Kitten TTS 2 Mini int8,
+  espeak-ng, ONNX Runtime y las voces. Español (`diego` por defecto, `carmen`) e
+  inglés (`otis` por defecto, `iris`, `edith`, `max`); cualquier otro idioma se muestra
+  como texto pero no se reproduce.
+- **Control**: la skill `speak` permite pedir en cualquier momento pausar, reanudar,
+  detener o consultar el estado; también se usa directamente el mismo binario
+  `speak play|pause|resume|stop|status|voices` (alias por symlink de
+  `tts-kitten-portable`; sin Python). Un `play` nuevo detiene el anterior.
+- **Audio del host**: el launcher detecta el socket de PulseAudio o PipeWire del host
+  (compatibilidad Pulse) y lo monta en el contenedor (con la cookie si existe). Con
+  `OPENCODE_NO_AUDIO=1` se omite el montaje; si no hay servidor de audio, el texto se
+  muestra igual y `speak status` informa el aviso. La pausa es cooperativa (rodajas
+  de 100 ms y buffer de ~250 ms), así que puede sonar un tramo corto antes de callar.
+  En el contenedor `tini` es PID 1 para reapear el worker que queda en segundo plano;
+  en macOS el binario se compila nativamente y usa CoreAudio.
+- **Texto seguro**: el texto generado viaja por `.opencode/speak/request.txt` (archivo
+  ignorado por git) o por stdin, nunca por `argv` ni interpolado en `bash`.
+
+Código: binario único `src/tools/tts-kitten-portable` (se instala también como
+`speak`; fuente y tests en `src/tools/tts-kitten-portable-src/`); skill
+`src/skills/speak/`; comandos `src/commands/speak.md` y `src/commands/speack.md`.
 
 ## Informes listos para compartir
 
@@ -721,6 +758,8 @@ OPENCODE_GUI=tui ./opencode.sh /ruta/proyecto     # modo TUI vía env del host
 | `~/.config/opencode/share/` | `/home/opencode/.local/share/opencode-global/` | Global |
 | `<project>/.opencode/data/` | `/home/opencode/.local/share/opencode/` | Proyecto |
 | `<project>/.opencode/state/` | `/home/opencode/.local/state` | Proyecto |
+| Socket Pulse/PipeWire del host (si existe) | `/run/opencode-pulse/native` | Host, sólo para `speak` |
+| Cookie Pulse del host (si existe) | `/run/opencode-pulse/cookie` (ro) | Host, sólo para `speak` |
 
 ### Symlinks internos (creados por entrypoint.sh)
 
@@ -848,6 +887,8 @@ El scope local no pasa por `agents_update.sh`.
 | `AGENT_GIT_EMAIL` | `agent@opencode.local` | Email git del agente |
 | `OPENCODE_MODE` | `web` / `tui` | Modo de ejecución |
 | `OPENCODE_SERVER_PASSWORD` | — | Password de auth básica web (si no se usa `--password`). El usuario siempre es `opencode` |
+| `PULSE_SERVER` | `unix:/run/opencode-pulse/native` | Socket Pulse/PipeWire del host montado para `speak` (si se detectó) |
+| `PULSE_COOKIE` | `/run/opencode-pulse/cookie` | Cookie Pulse del host montada en solo lectura (si existe) |
 
 ### Variables del host que lee el launcher
 
@@ -857,6 +898,8 @@ Estas variables se leen en el host al lanzar `opencode.sh` y no requieren flags:
 |----------|---------|-----------|
 | `OPENCODE_GUI` | `tui` / `web` | Selecciona la interfaz si no se pasan flags `--tui`/`--web` (los flags ganan; valor inválido → aviso y default web). No llega al contenedor: el launcher la resuelve a `OPENCODE_MODE` |
 | `OPENCODE_PERMISSION` | JSON inline | Permisos de opencode; tiene prioridad sobre `--auto`/`--no-auto` |
+| `OPENCODE_NO_AUDIO` | `1` | Omite el montaje del socket Pulse/PipeWire del host para `speak` |
+| `PULSE_SERVER` / `PULSE_RUNTIME_PATH` / `PULSE_COOKIE` | rutas | Ubicación del socket/cookie PulseAudio-PipeWire del host que el launcher monta en el contenedor |
 
 ## Red
 

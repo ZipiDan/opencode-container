@@ -15,6 +15,29 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [5.2.0] — 2026-12-22 · Voz local con Kitten TTS y control de reproducción
+
+### Added
+
+- **`tts-kitten-portable` y su alias `speak`**: binario Rust autocontenido con
+  Kitten TTS 2 Mini int8, seis voces en español e inglés, espeak-ng y ONNX
+  Runtime embebidos. Sintetiza sin red ni servicios externos, reproduce en
+  segundo plano y ofrece `play`, `pause`, `resume`, `stop`, `status` y `voices`.
+  También genera WAV en entornos sin audio y se puede compilar para macOS con
+  CoreAudio. Se incluyen el binario Linux x86_64, su fuente, tests y las
+  licencias de todos los componentes.
+- **Skill `speak` y comandos `/speak` / `/speack`**: preparan una respuesta breve
+  apta para escuchar, la muestran y la reproducen; también permiten pausar,
+  reanudar, detener y consultar el estado. El texto viaja por archivo o stdin,
+  nunca interpolado en shell ni expuesto en `argv`.
+- **Audio del host en el contenedor**: `opencode.sh` detecta y monta el socket
+  PulseAudio/PipeWire y su cookie cuando existen; `OPENCODE_NO_AUDIO=1` permite
+  omitirlo. La imagen incorpora `libpulse0`, el binario de voz y `tini` como
+  PID 1 para reapear los workers en segundo plano.
+- **Instalación en opencode tradicional**: `agents_update.sh --install-tools`
+  instala `tts-kitten-portable` y crea el symlink `speak`; en macOS conserva el
+  binario Linux con sufijo y deja el alias para una compilación nativa.
+
 ## [5.1.1] — 2026-12-14 · `/explorar-opciones` pasa a `/agent-relax`
 
 ### Changed

@@ -51,7 +51,7 @@ OPENCODE_IMAGE="opencode-debian:latest"
 RED=$'\033[0;31m'
 GREEN=$'\033[0;32m'
 YELLOW=$'\033[1;33m'
-BLUE=$'\033[0;34m'
+BOLD=$'\033[1m'
 NC=$'\033[0m' # No Color
 
 # ==========================
@@ -125,7 +125,7 @@ check_podman() {
 
 show_help() {
   cat <<EOF
-${BLUE}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--extra-ports <n>,<n>...] [--tui] [--web] [--no-climb] [--rebuild] [--update] [--network-host] [--password <pwd>] [--auto|--no-auto] [--no-credentials-seed]
+${BOLD}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--extra-ports <n>,<n>...] [--tui] [--web] [--no-climb] [--rebuild] [--update] [--network-host] [--password <pwd>] [--auto|--no-auto] [--no-credentials-seed]
        $0 --rebuild
        $0 --update
        $0 --renew
@@ -140,8 +140,8 @@ ${BLUE}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--ex
        $0 --version
        $0 -h | --help
 
-${BLUE}Descripción:${NC}
-     opencode.sh ${VERSION} (${TAG_RELEASE})
+${BOLD}Descripción:${NC}
+     opencode-container ${VERSION} (${TAG_RELEASE})
      Lanza opencode en un contenedor Podman (basado en Debian stable-backports),
      montando el proyecto y separando los datos en dos ámbitos.
 
@@ -192,7 +192,7 @@ ${BLUE}Descripción:${NC}
      (override local). Las credenciales OAuth no se comparten: sus refresh
      tokens rotan y compartirlos invalidaría los logins de los otros proyectos.
 
-${BLUE}Parámetros:${NC}
+${BOLD}Parámetros:${NC}
     <ruta_del_proyecto>          Ruta al directorio del proyecto.
                                  Obligatorio salvo con --rebuild, --update o --renew.
     -config <ruta>               Ruta para state/ y data/.
@@ -296,7 +296,7 @@ ${BLUE}Parámetros:${NC}
     --no-credentials-seed        No siembra auth.json al arrancar el contenedor:
                                  el proyecto gestiona sus propias credenciales.
 
-${BLUE}Combinaciones de parámetros:${NC}
+${BOLD}Combinaciones de parámetros:${NC}
     Los parámetros se separan en cuatro mundos mutuamente excluyentes:
 
       • Mundo IMAGEN:    --renew | --rebuild | --update   (gestionan la imagen)
@@ -379,7 +379,7 @@ ${BLUE}Combinaciones de parámetros:${NC}
       • En modo web el contenedor corre detached (-d): sobrevive al cierre de
         la terminal. Detenelo con --kill <puerto>; logs con podman logs -f.
 
-${BLUE}Ejemplos:${NC}
+${BOLD}Ejemplos:${NC}
     $0 /home/usuario/mi-proyecto
     $0 ./proyecto/subdir      # busca .git hacia arriba para encontrar la raíz del proyecto
     $0 ./proyecto/subdir --no-climb  # no busca la raíz; trabaja en la subcarpeta
@@ -407,7 +407,7 @@ ${BLUE}Ejemplos:${NC}
     $0 --sync-credentials 4096                # aplica el canónico en un contenedor vivo
     $0 ./proyecto --no-credentials-seed       # el proyecto usa credenciales propias
 
-${BLUE}Nota:${NC}
+${BOLD}Nota:${NC}
     Config global (API keys, share)    → ${GLOBAL_CONFIG_DIR}/  (no afectado por -config)
     Datos del proyecto (sesiones, etc) → controlado por -config
     La interfaz se elige por precedencia: flags --tui/--no-web o --web >
@@ -786,7 +786,7 @@ kill_opencode_container() {
   local name
   name=$(resolve_opencode_container "$1") || return 1
 
-  echo -e "${BLUE}[INFO]${NC} Deteniendo contenedor: ${name}"
+  echo -e "${BOLD}[INFO]${NC} Deteniendo contenedor: ${name}"
   if podman stop "$name" >/dev/null 2>&1; then
     echo -e "${GREEN}[OK]${NC} Contenedor '${name}' detenido correctamente."
     return 0
@@ -857,7 +857,7 @@ restart_opencode_container() {
     error_exit "El contenedor '${name}' es interactivo y necesita una terminal: reinicialo desde una consola interactiva."
   fi
 
-  echo -e "${BLUE}[INFO]${NC} Reiniciando contenedor: ${name} (imagen ${image}${port:+, puerto ${port}})"
+  echo -e "${BOLD}[INFO]${NC} Reiniciando contenedor: ${name} (imagen ${image}${port:+, puerto ${port}})"
   if [[ -t 0 ]]; then
     local answer
     read -r -p "¿Reiniciar '${name}'? Se recrea el contenedor con los mismos parámetros. (Y/n) " answer
@@ -911,8 +911,8 @@ restart_opencode_container() {
     fi
   fi
 
-  echo -e "${BLUE}[INFO]${NC} Logs: podman logs -f ${name}"
-  echo -e "${BLUE}[INFO]${NC} Detener: $0 --kill ${name}"
+  echo -e "${BOLD}[INFO]${NC} Logs: podman logs -f ${name}"
+  echo -e "${BOLD}[INFO]${NC} Detener: $0 --kill ${name}"
   return "$web_status"
 }
 
@@ -949,7 +949,7 @@ kill_all_opencode_containers() {
 
   # Un solo `podman stop` con todos los nombres: podman los detiene en
   # paralelo internamente (mismo patrón que --renew con `xargs podman stop`).
-  echo -e "${BLUE}[INFO]${NC} Deteniendo ${#names[@]} contenedores en paralelo..."
+  echo -e "${BOLD}[INFO]${NC} Deteniendo ${#names[@]} contenedores en paralelo..."
   if ! podman stop "${names[@]}" >/dev/null 2>&1; then
     failed=1
   fi
@@ -1107,8 +1107,8 @@ pair_opencode_container() {
     error_exit "No encontré curl ni wget (con soporte de POST) en el host; no puedo pedir el link de pairing."
   fi
 
-  echo -e "${BLUE}[INFO]${NC} Contenedor: ${name} (puerto ${port})"
-  echo -e "${BLUE}[INFO]${NC} Links de acceso (un solo uso, vencen en 5 min):"
+  echo -e "${BOLD}[INFO]${NC} Contenedor: ${name} (puerto ${port})"
+  echo -e "${BOLD}[INFO]${NC} Links de acceso (un solo uso, vencen en 5 min):"
   while read -r host; do
     [[ -z "$host" ]] && continue
     if ! code=$(mint_pair_code "$port" "$pass"); then
@@ -1152,10 +1152,10 @@ print_startup_pair_link() {
     echo -e "${YELLOW}[AVISO]${NC} No pude generar el link de acceso automático." >&2
     return 1
   fi
-  echo -e "${BLUE}[INFO]${NC} Link de acceso (un solo uso, vence en 5 min):"
+  echo -e "${BOLD}[INFO]${NC} Link de acceso (un solo uso, vence en 5 min):"
   printf '         http://127.0.0.1:%s/auth/connect/%s\n' "$port" "$code"
   echo
-  echo -e "${BLUE}[INFO]${NC} Para más orígenes: $0 --pair ${port}"
+  echo -e "${BOLD}[INFO]${NC} Para más orígenes: $0 --pair ${port}"
 }
 
 # ==========================
@@ -1304,7 +1304,7 @@ credentials_sync() {
   local pattern="$1" name
 
   name=$(resolve_opencode_container "$pattern") || return 1
-  echo -e "${BLUE}[INFO]${NC} Sincronizando credenciales en: ${name}"
+  echo -e "${BOLD}[INFO]${NC} Sincronizando credenciales en: ${name}"
   if ! podman exec "$name" opencode-credentials seed; then
     error_exit "No se pudieron sincronizar las credenciales en '${name}' (¿imagen anterior a v4.2.0?)."
   fi
@@ -1520,7 +1520,7 @@ while [[ $# -gt 0 ]]; do
     exit 0
     ;;
   --version)
-    echo "opencode.sh ${VERSION} (${TAG_RELEASE})"
+    echo "opencode-container ${VERSION} (${TAG_RELEASE})"
     exit 0
     ;;
   *)
@@ -1681,11 +1681,11 @@ if [[ "$TUI_FLAG_SET" == "false" && "$WEB_FLAG_SET" == "false" && -n "${OPENCODE
   case "$(printf '%s' "$OPENCODE_GUI" | tr '[:upper:]' '[:lower:]')" in
   tui)
     TUI_MODE=true
-    echo -e "${BLUE}[INFO]${NC} Modo TUI activado vía OPENCODE_GUI=tui."
+    echo -e "${BOLD}[INFO]${NC} Modo TUI activado vía OPENCODE_GUI=tui."
     ;;
   web)
     TUI_MODE=false
-    echo -e "${BLUE}[INFO]${NC} Modo web activado vía OPENCODE_GUI=web."
+    echo -e "${BOLD}[INFO]${NC} Modo web activado vía OPENCODE_GUI=web."
     ;;
   *)
     echo -e "${YELLOW}[AVISO]${NC} OPENCODE_GUI='${OPENCODE_GUI}' no es válido (valores: 'tui', 'web'); se ignora y se usa el modo por defecto (web)."
@@ -1781,7 +1781,7 @@ fi
 if [[ -n "$PERMISSION_JSON" ]]; then
   ENV_VARS+=(-e "OPENCODE_PERMISSION=${PERMISSION_JSON}")
   if [[ "$AUTO_SET" == "true" ]]; then
-    echo -e "${BLUE}[INFO]${NC} Auto-aprobación de permisos: $([ "$AUTO_APPROVE" == "true" ] && echo 'activada' || echo 'desactivada') (OPENCODE_PERMISSION)."
+    echo -e "${BOLD}[INFO]${NC} Auto-aprobación de permisos: $([ "$AUTO_APPROVE" == "true" ] && echo 'activada' || echo 'desactivada') (OPENCODE_PERMISSION)."
   fi
 fi
 
@@ -1790,7 +1790,7 @@ fi
 # propias y no quiere que el auth.json canónico las complete.
 if [[ "$CREDENTIALS_SEED" == "false" ]]; then
   ENV_VARS+=(-e "OPENCODE_CREDENTIALS_SEED=0")
-  echo -e "${BLUE}[INFO]${NC} Siembra de credenciales desactivada (--no-credentials-seed)."
+  echo -e "${BOLD}[INFO]${NC} Siembra de credenciales desactivada (--no-credentials-seed)."
 fi
 
 NETWORK_ARGS=()
@@ -1824,7 +1824,7 @@ if [[ "$EXTRA_PORTS_SET" == "true" ]]; then
     for extra_port in "${extra_ports_arr[@]}"; do
       EXTRA_PORT_ARGS+=(-p "${extra_port}:${extra_port}")
     done
-    echo -e "${BLUE}[INFO]${NC} Puertos extra publicados (host→contenedor): ${EXTRA_PORTS}"
+    echo -e "${BOLD}[INFO]${NC} Puertos extra publicados (host→contenedor): ${EXTRA_PORTS}"
   fi
 fi
 
@@ -1833,33 +1833,33 @@ if [[ "$TUI_MODE" == "true" ]]; then
   if [[ "$PASSWORD_SET" == "true" ]]; then
     echo -e "${YELLOW}[AVISO]${NC} --password se ignora en modo TUI (la auth básica es solo web)."
   fi
-  echo -e "${BLUE}[INFO]${NC} Modo TUI activado (contenedor: ${RUN_NAME}, --port se ignora)"
+  echo -e "${BOLD}[INFO]${NC} Modo TUI activado (contenedor: ${RUN_NAME}, --port se ignora)"
   PORT_ARGS=()
   ENV_VARS+=(-e "OPENCODE_MODE=tui")
   EXTRA_ARGS=()
 else
   RUN_NAME="${CONTAINER_NAME}-${PORT}"
   if [[ "$NETWORK_HOST" == "true" ]]; then
-    echo -e "${BLUE}[INFO]${NC} Servidor web activo en puerto ${PORT} (contenedor: ${RUN_NAME}, red del host)"
-    echo -e "${BLUE}[INFO]${NC} Con --network-host el puerto se publica automáticamente (se omite -p)."
+    echo -e "${BOLD}[INFO]${NC} Servidor web activo en puerto ${PORT} (contenedor: ${RUN_NAME}, red del host)"
+    echo -e "${BOLD}[INFO]${NC} Con --network-host el puerto se publica automáticamente (se omite -p)."
     # --network host hace que -p lo ignore podman (emite warning): se omite.
     PORT_ARGS=()
   else
-    echo -e "${BLUE}[INFO]${NC} Servidor web activo en puerto ${PORT} (contenedor: ${RUN_NAME}, hostname 0.0.0.0)"
+    echo -e "${BOLD}[INFO]${NC} Servidor web activo en puerto ${PORT} (contenedor: ${RUN_NAME}, hostname 0.0.0.0)"
     PORT_ARGS=(-p "${PORT}:${PORT}")
   fi
   ENV_VARS+=(-e "OPENCODE_SERVER_PASSWORD=${AUTH_PASSWORD}")
-  echo -e "${BLUE}[INFO]${NC} Auth básica web activada (usuario: opencode)."
-  printf '%b[INFO]%b Password: %s (%s)\n' "$BLUE" "$NC" "$AUTH_PASSWORD" "$PASSWORD_SOURCE"
+  echo -e "${BOLD}[INFO]${NC} Auth básica web activada (usuario: opencode)."
+  printf '%b[INFO]%b Password: %s (%s)\n' "$BOLD" "$NC" "$AUTH_PASSWORD" "$PASSWORD_SOURCE"
   # opencode v2 renombró el subcomando `web` a `serve` (mismos flags --port/--hostname).
   EXTRA_ARGS=(serve --port "${PORT}" --hostname 0.0.0.0)
 fi
 
-echo -e "${BLUE}[INFO]${NC} Lanzando opencode en el proyecto: ${PROJECT_PATH}"
-echo -e "${BLUE}[INFO]${NC} Config global: ${GLOBAL_CONFIG_DIR}"
-echo -e "${BLUE}[INFO]${NC} Datos globales: ${GLOBAL_DATA_DIR}"
-echo -e "${BLUE}[INFO]${NC} Datos del proyecto: ${PROJECT_DATA_DIR}"
-echo -e "${BLUE}[INFO]${NC} Imagen: ${OPENCODE_IMAGE}"
+echo -e "${BOLD}[INFO]${NC} Lanzando opencode en el proyecto: ${PROJECT_PATH}"
+echo -e "${BOLD}[INFO]${NC} Config global: ${GLOBAL_CONFIG_DIR}"
+echo -e "${BOLD}[INFO]${NC} Datos globales: ${GLOBAL_DATA_DIR}"
+echo -e "${BOLD}[INFO]${NC} Datos del proyecto: ${PROJECT_DATA_DIR}"
+echo -e "${BOLD}[INFO]${NC} Imagen: ${OPENCODE_IMAGE}"
 
 run_opencode_container() {
   podman run "$@" \
@@ -1905,15 +1905,15 @@ WEB_STATUS=0
 detect_http_tool
 if [[ -z "$HTTP_TOOL" ]]; then
   echo -e "${YELLOW}[AVISO]${NC} No encontré curl ni wget (con soporte de POST); no puedo verificar el arranque ni generar el link."
-  echo -e "${BLUE}[INFO]${NC} Abrí http://127.0.0.1:${PORT} y usá 'Use password' con el password impreso arriba."
+  echo -e "${BOLD}[INFO]${NC} Abrí http://127.0.0.1:${PORT} y usá 'Use password' con el password impreso arriba."
 elif wait_for_web_server "$RUN_NAME" "$PORT" "$AUTH_PASSWORD"; then
   print_startup_pair_link "$PORT" "$AUTH_PASSWORD"
 else
   WEB_STATUS=$?
 fi
 
-echo -e "${BLUE}[INFO]${NC} Logs: podman logs -f ${RUN_NAME}"
-echo -e "${BLUE}[INFO]${NC} Detener: $0 --kill ${PORT}"
+echo -e "${BOLD}[INFO]${NC} Logs: podman logs -f ${RUN_NAME}"
+echo -e "${BOLD}[INFO]${NC} Detener: $0 --kill ${PORT}"
 
 # 1 = el contenedor se cayó; 2 = timeout (sigue vivo, puede tardar o requerir --pair).
 if [[ "$WEB_STATUS" -eq 1 ]]; then

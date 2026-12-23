@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto) -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speak Web</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --fondo: #1b1e24;
+    --panel: #242832;
+    --borde: #3a4150;
+    --texto: #e6e9ef;
+    --suave: #9aa3b2;
+    --acento: #4cc2ff;
+    --peligro: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    background: var(--fondo);
+    color: var(--texto);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    width: 100%;
+    max-width: 760px;
+    min-height: 0;
+    margin: 0 auto;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+  label { color: var(--suave); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  textarea, select, button {
+    font: inherit;
+    color: inherit;
+    background: var(--panel);
+    border: 1px solid var(--borde);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  textarea { width: 100%; flex: 1 1 auto; resize: vertical; min-height: 140px; }
+  textarea:focus, select:focus, button:focus-visible {
+    outline: 2px solid var(--acento);
+    outline-offset: 1px;
+  }
+  .fila { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .fila label { min-width: 48px; }
+  .botones button { flex: 1 1 auto; cursor: pointer; }
+  .botones button:hover { border-color: var(--acento); }
+  #detener:hover { border-color: var(--peligro); color: var(--peligro); }
+  .progreso { display: flex; align-items: center; gap: 8px; }
+  .progreso input[type="range"] { flex: 1; min-width: 0; padding: 0; accent-color: var(--acento); }
+  .progreso span {
+    min-width: 3.5em;
+    text-align: center;
+    color: var(--suave);
+    font-variant-numeric: tabular-nums;
+  }
+  #audio { display: none; }
+  .estado {
+    margin: 0;
+    min-height: 2.6em;
+    padding: 8px 10px;
+    background: var(--panel);
+    border: 1px solid var(--borde);
+    border-radius: 8px;
+    color: var(--suave);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 420px) {
+    body { padding: 10px; }
+    main { gap: 8px; }
+    .progreso span { min-width: 2.8em; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Speak Web</h1>
+
+  <label for="texto">Texto</label>
+  <textarea id="texto" placeholder="Escribe o pega el texto a leer…"></textarea>
+
+  <div class="fila">
+    <button id="portapapeles" type="button">Usar portapapeles</button>
+    <button id="ventana" type="button">Abrir en ventana</button>
+  </div>
+
+  <div class="fila">
+    <label for="idioma">Idioma</label>
+    <select id="idioma">
+      <option value="es">es</option>
+      <option value="en">en</option>
+    </select>
+    <label for="voz">Voz</label>
+    <select id="voz"></select>
+  </div>
+
+  <div class="fila botones">
+    <button id="reproducir" type="button">Reproducir</button>
+    <button id="pausar" type="button">Pausar</button>
+    <button id="reanudar" type="button">Reanudar</button>
+    <button id="detener" type="button">Detener</button>
+  </div>
+
+  <div class="fila botones">
+    <button id="retroceder10" type="button" data-saltar="-10">-10 s</button>
+    <button id="retroceder5" type="button" data-saltar="-5">-5 s</button>
+    <button id="adelantar5" type="button" data-saltar="5">+5 s</button>
+    <button id="adelantar10" type="button" data-saltar="10">+10 s</button>
+  </div>
+
+  <div class="fila progreso">
+    <span id="tiempo">0:00</span>
+    <input id="progreso" type="range" min="0" max="100" step="0.1" value="0" aria-label="Progreso de la reproducción">
+    <span id="duracion">0:00</span>
+  </div>
+
+  <audio id="audio" preload="metadata"></audio>
+
+  <p id="estado" class="estado">sin estado</p>
+</main>
+
+<script>
+"use strict";
+
+// Voces embebidas por idioma (las mismas que valida speakd).
+const VOCES = {
+  es: ["carmen", "diego"],
+  en: ["iris", "edith", "max", "otis"],
+};
+
+// La autenticación vive en una cookie HttpOnly canjeada al abrir el link inicial.
+const texto = document.getElementById("texto");
+const idioma = document.getElementById("idioma");
+const voz = document.getElementById("voz");
+const estado = document.getElementById("estado");
+const ventana = document.getElementById("ventana");
+const audio = document.getElementById("audio");
+const progreso = document.getElementById("progreso");
+const tiempo = document.getElementById("tiempo");
+const duracion = document.getElementById("duracion");
+let jobId = "";
+let configActual = "";
+let trozos = [];
+let indiceTrozo = 0;
+let reproduciendo = false;
+let esperandoSiguiente = false;
+let jobListo = false;
+let sondeo = null;
+
+function llenarVoces() {
+  voz.replaceChildren();
+  for (const nombre of VOCES[idioma.value] || []) {
+    const opcion = document.createElement("option");
+    opcion.value = nombre;
+    opcion.textContent = nombre;
+    voz.appendChild(opcion);
+  }
+}
+
+async function api(ruta, { metodo = "GET", cuerpo } = {}) {
+  const opciones = { method: metodo, credentials: "same-origin", headers: {} };
+  if (cuerpo !== undefined) {
+    opciones.headers["Content-Type"] = "application/json";
+    opciones.body = JSON.stringify(cuerpo);
+  }
+  const respuesta = await fetch(ruta, opciones);
+  return respuesta.json();
+}
+
+// Toda la salida de speak se muestra como texto plano, nunca como HTML.
+function mostrar(resultado, prefijo) {
+  const partes = [];
+  if (typeof resultado.activo === "boolean") {
+    partes.push(resultado.activo ? "activo" : "inactivo");
+  }
+  if (resultado.error) {
+    partes.push(resultado.error);
+  }
+  if (resultado.salida) {
+    partes.push(resultado.salida);
+  }
+  if (partes.length === 0) {
+    partes.push(resultado.ok ? "ok" : "sin respuesta");
+  }
+  estado.textContent = (prefijo || "") + partes.join(" · ");
+}
+
+function formatearTiempo(segundos) {
+  if (!Number.isFinite(segundos) || segundos < 0) return "0:00";
+  const total = Math.floor(segundos);
+  const minutos = Math.floor(total / 60);
+  const resto = String(total % 60).padStart(2, "0");
+  return minutos + ":" + resto;
+}
+
+function duracionTotal() {
+  return trozos.reduce((suma, trozo) => suma + trozo.duracion, 0);
+}
+
+function posicionActual() {
+  let base = 0;
+  for (let i = 0; i < indiceTrozo && i < trozos.length; i += 1) base += trozos[i].duracion;
+  return base + (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+}
+
+function actualizarProgreso() {
+  const total = duracionTotal();
+  if (total <= 0) {
+    progreso.value = "0";
+    tiempo.textContent = "0:00";
+    duracion.textContent = "0:00";
+    return;
+  }
+  const pos = Math.max(0, Math.min(total, posicionActual()));
+  progreso.value = String((pos / total) * 100);
+  tiempo.textContent = formatearTiempo(pos);
+  duracion.textContent = formatearTiempo(total);
+}
+
+function cargarTrozo(indice, offset) {
+  if (indice < 0 || indice >= trozos.length) return;
+  indiceTrozo = indice;
+  const arrancar = () => {
+    const limite = Number.isFinite(audio.duration) ? audio.duration : offset;
+    audio.currentTime = Math.max(0, Math.min(offset, limite));
+    actualizarProgreso();
+    if (reproduciendo) {
+      audio.play().then(() => {
+        estado.textContent = "Reproduciendo…";
+      }).catch(() => {
+        estado.textContent = "Audio listo. Pulsá Reproducir para escucharlo.";
+      });
+    }
+  };
+  audio.addEventListener("loadedmetadata", arrancar, { once: true });
+  audio.src = trozos[indice].url;
+  audio.load();
+}
+
+function irAPosicion(segundos) {
+  const total = duracionTotal();
+  if (total <= 0) return;
+  const objetivo = Math.max(0, Math.min(total, segundos));
+  let acumulado = 0;
+  let indice = 0;
+  for (; indice < trozos.length; indice += 1) {
+    const duracionTrozo = trozos[indice].duracion;
+    if (objetivo < acumulado + duracionTrozo || indice === trozos.length - 1) break;
+    acumulado += duracionTrozo;
+  }
+  if (indice >= trozos.length) return;
+  const offset = Math.max(0, Math.min(trozos[indice].duracion, objetivo - acumulado));
+  if (indiceTrozo === indice && audio.getAttribute("src") === trozos[indice].url) {
+    if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(offset, audio.duration);
+    actualizarProgreso();
+  } else {
+    cargarTrozo(indice, offset);
+  }
+}
+
+function saltar(segundos) {
+  irAPosicion(posicionActual() + segundos);
+}
+
+function limpiarAudio() {
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  trozos = [];
+  indiceTrozo = 0;
+  esperandoSiguiente = false;
+  actualizarProgreso();
+}
+
+async function detenerJobRemoto(id = jobId) {
+  if (!id) return;
+  try {
+    await api(`/api/synth/${id}/cancel`, { metodo: "POST" });
+  } catch (error) {
+    // Si el servidor ya no conoce el trabajo, no hay nada que cancelar.
+  }
+}
+
+async function iniciarSintesis() {
+  const config = JSON.stringify([texto.value, idioma.value, voz.value]);
+  if (sondeo !== null) {
+    clearTimeout(sondeo);
+    sondeo = null;
+  }
+  await detenerJobRemoto();
+  jobId = "";
+  configActual = config;
+  jobListo = false;
+  limpiarAudio();
+  estado.textContent = "Sintetizando audio…";
+  const resultado = await api("/api/synth", {
+    metodo: "POST",
+    cuerpo: { texto: texto.value, lang: idioma.value, voz: voz.value },
+  });
+  if (!resultado.ok) {
+    mostrar(resultado, "synth: ");
+    reproduciendo = false;
+    return;
+  }
+  jobId = resultado.job;
+  consultarJob();
+}
+
+async function consultarJob() {
+  if (!jobId) return;
+  try {
+    const respuesta = await api(`/api/synth/${jobId}`);
+    if (respuesta.job !== jobId) return;
+    if (respuesta.chunks) trozos = respuesta.chunks;
+    actualizarProgreso();
+    if (respuesta.error && respuesta.error !== "cancelado") {
+      estado.textContent = "Error: " + respuesta.error;
+      reproduciendo = false;
+      return;
+    }
+    if (respuesta.listo) jobListo = true;
+    if (reproduciendo && !audio.getAttribute("src") && trozos.length > 0) {
+      cargarTrozo(0, 0);
+    }
+    if (esperandoSiguiente && reproduciendo && indiceTrozo + 1 < trozos.length) {
+      esperandoSiguiente = false;
+      cargarTrozo(indiceTrozo + 1, 0);
+    }
+    if (!jobListo) sondeo = setTimeout(consultarJob, 150);
+  } catch (error) {
+    estado.textContent = "sin conexión con speakd";
+    if (!jobListo) sondeo = setTimeout(consultarJob, 500);
+  }
+}
+
+async function reproducirTexto() {
+  if (!texto.value.trim()) {
+    estado.textContent = "Texto vacío.";
+    return;
+  }
+  const config = JSON.stringify([texto.value, idioma.value, voz.value]);
+  if (jobId && configActual === config) {
+    reproduciendo = true;
+    if (!trozos.length) {
+      estado.textContent = "Sintetizando audio…";
+      return;
+    }
+    if (!audio.getAttribute("src") || audio.ended) {
+      cargarTrozo(0, 0);
+      return;
+    }
+    try {
+      await audio.play();
+      estado.textContent = "Reproduciendo…";
+    } catch (error) {
+      estado.textContent = "No se pudo iniciar la reproducción.";
+    }
+    return;
+  }
+  reproduciendo = true;
+  try {
+    await iniciarSintesis();
+  } catch (error) {
+    reproduciendo = false;
+    estado.textContent = "sin conexión con speakd";
+  }
+}
+
+document.getElementById("portapapeles").addEventListener("click", async () => {
+  try {
+    texto.value = await navigator.clipboard.readText();
+  } catch (error) {
+    estado.textContent = "No se pudo leer el portapapeles (permiso denegado o contexto no seguro).";
+  }
+});
+
+// Popup desde el gesto del click: comparte la cookie de sesión del navegador.
+// Si el navegador permite cerrar esta pestaña, queda sólo la original + ventana.
+ventana.addEventListener("click", () => {
+  const popup = window.open("/", "speak-web", "popup=yes,width=520,height=680");
+  if (popup) {
+    window.close();
+  }
+});
+
+document.getElementById("reproducir").addEventListener("click", reproducirTexto);
+document.getElementById("pausar").addEventListener("click", () => {
+  reproduciendo = false;
+  audio.pause();
+  estado.textContent = "Pausado";
+});
+document.getElementById("reanudar").addEventListener("click", async () => {
+  if (!trozos.length) {
+    estado.textContent = "No hay audio para reanudar.";
+    return;
+  }
+  reproduciendo = true;
+  if (!audio.getAttribute("src") || audio.ended) {
+    cargarTrozo(0, 0);
+    return;
+  }
+  try {
+    await audio.play();
+    estado.textContent = "Reproduciendo…";
+  } catch (error) {
+    estado.textContent = "No hay audio para reanudar.";
+  }
+});
+document.getElementById("detener").addEventListener("click", async () => {
+  const idCancelar = jobId;
+  jobId = "";
+  configActual = "";
+  jobListo = false;
+  reproduciendo = false;
+  esperandoSiguiente = false;
+  if (sondeo !== null) {
+    clearTimeout(sondeo);
+    sondeo = null;
+  }
+  limpiarAudio();
+  await detenerJobRemoto(idCancelar);
+  estado.textContent = "Detenido";
+});
+
+for (const boton of document.querySelectorAll("[data-saltar]")) {
+  boton.addEventListener("click", () => saltar(Number(boton.dataset.saltar)));
+}
+
+progreso.addEventListener("input", () => {
+  const total = duracionTotal();
+  if (total <= 0) return;
+  irAPosicion((Number(progreso.value) / 100) * total);
+});
+
+audio.addEventListener("loadedmetadata", actualizarProgreso);
+audio.addEventListener("durationchange", actualizarProgreso);
+audio.addEventListener("timeupdate", actualizarProgreso);
+audio.addEventListener("ended", () => {
+  if (!reproduciendo) return;
+  if (indiceTrozo + 1 < trozos.length) {
+    cargarTrozo(indiceTrozo + 1, 0);
+  } else if (jobListo) {
+    reproduciendo = false;
+    estado.textContent = "Fin de la reproducción";
+    actualizarProgreso();
+  } else {
+    esperandoSiguiente = true;
+    estado.textContent = "Sintetizando el resto…";
+  }
+});
+
+idioma.addEventListener("change", llenarVoces);
+
+llenarVoces();
+</script>
+</body>
+</html>

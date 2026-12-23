@@ -15,6 +15,43 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- **Mini reproductor Web de `speak` (`speakd`)**: página independiente (ventana
+  o pestaña) para reproducir un texto con las voces locales y controlar pausa,
+  continuación y detención. El launcher elige un puerto libre
+  (`--port`+100, si no +200, si no el primero libre), lo publica en el host e
+  imprime la URL con un token de sesión; `speakd` (Python stdlib) sólo invoca
+  `speak` con argumentos fijos y entrega el texto por stdin. En modo web; la
+  integración TUI queda pendiente. `OPENCODE_NO_SPEAK_WEB=1` lo desactiva.
+- **Reproductor Web: acceso y ventana**: el link del reproductor se imprime
+  justo debajo del link de acceso de opencode, con el mismo formato, y la
+  página ofrece **Abrir en ventana** para usarlo como ventana pequeña
+  independiente en vez de una pestaña; tras abrir el popup intenta cerrar su
+  pestaña si el navegador lo permite.
+- **Reproductor TUI (V1)**: plugin oficial `src/plugins/speak-tui/` con parte
+  servidor/RPC (`status`/`voices`/`play`/`pause`/`resume`/`stop`, texto por
+  stdin) y panel `speak.player` en la TUI. Se abre con `ctrl+alt+s`, la paleta
+  o `/speak-player [texto]`; lista los últimos 5 mensajes del asistente
+  (↑/↓ + Enter), reproduce/pausa/detiene y muestra estado y tiempo transcurrido.
+  Sin progreso real ni saltos todavía (V2). `agents_update.sh` suma una etapa
+  `plugins` que despliega `src/plugins/**` en `~/.config/opencode/plugins/**`
+  (con `--no-plugins` para omitirla), para que instalaciones nuevas y
+  actualizaciones reciban el plugin sin copia manual.
+- **Reproductor Web: progreso, saltos y síntesis incremental**: `POST /api/synth`
+  inicia `tts-kitten-portable --no-play --out-dir` y devuelve un `job` en
+  enseguida; el navegador consulta `/api/synth/<job>` y reproduce cada
+  `chunk-NNN.wav` (`/api/audio/<job>/<n>`) en cuanto aparece, mientras la
+  duración total crece con los trozos nuevos. Muestra barra de progreso,
+  tiempo transcurrido/total y saltos **-10 s, -5 s, +5 s y +10 s**; el audio se
+  reproduce con el elemento `<audio>` del navegador.
+- **Acceso por cookie y enlace desde `/speak`**: el token inicial se canjea por
+  una cookie de sesión `HttpOnly` (nunca se registra en el log), la API acepta
+  cookie o header y la ventana emergente ya no lleva el token en la URL. La
+  skill `speak` v2 muestra el enlace visible
+  `[Abrir reproductor](http://127.0.0.1:<puerto>/)` antes de generar el texto y
+  de llamar a `speak play`, sin revelar el token.
+
 ## [5.2.0] — 2026-12-22 · Voz local con Kitten TTS y control de reproducción
 
 ### Added

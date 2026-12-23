@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MPL-2.0
 name: speak
 description: Convierte texto en voz local con Kitten TTS (offline, embebido) y reproduce el audio; permite pausar, reanudar y detener la reproducción. Usar al invocar /speak o /speack, al pedir escuchar o resumir una respuesta en audio, o al pedir pausar, reanudar o detener la voz.
-version: 1
+version: 2
 ---
 
 # Speak — texto a voz local y control
@@ -47,6 +47,20 @@ speak voices     # voces embebidas por idioma
 
 ## Flujo de `/speak <prompt>`
 
+0. **Ofrecé el reproductor Web (si está activo).** En el contenedor web
+   `SPEAK_WEB_PORT` tiene el puerto del mini reproductor; obtenelo con
+   `bash` usando sólo el puerto:
+   ```bash
+   printf '%s\n' "${SPEAK_WEB_PORT:-}"
+   ```
+   Nunca leas ni muestres `SPEAK_WEB_TOKEN`. Si el puerto no está vacío,
+   incluí como primera línea de tu respuesta este enlace Markdown, con el
+   puerto obtenido: `[Abrir reproductor](http://127.0.0.1:<puerto>/)`.
+   Hacelo antes del texto y de llamar a `speak play`, para que el usuario
+   pueda abrir el reproductor mientras se prepara la respuesta. El enlace usa
+   la cookie de sesión: funciona si el navegador ya abrió una vez la URL con
+   token que imprime el launcher; si está vacío (TUI u opencode sin
+   contenedor), omití el enlace.
 1. **Generá la respuesta para escuchar.** Respondé el pedido de
    `$ARGUMENTS` como texto breve, claro y conciso, pensado para ser leído en
    voz alta:
@@ -114,3 +128,6 @@ speak status   # "reproduciendo (pid …)" / "pausado (…)" / "sin reproducció
   PulseAudio/PipeWire del host (`PULSE_SERVER=unix:/run/opencode-pulse/native`).
   Si el host no tiene socket, el audio no suena y `speak status` mostrará el
   aviso; no es un error de la skill.
+- `SPEAK_WEB_TOKEN` es secreto: no lo pongas en la respuesta, en URLs, en
+  archivos ni en argumentos de comandos. Para el enlace usá sólo
+  `SPEAK_WEB_PORT`.

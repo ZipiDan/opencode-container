@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Daniel Zipitría (Calisto)
 # SPDX-License-Identifier: MPL-2.0
 
-# agents_update.sh — Sincroniza los agentes personalizados, los estilos CSS y los
-# comandos del repo hacia la configuración global de opencode, y puede instalar
-# las tools (scripts) en el entorno del usuario.
+# agents_update.sh — Sincroniza los agentes personalizados, los estilos CSS, los
+# comandos y los plugins del repo hacia la configuración global de opencode, y
+# puede instalar las tools (scripts) en el entorno del usuario.
 #
 # Se ejecuta SOLO desde el repo (debe encontrar src/agents/ junto a sí mismo).
 #
@@ -15,6 +15,7 @@
 #             (excluye tests/, __pycache__/ y *.pyc: no se despliegan)
 #   styles    src/tools/css-styles/** → ~/.config/opencode/css-styles/** (por defecto: SÍ)
 #   commands  src/commands/**       → ~/.config/opencode/commands/**   (por defecto: SÍ)
+#   plugins   src/plugins/**        → ~/.config/opencode/plugins/**    (por defecto: SÍ)
 #   tools     src/tools/* (solo la raíz, p. ej. md2pdf.py, tts-kitten-portable)
 #                                   → ~/.local/bin (u otro dir) — NO se instalan
 #                                     por defecto, solo con --install-tools.
@@ -60,12 +61,12 @@
 # relativa.
 #
 # Comparación: los agentes usan el campo 'version:' del frontmatter + checksum
-# sha256. Los estilos, tools y commands (sin frontmatter con version) se comparan
-# solo por checksum.
+# sha256. Los estilos, tools, commands y plugins (sin frontmatter con version)
+# se comparan solo por checksum.
 #
-# Solo gestiona los archivos que viven bajo src/agents/, src/skills/, src/tools/ y
-# src/commands/: nunca toca los agentes por defecto de OpenCode (build, plan,
-# etc.) ni ningún otro archivo de la config del usuario.
+# Solo gestiona los archivos que viven bajo src/agents/, src/skills/, src/tools/,
+# src/commands/ y src/plugins/: nunca toca los agentes por defecto de OpenCode
+# (build, plan, etc.) ni ningún otro archivo de la config del usuario.
 
 set -u
 
@@ -82,18 +83,21 @@ TOOLS_SRC="${SCRIPT_DIR}/tools"
 STYLES_SRC="${TOOLS_SRC}/css-styles"
 COMMANDS_SRC="${SCRIPT_DIR}/commands"
 SKILLS_SRC="${SCRIPT_DIR}/skills"
+PLUGINS_SRC="${SCRIPT_DIR}/plugins"
 # Raíz de config de opencode: respetar XDG_CONFIG_HOME si está definido (si no, ~/.config).
 CONFIG_ROOT="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
 DEST_DIR="${CONFIG_ROOT}/agents"
 SKILLS_DEST="$(dirname "${DEST_DIR}")/skills"
 STYLES_DEST="$(dirname "${DEST_DIR}")/css-styles"
 COMMANDS_DEST="$(dirname "${DEST_DIR}")/commands"
+PLUGINS_DEST="$(dirname "${DEST_DIR}")/plugins"
 
 CHECK_MODE=false
 FORCE_MODE=false
 SKIP_COMMANDS=false
 SKIP_STYLES=false
 SKIP_SKILLS=false
+SKIP_PLUGINS=false
 COMPLETIONS_RC=false
 INSTALL_TOOLS=false
 TOOLS_DEST=""
@@ -104,8 +108,8 @@ show_help() {
   cat <<EOF
 Usage: $0 [options]
 
-Sync the custom agents, CSS styles and commands from this repo to the global
-opencode configuration, and optionally install the tools into your user
+Sync the custom agents, CSS styles, commands and plugins from this repo to the
+global opencode configuration, and optionally install the tools into your user
 environment.
 
 Stages:
@@ -114,6 +118,7 @@ Stages:
                             → ${SKILLS_DEST}/...        (deployed by default)
   src/tools/css-styles/...  → ${STYLES_DEST}/...        (deployed by default)
   src/commands/...          → ${COMMANDS_DEST}/...      (deployed by default)
+  src/plugins/...           → ${PLUGINS_DEST}/...       (deployed by default)
   src/tools/* (root only)   → NOT installed by default.
                              Use --install-tools to install the tool scripts
                              (e.g. md2pdf.py) into ~/.local/bin. They are usually
@@ -135,17 +140,19 @@ locations). The skills stage skips tests/, __pycache__/ and *.pyc (test code
 and bytecode are not deployed).
 
 Comparison: agents use the frontmatter 'version:' field plus a sha256 checksum;
-skills, styles, tools and commands (no version field) are compared by checksum only.
-Only the files under src/agents/, src/skills/, src/tools/ and src/commands/ are
-managed here; default OpenCode agents (build, plan, etc.) are never touched.
+skills, styles, tools, commands and plugins (no version field) are compared by
+checksum only. Only the files under src/agents/, src/skills/, src/tools/,
+src/commands/ and src/plugins/ are managed here; default OpenCode agents
+(build, plan, etc.) are never touched.
 
 Options:
   --check                     Show what would change, without writing anything
                               (includes REMOVE for migrated nested owner files).
   --force                     Apply the changes without asking for confirmation.
   --no-commands               Skip the commands stage.
-  --no-styles                 Skip the styles stage (deploy agents+skills+commands only).
-  --no-skills                 Skip the skills stage (deploy agents+styles+commands only).
+  --no-styles                 Skip the styles stage (deploy agents+skills+commands+plugins only).
+  --no-skills                 Skip the skills stage (deploy agents+styles+commands+plugins only).
+  --no-plugins                Skip the plugins stage (deploy agents+skills+styles+commands only).
   --completions-rc            With --install-tools: also add the (idempotent)
                               zsh block to ~/.zshrc so the completion loads
                               without editing anything by hand.
@@ -163,15 +170,16 @@ Options:
                                nothing else. <dir> must be an existing
                                directory; pass a project dir to migrate it.
   --dest <dir>                Use <dir> as the destination agents folder (default: ${DEST_DIR}).
-                              styles/commands are derived from its parent directory.
+                              skills/styles/commands/plugins are derived from its parent directory.
   -h, --help                  Show this help and exit.
 
 Examples:
   $0 --check                  # preview only
-  $0                          # preview + confirmation, then apply (agents+skills+styles+commands)
+  $0                          # preview + confirmation, then apply (agents+skills+styles+commands+plugins)
   $0 --force                  # apply without confirmation
-  $0 --no-skills              # deploy agents+styles+commands only
-  $0 --no-styles              # deploy agents+skills+commands only
+  $0 --no-skills              # deploy agents+styles+commands+plugins only
+  $0 --no-styles              # deploy agents+skills+commands+plugins only
+  $0 --no-plugins             # deploy agents+skills+styles+commands only
   $0 --install-tools          # install tools into ~/.local/bin (nothing else)
   $0 --install-tools ~/bin    # install tools into ~/bin (nothing else)
   $0 --update-directory /path/to/project  # migrate project dirs into documents/ (nothing else)
@@ -186,6 +194,7 @@ while [[ $# -gt 0 ]]; do
     --no-commands) SKIP_COMMANDS=true; shift ;;
     --no-styles) SKIP_STYLES=true; shift ;;
     --no-skills) SKIP_SKILLS=true; shift ;;
+    --no-plugins) SKIP_PLUGINS=true; shift ;;
     --update-directory)
       UPDATE_DIRECTORY=true
       if [[ -z "${2:-}" || "${2:0:1}" == "-" ]]; then
@@ -217,6 +226,7 @@ while [[ $# -gt 0 ]]; do
       SKILLS_DEST="$(dirname "${DEST_DIR}")/skills"
       STYLES_DEST="$(dirname "${DEST_DIR}")/css-styles"
       COMMANDS_DEST="$(dirname "${DEST_DIR}")/commands"
+      PLUGINS_DEST="$(dirname "${DEST_DIR}")/plugins"
       shift 2
       ;;
     -h | --help) show_help; exit 0 ;;
@@ -598,6 +608,11 @@ if [[ "$SKIP_COMMANDS" == "true" ]]; then
 else
   echo "  Commands: $COMMANDS_SRC -> $COMMANDS_DEST"
 fi
+if [[ "$SKIP_PLUGINS" == "true" ]]; then
+  echo "  Plugins:  (skipped --no-plugins)"
+else
+  echo "  Plugins:  $PLUGINS_SRC -> $PLUGINS_DEST"
+fi
 echo "  Tools:    ${YELLOW}(no instaladas por defecto; usa --install-tools para instalarlas)${NC}"
 echo ""
 
@@ -792,6 +807,7 @@ if [[ "$SKIP_SKILLS" != "true" ]]; then
 fi
 [[ "$SKIP_STYLES" == "true" ]] || sync_plain "styles" "$STYLES_SRC" "$STYLES_DEST" 1
 [[ "$SKIP_COMMANDS" == "true" ]] || sync_plain "commands" "$COMMANDS_SRC" "$COMMANDS_DEST" 0
+[[ "$SKIP_PLUGINS" == "true" ]] || sync_plain "plugins" "$PLUGINS_SRC" "$PLUGINS_DEST" 1
 
 # Mueve una ruta vieja al backup y elimina su carpeta si queda vacía.
 backup_remove() {
@@ -840,7 +856,7 @@ if [[ "$changed" -eq 0 ]]; then
     echo "${RED}Nothing to apply, but ${#altered_note[@]} deployed file(s) are AHEAD of the repo (see above).${NC}"
     echo "The repo is behind the installed copies: a deploy would NOT overwrite them."
   else
-    echo "All custom agents, skills, styles and commands are up to date. Nothing to do."
+    echo "All custom agents, skills, styles, commands and plugins are up to date. Nothing to do."
   fi
   echo "(Tools are not installed by default; use --install-tools to install them.)"
   exit 0
@@ -868,8 +884,8 @@ echo "${YELLOW}These files will be REPLACED in your opencode configuration.${NC}
 echo "${YELLOW}WARNING: local changes to any of these files stop being active.${NC}"
 echo "${YELLOW}A copy of every replaced file is kept in ${BACKUP_DIR}.${NC}"
 echo ""
-echo "Only the files under src/agents/, src/tools/ (incl. css-styles/) and"
-echo "src/commands/ are managed by this script (skills via src/agents/*/skills/)."
+echo "Only the files under src/agents/, src/tools/ (incl. css-styles/),"
+echo "src/commands/ and src/plugins/ are managed by this script (skills via src/agents/*/skills/)."
 echo "The default OpenCode agents (build, plan) and any other user files are never touched."
 if [[ "$has_remove" == "true" ]]; then
   echo ""

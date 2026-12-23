@@ -211,6 +211,12 @@ RUN ln -sf /usr/local/bin/tts-kitten-portable /usr/local/bin/speak \
     && tts-kitten-portable --list-voices >/dev/null \
     && speak voices >/dev/null
 
+# Mini reproductor Web: speakd (HTTP mínimo en Python stdlib que maneja `speak`)
+# y su página estática. opencode.sh le elige el puerto y el token de sesión; el
+# entrypoint lo lanza sólo en modo web cuando SPEAK_WEB_PORT está definido.
+COPY --chmod=755 tools/speak-web/speakd.py /usr/local/bin/speakd
+COPY tools/speak-web/index.html /usr/local/share/speak-web/index.html
+
 # Copiar y preparar el entrypoint que decide entre modo web y TUI
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint.sh
 

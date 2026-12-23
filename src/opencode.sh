@@ -415,6 +415,10 @@ ${BLUE}Nota:${NC}
     se lee en el host; al contenedor llega ya resuelta como OPENCODE_MODE.
     --network-host rompe el aislamiento de red del contenedor (uso de red
     del host). Úsalo solo cuando necesites alcanzar servicios del host.
+    En modo web se publica además el mini reproductor Web (speakd) en un
+    puerto libre (PORT+100, si no PORT+200, si no el primero libre desde
+    PORT+1) y se imprime su URL con token de sesión. OPENCODE_NO_SPEAK_WEB=1
+    lo desactiva.
     --no-climb impide la resolución automática de .git hacia arriba.
     Proyectos sin .git ni config reciben un anchor opencode.jsonc en el
     project root para fijar el root dentro del contenedor (idempotente).
@@ -659,6 +663,47 @@ validate_extra_ports() {
   done
 }
 
+# ¿El puerto TCP está libre en el host? Válido y nadie escuchando.
+# Con `ss` (iproute2) se consulta la tabla de listeners; si no existe, se prueba
+# conectando a /dev/tcp (conexión exitosa = algo escucha = ocupado).
+is_port_free() {
+  local port="$1"
+  is_valid_port "$port" || return 1
+  if command -v ss >/dev/null 2>&1; then
+    ! ss -ltnH "sport = :${port}" 2>/dev/null | grep -q .
+  else
+    ! (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null
+  fi
+}
+
+# Elige el puerto del mini reproductor Web (speakd): PORT+100, si no PORT+200 y,
+# si no, el primer libre desde PORT+1. Se omiten PORT y los de --extra-ports.
+# Devuelve 1 si no hay ninguno libre (el reproductor se omite, no aborta).
+choose_speak_web_port() {
+  local -A reserved=()
+  local candidate port
+  reserved["$PORT"]=1
+  if [[ -n "$EXTRA_PORTS" ]]; then
+    IFS=',' read -ra extra_ports_arr <<<"$EXTRA_PORTS"
+    for port in "${extra_ports_arr[@]}"; do
+      reserved["$port"]=1
+    done
+  fi
+  for candidate in $((PORT + 100)) $((PORT + 200)); do
+    if [[ -z "${reserved[$candidate]:-}" ]] && is_port_free "$candidate"; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  for ((port = PORT + 1; port <= 65535; port++)); do
+    if [[ -z "${reserved[$port]:-}" ]] && is_port_free "$port"; then
+      echo "$port"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # ==========================
 # FUNCIONES DE GESTIÓN DE CONTENEDORES
 # ==========================
@@ -897,18 +942,23 @@ restart_opencode_container() {
   echo -e "${GREEN}[OK]${NC} Contenedor '${name}' recreado."
 
   # Mismo cierre que un arranque web: esperar la API e imprimir el link nuevo.
-  local pass web_status=0
+  local pass web_status=0 speak_port speak_token
   pass=$(container_password "$name")
+  read -r speak_port speak_token < <(container_speak_web_env "$name")
   [[ -n "$port" ]] || port=$(container_web_port "$name" 2>/dev/null || true)
   detect_http_tool
   if [[ -z "$HTTP_TOOL" ]]; then
     echo -e "${YELLOW}[AVISO]${NC} No encontré curl ni wget (con soporte de POST); no puedo verificar el arranque ni generar el link."
+    print_speak_web_link "$speak_port" "$speak_token"
   elif [[ -n "$port" && -n "$pass" ]]; then
     if wait_for_web_server "$name" "$port" "$pass"; then
-      print_startup_pair_link "$port" "$pass"
+      print_startup_pair_link "$port" "$pass" "$speak_port" "$speak_token"
     else
       web_status=$?
+      print_speak_web_link "$speak_port" "$speak_token"
     fi
+  else
+    print_speak_web_link "$speak_port" "$speak_token"
   fi
 
   echo -e "${BLUE}[INFO]${NC} Logs: podman logs -f ${name}"
@@ -1092,6 +1142,19 @@ container_password() {
   printf '%s\n' "$pass"
 }
 
+# Puerto y token del reproductor Web guardados en el contenedor: --restart no
+# los recalcula (reusa el argv original), así que se leen de su entorno.
+container_speak_web_env() {
+  local name="$1" line port="" token=""
+  while IFS= read -r line; do
+    case "$line" in
+      SPEAK_WEB_PORT=*) port="${line#SPEAK_WEB_PORT=}" ;;
+      SPEAK_WEB_TOKEN=*) token="${line#SPEAK_WEB_TOKEN=}" ;;
+    esac
+  done < <(podman inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/dev/null)
+  printf '%s %s\n' "$port" "$token"
+}
+
 # Genera un link de pairing por cada origen (localhost + LAN). Cada code es de
 # un solo uso, por eso se pide uno nuevo por URL.
 pair_opencode_container() {
@@ -1147,15 +1210,29 @@ wait_for_web_server() {
 }
 
 print_startup_pair_link() {
-  local port="$1" pass="$2" code
+  local port="$1" pass="$2" code speak_port="${3:-}" speak_token="${4:-}"
   if ! code=$(mint_pair_code "$port" "$pass"); then
     echo -e "${YELLOW}[AVISO]${NC} No pude generar el link de acceso automático." >&2
     return 1
   fi
   echo -e "${BLUE}[INFO]${NC} Link de acceso (un solo uso, vence en 5 min):"
   printf '         http://127.0.0.1:%s/auth/connect/%s\n' "$port" "$code"
+  if [[ -n "$speak_port" || -n "${SPEAK_WEB_PORT:-}" ]]; then
+    echo
+    print_speak_web_link "$speak_port" "$speak_token"
+  fi
   echo
   echo -e "${BLUE}[INFO]${NC} Para más orígenes: $0 --pair ${port}"
+}
+
+# URL del mini reproductor Web, con el mismo formato que el link de acceso.
+# Sin argumentos usa SPEAK_WEB_PORT/SPEAK_WEB_TOKEN del arranque; --restart le
+# pasa los valores guardados en el contenedor (no los recalcula).
+print_speak_web_link() {
+  local port="${1:-${SPEAK_WEB_PORT:-}}" token="${2:-${SPEAK_WEB_TOKEN:-}}"
+  [[ -n "$port" ]] || return 0
+  echo -e "${BLUE}[INFO]${NC} Reproductor Web (mismo token de sesión):"
+  printf '         http://127.0.0.1:%s/?token=%s\n' "$port" "$token"
 }
 
 # ==========================
@@ -1895,6 +1972,24 @@ else
   printf '%b[INFO]%b Password: %s (%s)\n' "$BLUE" "$NC" "$AUTH_PASSWORD" "$PASSWORD_SOURCE"
   # opencode v2 renombró el subcomando `web` a `serve` (mismos flags --port/--hostname).
   EXTRA_ARGS=(serve --port "${PORT}" --hostname 0.0.0.0)
+  # Mini reproductor Web (speakd): puerto propio en el host y token de sesión.
+  # Se publica host→contenedor con el mismo número (con --network-host ya es
+  # puerto del host y -p se omite). OPENCODE_NO_SPEAK_WEB=1 lo desactiva.
+  SPEAK_WEB_PORT=""
+  SPEAK_WEB_TOKEN=""
+  if [[ "${OPENCODE_NO_SPEAK_WEB:-0}" != "1" ]]; then
+    SPEAK_WEB_PORT=$(choose_speak_web_port) || SPEAK_WEB_PORT=""
+    if [[ -n "$SPEAK_WEB_PORT" ]]; then
+      SPEAK_WEB_TOKEN=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+      # La URL con token se imprime al final, debajo del link de acceso.
+      ENV_VARS+=(-e "SPEAK_WEB_PORT=${SPEAK_WEB_PORT}" -e "SPEAK_WEB_TOKEN=${SPEAK_WEB_TOKEN}")
+      if [[ "$NETWORK_HOST" != "true" ]]; then
+        PORT_ARGS+=(-p "${SPEAK_WEB_PORT}:${SPEAK_WEB_PORT}")
+      fi
+    else
+      echo -e "${YELLOW}[AVISO]${NC} No hay puerto libre para el reproductor Web; se sigue sin él."
+    fi
+  fi
 fi
 
 echo -e "${BLUE}[INFO]${NC} Lanzando opencode en el proyecto: ${PROJECT_PATH}"
@@ -1948,10 +2043,12 @@ detect_http_tool
 if [[ -z "$HTTP_TOOL" ]]; then
   echo -e "${YELLOW}[AVISO]${NC} No encontré curl ni wget (con soporte de POST); no puedo verificar el arranque ni generar el link."
   echo -e "${BLUE}[INFO]${NC} Abrí http://127.0.0.1:${PORT} y usá 'Use password' con el password impreso arriba."
+  print_speak_web_link
 elif wait_for_web_server "$RUN_NAME" "$PORT" "$AUTH_PASSWORD"; then
   print_startup_pair_link "$PORT" "$AUTH_PASSWORD"
 else
   WEB_STATUS=$?
+  print_speak_web_link
 fi
 
 echo -e "${BLUE}[INFO]${NC} Logs: podman logs -f ${RUN_NAME}"

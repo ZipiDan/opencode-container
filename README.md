@@ -203,6 +203,131 @@ Código: binario único `src/tools/tts-kitten-portable` (se instala también com
 `speak`; fuente y tests en `src/tools/tts-kitten-portable-src/`); skill
 `src/skills/speak/`; comandos `src/commands/speak.md` y `src/commands/speack.md`.
 
+### Voces y lenguajes soportados
+
+`tts-kitten-portable` sólo sintetiza **español** e **inglés**; para otros idiomas el
+texto se muestra pero no se reproduce. Voces embebidas:
+
+| Idioma | Voz | Descripción | Por defecto |
+|---|---|---|---|
+| `es` | `carmen` | femenina 2 | |
+| `es` | `diego` | masculina 2 | **sí** |
+| `en` | `iris` | femenina (guía susurrante de museo) | |
+| `en` | `edith` | femenina (abuela suave) | |
+| `en` | `max` | masculina (locutor deportivo enérgico) | |
+| `en` | `otis` | masculina (músico de blues grave) | **sí** |
+
+### Mini reproductor Web
+
+En modo web el launcher levanta también un mini reproductor (ventana o pestaña
+aparte; no modifica la interfaz de opencode) para escribir o pegar un texto,
+elegir idioma y voz, reproducirlo y pausar, reanudar o detener.
+
+**Arranque, puerto y sesión**
+
+- **Puerto**: se elige libre en el host: `--port`+100, si está ocupado +200 y si
+  no el primero libre desde `--port`+1 (se omiten `--port` y los de
+  `--extra-ports`). Se publica host→contenedor con el mismo número y el launcher
+  imprime la URL `http://127.0.0.1:<puerto>/?token=<token>` justo debajo del link
+  de acceso de opencode.
+- **Token → cookie**: el token de un solo uso se canjea por una cookie de sesión
+  `HttpOnly; SameSite=Strict` (derivada del token, nunca el token crudo). Después
+  la página, la API, los WAV y la ventana emergente comparten esa cookie. El
+  enlace `[Abrir reproductor](http://127.0.0.1:<puerto>/)` que muestra `/speak`
+  no lleva token. El puerto queda alcanzable desde la red local (como la web de
+  opencode), así que la cookie y el token inicial son secretos.
+- **`OPENCODE_NO_SPEAK_WEB=1`** omite el reproductor Web. En modo TUI no se
+  levanta (`speakd` no corre): ahí está el plugin TUI. Con `--network-host` no
+  se agrega `-p` porque el puerto ya es del host.
+- `speakd` (`src/tools/speak-web/speakd.py`) corre dentro del contenedor y
+  `entrypoint.sh` lo inicia en segundo plano cuando `SPEAK_WEB_PORT` está
+  definido. El launcher publica `-p N:N`, define `SPEAK_WEB_PORT` y
+  `SPEAK_WEB_TOKEN` y muestra la URL; `index.html` se sirve desde
+  `/usr/local/share/speak-web/index.html`.
+
+**Proceso de reproducción (streaming por trozos)**
+
+1. La página, al pulsar **Reproducir**, llama `POST /api/synth` con `texto`,
+   `lang` y `voz`; el servidor valida los datos (texto <= 65536 bytes UTF-8,
+   idioma y voz) y arranca en segundo plano
+   `tts-kitten-portable --no-play --lang … --voice … --out-dir <job>`, con el
+   texto por **stdin** y sin shell.
+2. El binario sintetiza y escribe `chunk-NNN.wav` a medida que termina cada
+   trozo. `speakd` lee su salida, calcula la duración de cada WAV y los expone
+   en `GET /api/synth/<job>` (`chunks`, `duracion_total`, `listo`, `error`).
+3. La página consulta ese estado periódicamente y reproduce cada trozo con el
+   elemento `<audio>` del navegador (`GET /api/audio/<job>/<n>`, con cookie y
+   `Range` para seek). El primer trozo suena en cuanto está disponible; la
+   duración total y la barra crecen con los trozos nuevos.
+4. Controles: **Reproducir**, **Pausar**, **Reanudar**, **Detener**, barra de
+   progreso arrastrable con tiempo actual/total y saltos **-10 s, -5 s, +5 s y
+   +10 s**. Los controles actúan sobre el audio del navegador; `/speak` sigue
+   usando el worker de `speak` en el host.
+5. El botón **Abrir en ventana** abre el reproductor con `window.open` en una
+   ventana chica e intenta cerrar la pestaña que la abrió (`window.close()`); el
+   navegador puede bloquear el cierre y entonces la pestaña queda abierta. Un
+   enlace Markdown no puede forzar una ventana de tamaño fijo.
+
+**Limpieza de WAV**
+
+- Los trabajos viven en un directorio temporal privado `0700` bajo
+  `$TMPDIR`/`/tmp` (`speak-web-audio-*`); cada trabajo tiene su carpeta con
+  `chunk-NNN.wav` y `combined.wav` (este último no lo usa el reproductor Web).
+- Se conservan los últimos **3 trabajos**; al iniciar el cuarto se borra
+  recursivamente la carpeta del más antiguo.
+- Iniciar una síntesis o pulsar **Detener** termina el proceso activo, pero la
+  carpeta se elimina cuando la desplaza un trabajo nuevo. No hay TTL ni
+  limpieza al arrancar `speakd`: restos de un proceso anterior en el mismo
+  contenedor quedan en `/tmp` hasta recrear el contenedor.
+
+### Reproductor TUI (V1)
+
+Plugin oficial `src/plugins/speak-tui/` (partes servidor/RPC + TUI con
+`@opencode/plugin`, `@opencode/plugin/tui` y `@opencode/plugin/rpc` de OpenCode
+v2; requiere OpenCode v2.6.7 o compatible). Se despliega a la config global
+`~/.config/opencode/plugins/speak-tui/` con `./src/agents_update.sh` (etapa
+`plugins`, por defecto; usar `--no-plugins` para omitirla).
+
+**Apertura**
+
+- Atajo global **`Ctrl+Alt+S`**.
+- Paleta de comandos: **“Speak: abrir reproductor”**.
+- Slash: `/speak-player [texto]`. Sin texto abre el panel; con texto abre el
+  panel y reproduce exactamente ese texto (no pasa por el modelo).
+
+Diferencia con `/speak`: `/speak` es la skill de OpenCode: el modelo genera o
+resume el pedido y después llama a `speak play`; sirve en TUI y Web.
+`/speak-player` pertenece al plugin TUI: reproduce literalmente el texto dado y
+**sólo existe en la TUI** (la Web usa su propio reproductor).
+
+**Panel `speak.player`**
+
+- Muestra estado (`reproduciendo` / `pausado` / `inactivo`), la salida cruda de
+  `speak status`, el tiempo transcurrido y los últimos 5 mensajes del asistente
+  con una vista previa.
+- El reloj se inicializa con la antigüedad del worker `speak` (PID vía
+  `/proc/<pid>/stat` en Linux), no con el momento de abrir el panel; al pausar
+  se congela y al reanudar descuenta la pausa. Si cambia el PID, reinicia.
+- El servidor ejecuta `speak` con `spawn`, sin shell, y pasa el texto por
+  **stdin** (`speak play --lang … --voice … --file -`); valida texto/idioma/voz
+  y busca el binario en `SPEAK_BIN`, `PATH` y `~/.local/bin/speak`.
+
+**Atajos del panel**
+
+| Tecla | Acción |
+|---|---|
+| `↑` / `↓` | Elegir mensaje del asistente en la lista |
+| `Enter` | Reproducir el mensaje seleccionado |
+| `Space` | Reproducir último mensaje (si inactivo) / pausar / reanudar |
+| `l` | Reproducir el último mensaje del asistente |
+| `s` | Detener la reproducción |
+| `r` | Refrescar estado y lista de mensajes |
+| `q` / `Esc` | Cerrar el panel |
+
+La V1 no tiene progreso real ni saltos/seek: el worker actual de `speak` no
+expone posición; eso queda para la V2 (ampliar `tts-kitten-portable` o un
+reproductor de WAV en el host).
+
 ## Informes listos para compartir
 
 Los agentes generan Markdown, y el proyecto incluye `md2pdf`, una herramienta que

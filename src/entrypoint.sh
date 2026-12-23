@@ -90,6 +90,13 @@ case "$MODE" in
     exec opencode
     ;;
   web)
+    # Mini reproductor Web: el launcher define SPEAK_WEB_PORT (y el token) sólo
+    # si encontró un puerto libre. Log en el state dir del proyecto; si falla,
+    # opencode sigue igual.
+    if [[ -n "${SPEAK_WEB_PORT:-}" ]]; then
+      mkdir -p "${XDG_STATE_HOME:-/tmp}"
+      speakd >>"${XDG_STATE_HOME:-/tmp}/speak-web.log" 2>&1 &
+    fi
     exec opencode "$@"
     ;;
   *)

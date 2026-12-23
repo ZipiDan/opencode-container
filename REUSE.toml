@@ -78,6 +78,12 @@ SPDX-License-Identifier = "MPL-2.0 AND BSD-3-Clause AND MIT-0"
 # espeak-rs-sys (MIT), crates MIT/Apache-2.0 y libloading (ISC). Detalle en
 # THIRD-PARTY.md; textos en LICENSES/.
 [[annotations]]
+path = ["src/plugins/speak-tui/package.json"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
 path = ["src/tools/tts-kitten-portable"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Daniel Zipitría (Calisto)"

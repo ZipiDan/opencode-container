@@ -65,6 +65,10 @@ tal como estaba.
 - **Seguridad opcional por kernel**: el agente `sysadmin` puede desplegar
   `landlock_rosh` para dejar un servidor remoto en solo lectura, incluso para
   root, cuando la tarea es diagnosticar y no tocar.
+- **`filetunnel`, un gestor de archivos con esteroides**: TUI de dos paneles para
+  copiar, mover, comprimir, buscar y usar disco, local o por SSH, con bóveda
+  cifrada y canal propio. Viaja en la imagen y se puede usar en cualquier
+  proyecto (ver [`filetunnel` más abajo](#filetunnel--gestor-de-archivos-con-esteroides)).
 - **Respuestas habladas con `/speak`**: convierte el pedido en un resumen breve
   para escuchar, lo muestra y lo reproduce con Kitten TTS local (sin red). Se
   controla desde la skill `speak`: pausar, reanudar y detener.
@@ -394,6 +398,58 @@ Límites y verificación: `src/tools/landlock/README.md` (tool) y
 `src/agents/sysadmin/skills/calisto-landlock/references/` (procedimiento del
 agente). El add-on se preserva en las actualizaciones de heinzel
 (`src/agents/sysadmin/ADDONS.md`).
+
+## `filetunnel` — gestor de archivos con esteroides
+
+🗂️ **filetunnel** — manejador de archivos y carpetas con esteroides, todo terreno, en
+Rust y portable, con una TUI hermosa (dos paneles, `By Calisto and BJ · v2.2.0`).
+
+**Lo típico, pero bien hecho:**
+
+- Copiar, mover, renombrar, crear archivos y carpetas, borrar (con confirmación) —
+  cola en segundo plano: podés seguir agregando mientras copia.
+- Comprime y descomprime en `.tar.zst` (el más zarpado), `.tar.gz` y `.zip`.
+- Conflictos de destino te pregunta antes de arrancar (sobrescribir / saltar /
+  renombrar / aplicar a todos).
+- Recursivo con permisos y mtime, symlinks recreados, copia a `.part` + rename,
+  reanudación (resume), sparse, `--verify` SHA-256 opcional.
+
+**Remoto por SSH:**
+
+- Conexión manual o usando tu `~/.ssh/config` (alias, `HostName`, `User`, `Port`,
+  `ProxyJump`, `Include`; `ssh -J` para saltos).
+- Comando `Ctrl-R`: armás la conexión desde la TUI (destino, usuario, puerto, ruta,
+  saltos, clave, root).
+- Vault cifrado con contraseña maestra (Argon2id + ChaCha20-Poly1305): guarda las
+  claves de cada servidor, el comando de root y la descripción; completa
+  usuario/clave y la usa automáticamente al conectar. Se edita desde la propia TUI
+  (`v`).
+- Recuerda cómo hacerte root: si el usuario del login no es root te ofrece
+  `sudo -n` / `sudo` / `sudo -u root` o comando propio (`sudo -i`, `-s`, `su`,
+  `doas` se rechazan con motivo), guarda lo que funcionó y lo repite.
+- Abre un canal propio cifrado (Noise) que comprime cada datagrama (zstd) para
+  exprimir la transferencia — el otro día un SQL servidor→máquina voló ~7x más
+  rápido que con `scp`. Dos canales por zona: control (SSH) y bulk (directo), con
+  reconexión automática y `F3` para forzar.
+- Las operaciones las ejecuta él mismo en el servidor (copiar/comprimir
+  remoto→remoto, listar, shell) y copia su propio binario al destino para ir lo más
+  rápido posible; si no puede, cae a `exec` por SSH sin que te enteres.
+- Shell local o remota con `Ctrl-S`, y PTY propia para la shell remota.
+
+**Extras:**
+
+- Buscador de archivos por patrón en la carpeta actual (`s`) y búsqueda profunda
+  recursiva (`S`) — olvidate de `find`.
+- Su propio `du` estilo `ncdu` (`d`): dónde está tu espacio en disco, con barra y
+  porcentaje.
+- Histórico de estados (`e`), maximizar panel/cola (`z`), compresión en cola, help
+  `h`/`F1`, salida `Q` que deja la carpeta para hacer `cd`.
+- Binario estático Linux x86_64 (musl), ~3 MB, también compila nativo en macOS;
+  licencia MPL-2.0.
+
+En el contenedor ya está en `/usr/local/bin/filetunnel`; en opencode tradicional se
+instala con `./src/agents_update.sh --install-tools`. Uso y detalle técnico:
+`src/tools/file_tunnel_src/README.md`.
 
 ## Problemas conocidos
 

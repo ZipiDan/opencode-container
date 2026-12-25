@@ -17,6 +17,15 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **Skill `mermaid2png` v3 — exportación SVG compatible con Inkscape**: `-f svg|both`
+  suma salida `.svg` (y combinada con PNG), `--keep-arrows` y corrige `--all`
+  (`nargs="*"`). `scripts/inline-svg.js` convierte el SVG de Mermaid en texto nativo
+  con estilos inline, fondo blanco y `xml:space="preserve"` en `text`/`tspan`, sin
+  `<style>`/`<foreignObject>`/`<marker>`. Seguridad: parsea con `DOMParser` inerte y
+  sanitiza antes de adjuntar (sin `<script>`, elementos activos, atributos `on*`,
+  `href/src` externos ni CSS con `@import`/`url()`), bloquea la red, verifica DOM/XML
+  antes de escribir de forma atómica y resuelve Puppeteer sin shell. 5 tests en
+  `src/skills/mermaid2png/scripts/tests/test_mermaid2png.py`.
 - **Mini reproductor Web de `speak` (`speakd`)**: página independiente (ventana
   o pestaña) para reproducir un texto con las voces locales y controlar pausa,
   continuación y detención. El launcher elige un puerto libre

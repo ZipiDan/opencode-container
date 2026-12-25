@@ -74,7 +74,7 @@ Skills sin agente portador, horneadas en la imagen y desplegadas a la config glo
 | Skill | Subcarpeta | Versión | Rol |
 |-------|------------|---------|------|
 | `frontend-slides` | `src/skills/frontend-slides/` | 1 | Crea presentaciones HTML autocontenidas (animadas) desde cero o convirtiendo PPT, con descubrimiento visual de estilo anti-"AI slop" y 34 bold templates; export a PDF local. Vendorizada de `zarazhangrui/frontend-slides` (MIT). Scripts: `deps.sh` (doctor/install aislado en `.deps/` en host), `export-pdf.sh` + `export-slides.mjs` (playwright+Chromium), `pptx-extract.sh` + `extract-pptx.py` (python-pptx). Comando `/frontend-slides`. Vercel excluido. Ver `PROVENANCE.md` y `upgrade-frontend-slides.md` |
-| `mermaid2png` | `src/skills/mermaid2png/` | 2 | Renderiza diagramas Mermaid (`.mmd`) a PNG localmente con `@mermaid-js/mermaid-cli` y Chrome headless, sin servicios de terceros (kroki/mermaid.ink excluidos). Antes vivía huérfana en la config global; ahora es fuente versionada en el repo |
+| `mermaid2png` | `src/skills/mermaid2png/` | 3 | Renderiza diagramas Mermaid (`.mmd`) a PNG y/o SVG localmente con `@mermaid-js/mermaid-cli` y Chrome headless, sin servicios de terceros (kroki/mermaid.ink excluidos); el SVG queda compatible con Inkscape (texto nativo, estilos inline, sin `<style>`/`<foreignObject>`/`<marker>`). Antes vivía huérfana en la config global; ahora es fuente versionada en el repo |
 
 ## Catálogo vs. carga de skills
 

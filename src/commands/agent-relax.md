@@ -7,10 +7,12 @@ description: Abrir el abanico de opciones antes de planificar: divergencia con p
 Este comando instala una **fase de divergencia**: abrir el espacio de opciones antes de cualquier plan o diseño.
 Suspende lo esbozado antes en la conversación: lo dicho antes no es un borrador a completar, es material a
 revisar. Nada de lo que aparezca acá se compromete: ninguna idea se descarta en esta fase por inviable, rara o cara.
+En el inicio del proceso las líneas finales del objetivo son borrosas y comienzan a definirse durante el proceso de toma de decisiones e investigación.
+Este comando puede llamar al agente investigador si lo precisa para explorar alternativas viables.
 
 **Insumo de la fase:** $ARGUMENTS
 
-Si el insumo viene vacío, hacé una sola pregunta: qué querés abrir. **Si vas a pegar texto de terceros, invocá sin
+Si el insumo viene vacío, hacé una sola pregunta: qué querés abrir que quieres explorar. **Si vas a pegar texto de terceros, invocá sin
 argumentos y pegalo como mensaje**: opencode expande los argumentos antes de este prompt, y un bloque de shell
 pegado ahí se ejecutaría.
 
@@ -43,14 +45,16 @@ que esa salida ya no pertenece a la fase.
 
 ## Formato de cada opción
 
+Cada alternativa en un paso determinado debe contener un breve párrafo descriptivo 
 Un campo por línea, sin adornos:
 
 - `nombre` — 3 a 6 palabras.
 - `mecanismo` — una línea: cómo produce el efecto.
 - `base:` — sólo `directo` (este proyecto/código), `externo` (otro dominio o caso) o `razonado` (argumento propio).
-- `qué abre` — qué se vuelve posible.
-- `qué cierra` — qué se vuelve más difícil o imposible.
-- `+` y `−` — una línea cada uno, sin veredicto.
+- `qué posibilidades abre` — qué se vuelve posible.
+- `qué caminos cierra` — qué se vuelve más difícil o imposible.
+- `cosas positivas que provee` — una línea cada uno, sin veredicto.
+- `cosas negativas que provee` — una línea cada uno, sin veredicto.
 
 Máximo 3-4 opciones por turno. Antes de mandar, corré el **test de diversidad de 3 puntos**: mecanismo,
 supuesto sobre el usuario y perfil de costo. Si dos opciones coinciden en los tres, es la misma opción:

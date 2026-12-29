@@ -78,6 +78,15 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `[Abrir reproductor](http://127.0.0.1:<puerto>/)` antes de generar el texto y
   de llamar a `speak play`, sin revelar el token.
 
+### Changed
+
+- **`/agent-relax` (actualización del comando)**: aclara que el objetivo se
+  define durante la investigación y que puede invocar al agente investigador;
+  pide un breve párrafo descriptivo por alternativa y renombra los campos
+  (`qué posibilidades abre`, `qué caminos cierra`, `cosas positivas/negativas
+  que provee`). Los comandos no llevan `version:` en frontmatter (`agents_update.sh`
+  los compara por sha256), así que no hay número que bumpear.
+
 ## [5.2.0] — 2026-12-22 · Voz local con Kitten TTS y control de reproducción
 
 ### Added

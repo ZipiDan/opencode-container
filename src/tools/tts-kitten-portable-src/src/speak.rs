@@ -32,6 +32,7 @@ struct PlayArgs {
     threads: usize,
     file: Option<String>,
     consume: bool,
+    start_ms: u64,
 }
 
 impl Default for PlayArgs {
@@ -43,6 +44,7 @@ impl Default for PlayArgs {
             threads: 4,
             file: None,
             consume: false,
+            start_ms: 0,
         }
     }
 }
@@ -173,6 +175,9 @@ fn spawn_worker(root: &Path, args: &PlayArgs, text: &str) -> Result<u32> {
     if let Some(voice) = &args.voice {
         command.arg("--voice").arg(voice);
     }
+    if args.start_ms > 0 {
+        command.arg("--start-ms").arg(args.start_ms.to_string());
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
@@ -242,6 +247,13 @@ pub fn cmd_play(args: &[String]) -> Result<()> {
     let _lock = control::lock(&root)?;
     stop_worker(&root, true)?;
     let pid = spawn_worker(&root, &parsed, &text)?;
+    let voice_name = parsed
+        .voice
+        .clone()
+        .unwrap_or_else(|| crate::default_voice(parsed.lang).to_string());
+    if let Err(err) = control::record_history(&root, &text, parsed.lang.code(), &voice_name, pid) {
+        eprintln!("aviso: no se pudo guardar el historial: {err}");
+    }
 
     if parsed.consume
         && let Some(path) = &parsed.file
@@ -331,6 +343,108 @@ pub fn cmd_status(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Estado JSON del worker activo y de las últimas 5 reproducciones.
+pub fn cmd_state(args: &[String]) -> Result<()> {
+    no_extra_args(args, "state")?;
+    if has_help(args) {
+        return Ok(());
+    }
+    let root = control::runtime_root()?;
+    let job = match control::send_command(&root, "state")? {
+        Some(line) => serde_json::from_str::<serde_json::Value>(&line)
+            .map_err(|err| format!("respuesta de estado inválida: {err}"))?,
+        None => serde_json::Value::Null,
+    };
+    let activo = job.is_object();
+    let pausado = job
+        .get("pausado")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let salida = serde_json::json!({
+        "ok": true,
+        "activo": activo,
+        "pausado": pausado,
+        "job": job,
+        "historial": control::read_history(&root),
+    });
+    println!("{}", serde_json::to_string(&salida)?);
+    Ok(())
+}
+
+/// Reposiciona la reproducción activa: reinicia el worker con el mismo texto
+/// y descarta la síntesis anterior a `segundos` (seek sin buffer ilimitado).
+pub fn cmd_seek(args: &[String]) -> Result<()> {
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() != 1 {
+        return Err("seek requiere <segundos>".into());
+    }
+    let segundos: f64 = args[0]
+        .parse()
+        .map_err(|_| format!("valor inválido para seek: {}", args[0]))?;
+    if !segundos.is_finite() || segundos < 0.0 {
+        return Err("seek requiere un número mayor o igual a 0".into());
+    }
+
+    let root = control::runtime_root()?;
+    let _lock = control::lock(&root)?;
+    let Some(line) = control::send_command(&root, "state")? else {
+        return Err("no hay reproducción activa".into());
+    };
+    let job: serde_json::Value = serde_json::from_str(&line)?;
+    let texto = job
+        .get("texto")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("el estado activo no tiene texto")?
+        .to_owned();
+    let lang = job
+        .get("lang")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("es");
+    let lang = Lang::parse(lang)?;
+    let voice = job
+        .get("voice")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let speed = job
+        .get("speed")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    let threads = job
+        .get("threads")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(4) as usize;
+    let total_ms = job
+        .get("total_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut target_ms = (segundos * 1000.0).round() as u64;
+    if total_ms > 0 {
+        target_ms = target_ms.min(total_ms.saturating_sub(1));
+    }
+
+    let parsed = PlayArgs {
+        lang,
+        voice,
+        speed,
+        threads,
+        file: None,
+        consume: false,
+        start_ms: target_ms,
+    };
+    stop_worker(&root, false)?;
+    let pid = spawn_worker(&root, &parsed, &texto)?;
+    println!(
+        "reproduciendo desde {:.2} s (pid {pid}, idioma={}, voz={})",
+        target_ms as f64 / 1000.0,
+        lang.code(),
+        parsed.voice.as_deref().unwrap_or("por defecto")
+    );
+    Ok(())
+}
+
 fn parse_worker_args(args: &[String]) -> Result<Options> {
     let mut options = Options::default();
     let mut iter = args.iter();
@@ -350,6 +464,12 @@ fn parse_worker_args(args: &[String]) -> Result<Options> {
                     .parse::<usize>()
                     .map_err(|_| format!("valor inválido para --threads: {value}"))?;
             }
+            "--start-ms" => {
+                let value = next_value(&mut iter, arg)?;
+                options.start_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("valor inválido para --start-ms: {value}"))?;
+            }
             other => return Err(format!("opción de worker desconocida: {other}").into()),
         }
     }
@@ -365,18 +485,22 @@ fn parse_worker_args(args: &[String]) -> Result<Options> {
 /// Worker interno: atiende el socket de control y sintetiza lo que llega por stdin.
 pub fn run_worker(args: &[String]) -> Result<()> {
     let mut options = parse_worker_args(args)?;
-    let voice_label = options
+    let voice_name = options
         .voice
         .clone()
-        .unwrap_or_else(|| "por defecto".to_owned());
+        .unwrap_or_else(|| crate::default_voice(options.lang).to_string());
     let root = control::runtime_root()?;
     let gate = Arc::new(PlaybackGate::new());
-    let info = control::JobInfo {
-        pid: std::process::id(),
-        lang: options.lang.code().to_owned(),
-        voice: voice_label,
-    };
-    let _server = control::start_server(&root, info, Arc::clone(&gate), || std::process::exit(0))?;
+    let job = Arc::new(control::JobState::new(
+        std::process::id(),
+        options.lang.code(),
+        &voice_name,
+        options.speed,
+        options.threads,
+    ));
+    let _server = control::start_server(&root, Arc::clone(&job), Arc::clone(&gate), || {
+        std::process::exit(0)
+    })?;
 
     let mut text = String::new();
     io::stdin()
@@ -386,5 +510,5 @@ pub fn run_worker(args: &[String]) -> Result<()> {
         return Err("no hay texto para reproducir".into());
     }
     options.text = Some(text);
-    crate::run_synthesis(options, gate)
+    crate::run_synthesis(options, gate, Some(job), Some(root))
 }

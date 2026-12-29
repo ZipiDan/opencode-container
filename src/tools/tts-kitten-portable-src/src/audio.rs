@@ -21,7 +21,7 @@ mod backend;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("audio no soportado en esta plataforma (soportadas: Linux y macOS)");
 
-use crate::control::PlaybackGate;
+use crate::control::{JobState, PlaybackGate};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -50,29 +50,51 @@ pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     Ok(())
 }
 
+/// Lee un WAV PCM 16 bits mono (formato de la caché de trozos).
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    if spec.channels != 1
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        return Err("wav de caché con formato inesperado".into());
+    }
+    let mut samples = Vec::with_capacity(reader.len() as usize);
+    for sample in reader.samples::<i16>() {
+        samples.push(sample? as f32 / i16::MAX as f32);
+    }
+    Ok(samples)
+}
+
 pub fn silence_ms(ms: u32, sample_rate: u32) -> Vec<f32> {
     let samples = (sample_rate as u64 * ms as u64 / 1000) as usize;
     vec![0.0; samples]
 }
 
+struct Packet {
+    index: usize,
+    samples: Vec<f32>,
+}
+
 pub struct Player {
-    sender: Option<SyncSender<Vec<f32>>>,
+    sender: Option<SyncSender<Packet>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Player {
-    pub fn start(sample_rate: u32, gate: Arc<PlaybackGate>) -> Self {
-        let (sender, receiver) = sync_channel::<Vec<f32>>(QUEUE_CHUNKS);
-        let handle = thread::spawn(move || playback_worker(receiver, sample_rate, gate));
+    pub fn start(sample_rate: u32, gate: Arc<PlaybackGate>, job: Option<Arc<JobState>>) -> Self {
+        let (sender, receiver) = sync_channel::<Packet>(QUEUE_CHUNKS);
+        let handle = thread::spawn(move || playback_worker(receiver, sample_rate, gate, job));
         Self {
             sender: Some(sender),
             handle: Some(handle),
         }
     }
 
-    pub fn enqueue(&self, samples: Vec<f32>) {
+    pub fn enqueue(&self, index: usize, samples: Vec<f32>) {
         if let Some(sender) = &self.sender {
-            let _ = sender.send(samples);
+            let _ = sender.send(Packet { index, samples });
         }
     }
 
@@ -92,19 +114,35 @@ impl Drop for Player {
 
 fn write_gated(
     stream: &mut backend::Stream,
-    samples: &[f32],
+    packet: &Packet,
     sample_rate: u32,
     gate: &PlaybackGate,
+    job: Option<&Arc<JobState>>,
 ) -> Result<()> {
+    if let Some(job) = job {
+        job.chunk_playing(packet.index);
+    }
     let slice = ((sample_rate as u64 * WRITE_SLICE_MS as u64 / 1000) as usize).max(1);
-    for part in samples.chunks(slice) {
+    for part in packet.samples.chunks(slice) {
         gate.wait_while_paused();
         stream.write(part)?;
+        if let Some(job) = job {
+            let ms = (part.len() as u64 * 1000) / sample_rate.max(1) as u64;
+            job.advance_progress(ms);
+        }
+    }
+    if let Some(job) = job {
+        job.chunk_finished(packet.index);
     }
     Ok(())
 }
 
-fn playback_worker(receiver: Receiver<Vec<f32>>, sample_rate: u32, gate: Arc<PlaybackGate>) {
+fn playback_worker(
+    receiver: Receiver<Packet>,
+    sample_rate: u32,
+    gate: Arc<PlaybackGate>,
+    job: Option<Arc<JobState>>,
+) {
     let mut stream = match backend::Stream::open(sample_rate) {
         Ok(stream) => stream,
         Err(err) => {
@@ -115,36 +153,38 @@ fn playback_worker(receiver: Receiver<Vec<f32>>, sample_rate: u32, gate: Arc<Pla
     };
 
     let prebuffer_samples = (sample_rate as f32 * PREBUFFER_SECONDS).round() as usize;
-    let mut pending: Vec<f32> = Vec::new();
-    let mut pending_chunks = 0usize;
+    let mut pending: Vec<Packet> = Vec::new();
+    let mut pending_samples = 0usize;
     let mut started = false;
+    let job_ref = job.as_ref();
 
-    while let Ok(samples) = receiver.recv() {
+    while let Ok(packet) = receiver.recv() {
         if started {
-            if let Err(err) = write_gated(&mut stream, &samples, sample_rate, &gate) {
+            if let Err(err) = write_gated(&mut stream, &packet, sample_rate, &gate, job_ref) {
                 eprintln!("aviso: reproducción interrumpida: {err}");
                 return;
             }
             continue;
         }
-        pending.extend_from_slice(&samples);
-        pending_chunks += 1;
-        if pending_chunks >= PREBUFFER_CHUNKS || pending.len() >= prebuffer_samples {
-            if let Err(err) = write_gated(&mut stream, &pending, sample_rate, &gate) {
-                eprintln!("aviso: reproducción interrumpida: {err}");
-                return;
+        pending_samples += packet.samples.len();
+        pending.push(packet);
+        if pending.len() >= PREBUFFER_CHUNKS || pending_samples >= prebuffer_samples {
+            for packet in pending.drain(..) {
+                if let Err(err) = write_gated(&mut stream, &packet, sample_rate, &gate, job_ref) {
+                    eprintln!("aviso: reproducción interrumpida: {err}");
+                    return;
+                }
             }
-            pending.clear();
-            pending_chunks = 0;
+            pending_samples = 0;
             started = true;
         }
     }
 
-    if !pending.is_empty()
-        && let Err(err) = write_gated(&mut stream, &pending, sample_rate, &gate)
-    {
-        eprintln!("aviso: reproducción interrumpida: {err}");
-        return;
+    for packet in pending {
+        if let Err(err) = write_gated(&mut stream, &packet, sample_rate, &gate, job_ref) {
+            eprintln!("aviso: reproducción interrumpida: {err}");
+            return;
+        }
     }
     if let Err(err) = stream.drain() {
         eprintln!("aviso: reproducción interrumpida: {err}");

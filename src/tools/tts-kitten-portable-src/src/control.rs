@@ -20,7 +20,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -192,10 +194,257 @@ impl Default for PlaybackGate {
     }
 }
 
-pub struct JobInfo {
-    pub pid: u32,
-    pub lang: String,
-    pub voice: String,
+const HISTORY_FILE: &str = "history.json";
+pub const HISTORY_MAX: usize = 5;
+
+struct ChunkState {
+    index: usize,
+    texto: String,
+    chars: usize,
+    estado: &'static str,
+    audio_ms: u64,
+    pausa_ms: u32,
+}
+
+struct JobInner {
+    pid: u32,
+    lang: String,
+    voice: String,
+    speed: f32,
+    threads: usize,
+    texto: String,
+    chunks: Vec<ChunkState>,
+    sintetizando: Option<usize>,
+    chunk_actual: Option<usize>,
+    progreso_ms: u64,
+    total_ms: u64,
+    terminado: bool,
+    error: String,
+}
+
+/// Estado compartido del worker: lo lee el socket de control y lo actualizan
+/// la síntesis y el hilo de audio. Se serializa como JSON para `state`.
+pub struct JobState {
+    inner: Mutex<JobInner>,
+}
+
+impl JobState {
+    pub fn new(pid: u32, lang: &str, voice: &str, speed: f32, threads: usize) -> Self {
+        Self {
+            inner: Mutex::new(JobInner {
+                pid,
+                lang: lang.to_owned(),
+                voice: voice.to_owned(),
+                speed,
+                threads,
+                texto: String::new(),
+                chunks: Vec::new(),
+                sintetizando: None,
+                chunk_actual: None,
+                progreso_ms: 0,
+                total_ms: 0,
+                terminado: false,
+                error: String::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, JobInner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn set_chunks(&self, texto: &str, chunks: &[(String, usize, u32)]) {
+        let mut inner = self.lock();
+        inner.texto = texto.to_owned();
+        inner.chunks = chunks
+            .iter()
+            .enumerate()
+            .map(|(index, (chunk_texto, chars, pausa_ms))| ChunkState {
+                index,
+                texto: chunk_texto.clone(),
+                chars: *chars,
+                estado: "pendiente",
+                audio_ms: 0,
+                pausa_ms: *pausa_ms,
+            })
+            .collect();
+    }
+
+    pub fn chunk_synthesizing(&self, index: usize) {
+        let mut inner = self.lock();
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.estado = "sintetizando";
+        }
+        inner.sintetizando = Some(index + 1);
+    }
+
+    pub fn chunk_omitted(&self, index: usize) {
+        let mut inner = self.lock();
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.estado = "omitido";
+        }
+        inner.sintetizando = None;
+    }
+
+    pub fn chunk_synthesized(&self, index: usize, audio_ms: u64) {
+        let mut inner = self.lock();
+        let mut pausa_ms = 0;
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.audio_ms = audio_ms;
+            chunk.estado = "en_cola";
+            pausa_ms = chunk.pausa_ms;
+        }
+        inner.total_ms = inner.total_ms.saturating_add(audio_ms + pausa_ms as u64);
+        inner.sintetizando = None;
+    }
+
+    pub fn chunk_skipped(&self, index: usize) {
+        let mut inner = self.lock();
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.estado = "terminado";
+        }
+    }
+
+    pub fn chunk_playing(&self, index: usize) {
+        let mut inner = self.lock();
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.estado = "sonando";
+        }
+        inner.chunk_actual = Some(index + 1);
+    }
+
+    pub fn chunk_finished(&self, index: usize) {
+        let mut inner = self.lock();
+        if let Some(chunk) = inner.chunks.get_mut(index) {
+            chunk.estado = "terminado";
+        }
+    }
+
+    pub fn set_progress(&self, ms: u64) {
+        self.lock().progreso_ms = ms;
+    }
+
+    pub fn advance_progress(&self, ms: u64) {
+        let mut inner = self.lock();
+        inner.progreso_ms = inner.progreso_ms.saturating_add(ms);
+    }
+
+    pub fn finish(&self) {
+        let mut inner = self.lock();
+        inner.terminado = true;
+        inner.sintetizando = None;
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.lock().pid
+    }
+
+    pub fn status_line(&self, paused: bool) -> String {
+        let inner = self.lock();
+        let state = if paused { "pausado" } else { "reproduciendo" };
+        format!(
+            "{state} (pid {}, idioma={}, voz={})",
+            inner.pid, inner.lang, inner.voice
+        )
+    }
+
+    pub fn snapshot(&self, paused: bool) -> Value {
+        let inner = self.lock();
+        let chunks: Vec<Value> = inner
+            .chunks
+            .iter()
+            .map(|chunk| {
+                json!({
+                    "indice": chunk.index + 1,
+                    "texto": chunk.texto,
+                    "chars": chunk.chars,
+                    "estado": chunk.estado,
+                    "audio_ms": chunk.audio_ms,
+                    "pausa_ms": chunk.pausa_ms,
+                })
+            })
+            .collect();
+        json!({
+            "pid": inner.pid,
+            "lang": inner.lang,
+            "voice": inner.voice,
+            "speed": inner.speed,
+            "threads": inner.threads,
+            "texto": inner.texto,
+            "pausado": paused,
+            "chunks": chunks,
+            "sintetizando": inner.sintetizando,
+            "chunk_actual": inner.chunk_actual,
+            "progreso_ms": inner.progreso_ms,
+            "total_ms": inner.total_ms,
+            "terminado": inner.terminado,
+            "error": inner.error,
+        })
+    }
+}
+
+fn history_path(root: &Path) -> PathBuf {
+    root.join(HISTORY_FILE)
+}
+
+/// Lee las últimas reproducciones (la más reciente primero).
+pub fn read_history(root: &Path) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(history_path(root)) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(items)) => items
+            .into_iter()
+            .filter(Value::is_object)
+            .take(HISTORY_MAX)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Guarda una reproducción en el historial (últimas 5, sin duplicados seguidos
+/// de mismo texto/idioma/voz). Escribe con archivo temporal y rename atómico.
+pub fn record_history(root: &Path, texto: &str, lang: &str, voice: &str, pid: u32) -> Result<()> {
+    let mut items = read_history(root);
+    items.retain(|item| {
+        let mismo = item.get("texto").and_then(Value::as_str) == Some(texto)
+            && item.get("lang").and_then(Value::as_str) == Some(lang)
+            && item.get("voice").and_then(Value::as_str) == Some(voice);
+        !mismo
+    });
+    let fecha_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    items.insert(
+        0,
+        json!({
+            "texto": texto,
+            "lang": lang,
+            "voice": voice,
+            "pid": pid,
+            "fecha_ms": fecha_ms,
+        }),
+    );
+    items.truncate(HISTORY_MAX);
+
+    let body = serde_json::to_vec(&items)?;
+    let path = history_path(root);
+    let tmp = root.join(format!("{HISTORY_FILE}.tmp"));
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&body)?;
+        let _ = file.sync_all();
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, &path)?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 /// Servidor de control del worker. Al destruirse borra el socket.
@@ -211,7 +460,7 @@ impl Drop for ControlServer {
 
 pub fn start_server(
     root: &Path,
-    info: JobInfo,
+    job: Arc<JobState>,
     gate: Arc<PlaybackGate>,
     on_stop: impl FnOnce() + Send + 'static,
 ) -> Result<ControlServer> {
@@ -228,13 +477,13 @@ pub fn start_server(
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     thread::Builder::new()
         .name("speak-control".to_owned())
-        .spawn(move || serve(listener, info, gate, path, on_stop))?;
+        .spawn(move || serve(listener, job, gate, path, on_stop))?;
     Ok(server)
 }
 
 fn serve(
     listener: UnixListener,
-    info: JobInfo,
+    job: Arc<JobState>,
     gate: Arc<PlaybackGate>,
     socket_path: PathBuf,
     on_stop: impl FnOnce() + Send + 'static,
@@ -254,17 +503,11 @@ fn serve(
         }
         let mut is_stop = false;
         let reply = match command.trim() {
-            "status" => {
-                let state = if gate.is_paused() {
-                    "pausado"
-                } else {
-                    "reproduciendo"
-                };
-                format!(
-                    "{state} (pid {}, idioma={}, voz={})",
-                    info.pid, info.lang, info.voice
-                )
-            }
+            "status" => job.status_line(gate.is_paused()),
+            "state" => match serde_json::to_string(&job.snapshot(gate.is_paused())) {
+                Ok(line) => line,
+                Err(err) => format!("{{\"error\":\"no se pudo serializar el estado: {err}\"}}"),
+            },
             "pause" => {
                 if gate.pause() {
                     "pausado".to_owned()
@@ -281,7 +524,7 @@ fn serve(
             }
             "stop" => {
                 is_stop = true;
-                format!("detenido {}", info.pid)
+                format!("detenido {}", job.pid())
             }
             _ => "error: comando desconocido".to_owned(),
         };
@@ -361,17 +604,9 @@ mod tests {
     fn serve_for_test(root: &Path, gate: Arc<PlaybackGate>) -> (ControlServer, Arc<AtomicBool>) {
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
-        let server = start_server(
-            root,
-            JobInfo {
-                pid: 4321,
-                lang: "es".into(),
-                voice: "por defecto".into(),
-            },
-            gate,
-            move || flag.store(true, Ordering::SeqCst),
-        )
-        .unwrap();
+        let job = Arc::new(JobState::new(4321, "es", "por defecto", 1.0, 4));
+        let server =
+            start_server(root, job, gate, move || flag.store(true, Ordering::SeqCst)).unwrap();
         (server, stopped)
     }
 
@@ -469,6 +704,76 @@ mod tests {
                 "aviso: sin audio".to_owned(),
                 "aviso: otro aviso".to_owned()
             ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_snapshot_tracks_chunks_and_progress() {
+        let job = JobState::new(99, "es", "diego", 1.0, 4);
+        job.set_chunks(
+            "Hola mundo.",
+            &[("Hola ".to_owned(), 5, 60), ("mundo.".to_owned(), 6, 0)],
+        );
+        let vacio = job.snapshot(false);
+        assert_eq!(vacio["chunks"][0]["estado"], "pendiente");
+        assert_eq!(vacio["total_ms"], 0);
+
+        job.chunk_synthesizing(0);
+        job.chunk_synthesized(0, 1200);
+        job.chunk_playing(0);
+        job.set_progress(250);
+        job.advance_progress(100);
+        job.chunk_finished(0);
+        job.chunk_omitted(1);
+        let estado = job.snapshot(true);
+        assert_eq!(estado["pausado"], true);
+        assert_eq!(estado["chunks"][0]["estado"], "terminado");
+        assert_eq!(estado["chunks"][0]["audio_ms"], 1200);
+        assert_eq!(estado["chunks"][0]["pausa_ms"], 60);
+        assert_eq!(estado["chunks"][1]["estado"], "omitido");
+        assert_eq!(estado["chunk_actual"], 1);
+        assert_eq!(estado["progreso_ms"], 350);
+        assert_eq!(estado["total_ms"], 1260);
+        assert_eq!(estado["sintetizando"], Value::Null);
+
+        assert_eq!(
+            job.status_line(false),
+            "reproduciendo (pid 99, idioma=es, voz=diego)"
+        );
+        assert_eq!(
+            job.status_line(true),
+            "pausado (pid 99, idioma=es, voz=diego)"
+        );
+    }
+
+    #[test]
+    fn history_keeps_last_five_without_recent_duplicates() {
+        let root = temp_root("history");
+        for index in 0..7 {
+            let texto = format!("texto {index}");
+            record_history(&root, &texto, "es", "diego", index + 1).unwrap();
+        }
+        let items = read_history(&root);
+        assert_eq!(items.len(), HISTORY_MAX);
+        assert_eq!(items[0]["texto"], "texto 6");
+        assert_eq!(items[4]["texto"], "texto 2");
+        assert_eq!(items[0]["voice"], "diego");
+        assert!(items[0]["fecha_ms"].as_u64().is_some());
+
+        // Repetir el último no duplica: lo mantiene al frente.
+        record_history(&root, "texto 6", "es", "diego", 99).unwrap();
+        let items = read_history(&root);
+        assert_eq!(items.len(), HISTORY_MAX);
+        assert_eq!(items[0]["texto"], "texto 6");
+        assert_eq!(items[0]["pid"], 99);
+        assert_eq!(items[1]["texto"], "texto 5");
+        assert_eq!(
+            fs::symlink_metadata(root.join(HISTORY_FILE))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o600
         );
         let _ = fs::remove_dir_all(&root);
     }

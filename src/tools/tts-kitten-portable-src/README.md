@@ -68,12 +68,30 @@ speak pause
 speak resume
 speak stop
 speak status
+speak state      # JSON: job activo + historial de las últimas 5 reproducciones
+speak seek 3.5   # reposiciona la reproducción activa (segundos)
 speak voices
 ```
 
 - `play` acepta `--lang`, `--voice`, `--speed`, `--threads`, `--file` (`-` =
   stdin) y `--consume`. Un `play` nuevo detiene el worker anterior e informa
-  su PID (`detenida reproducción anterior (pid …)`).
+  su PID (`detenida reproducción anterior (pid …)`). Cada `play` guarda la
+  reproducción en `history.json` dentro del directorio de runtime privado
+  (`0600`, últimas 5, sin duplicados de texto/idioma/voz).
+- `state` combina el JSON del worker (texto, trozos con estado
+  `pendiente`/`sintetizando`/`en_cola`/`sonando`/`terminado`/`omitido`,
+  `audio_ms`, `pausa_ms`, `chunk_actual`, `progreso_ms`, `total_ms`, `pausado`,
+  `terminado`) con el historial; sin worker activo devuelve `activo:false`,
+  `job:null` y el historial.
+- `seek <segundos>` reinicia el worker con el mismo texto y `--start-ms`, pero
+  **reutiliza los trozos ya sintetizados**: la caché vive en
+  `<runtime>/cache/<clave>/` (`0700`, `meta.json` + `chunk-NNN.wav` `0600`,
+  clave por texto/idioma/voz/speed/max_chars, últimas 5 entradas). Los trozos
+  presentes se leen de disco (no se vuelve a cargar el modelo si todos están
+  en caché); los que faltan, por ejemplo al saltar hacia adelante más allá del
+  audio ya generado, se sintetizan en ese momento y se guardan. La síntesis
+  recorre los trozos previos sin encolarlos y recorta el que cruza la posición
+  pedida, así no acumula audio ilimitado en RAM.
 - La pausa es cooperativa: el hilo de síntesis la consulta antes de cada
   trozo y el de audio escribe en rodajas de 100 ms, así que el audio ya
   encolado (buffer Pulse ~250 ms; cola CoreAudio ~100–300 ms) puede seguir
@@ -203,10 +221,12 @@ cargo build --release
 
 ## Verificación
 
-- `cargo test`: **31 tests** (22 de texto/G2P/motor + 5 de control por socket,
-  lock, directorio privado y avisos + 4 de integración de CLI: inactivo/voces,
-  validaciones, ciclo de vida con `--consume` y reemplazo de worker). `clippy
-  --all-targets -- -D warnings` y `fmt --check` limpios.
+- `cargo test`: **37 tests** (22 de texto/G2P/motor + 9 de control/caché:
+  socket, lock, directorio privado, avisos, estado/historial y reutilización de
+  trozos por texto/parámetros + 6 de integración de CLI: inactivo/voces,
+  validaciones, ciclo de vida con `--consume`, reemplazo de worker, `state` con
+  job/historial y `seek`). `clippy --all-targets -- -D warnings` y `fmt --
+  check` limpios.
 - El módulo CoreAudio se chequeó con `rustc --emit=metadata` para
   `x86_64-apple-darwin` y `aarch64-apple-darwin`; falta prueba con salida de
   audio macOS real.

@@ -9,7 +9,6 @@ import stat
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.request
@@ -45,6 +44,15 @@ elif comando == "status":
         print("reproduciendo (pid 1234)")
     else:
         print("sin reproducción activa")
+elif comando == "state":
+    ruta = os.path.join(log_dir, "estado.json")
+    if os.path.exists(ruta):
+        with open(ruta, encoding="utf-8") as entrada:
+            print(entrada.read())
+    else:
+        print(json.dumps({"ok": True, "activo": False, "pausado": False, "job": None, "historial": []}))
+elif comando == "seek":
+    print("reproduciendo desde " + sys.argv[2] + " s (pid 1234, idioma=es, voz=diego)")
 elif comando == "voices":
     print("es (por defecto: diego):\\n  - carmen\\n  - diego")
 elif comando in ("pause", "resume", "stop"):
@@ -52,38 +60,6 @@ elif comando in ("pause", "resume", "stop"):
 else:
     print("comando desconocido: " + comando, file=sys.stderr)
     sys.exit(2)
-"""
-
-# `tts-kitten-portable` falso: escribe dos trozos WAV y anuncia cada uno.
-TTS_FALSO = """\
-#!/usr/bin/python3
-import json
-import os
-import sys
-import wave
-
-log_dir = os.environ["FAKE_SPEAK_DIR"]
-with open(os.path.join(log_dir, "tts-argv.jsonl"), "a", encoding="utf-8") as log:
-    log.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
-
-sys.stdin.buffer.read()
-args = sys.argv[1:]
-out_dir = args[args.index("--out-dir") + 1]
-os.makedirs(out_dir, exist_ok=True)
-print("tts-kitten-portable: idioma=es voz=diego trozos=2 max_chars=200 speed=1 hilos=4 reproducir=no", flush=True)
-for indice, frames in ((1, 2400), (2, 4800)):
-    ruta = os.path.join(out_dir, f"chunk-{indice:03d}.wav")
-    with wave.open(ruta, "wb") as salida:
-        salida.setnchannels(1)
-        salida.setsampwidth(2)
-        salida.setframerate(24000)
-        salida.writeframes(b"\\x00\\x00" * frames)
-    print(
-        f"trozo {indice:03d}: 10 chars, 12 fonemas, {frames / 24000:.2f}s audio, "
-        "1 ms synth, RTF 0.01, pausa 50 ms",
-        flush=True,
-    )
-print("wavs en " + os.path.join(out_dir, "combined.wav"), flush=True)
 """
 
 
@@ -115,13 +91,9 @@ class SpeakdTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.fake_dir = Path(cls.tmp.name)
-        for nombre, contenido in (
-            ("speak", SPEAK_FALSO),
-            ("tts-kitten-portable", TTS_FALSO),
-        ):
-            binario = cls.fake_dir / nombre
-            binario.write_text(contenido, encoding="utf-8")
-            binario.chmod(binario.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        binario = cls.fake_dir / "speak"
+        binario.write_text(SPEAK_FALSO, encoding="utf-8")
+        binario.chmod(binario.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         cls.env_patch = mock.patch.dict(
             os.environ,
@@ -175,17 +147,8 @@ class SpeakdTest(unittest.TestCase):
     def cookie_sesion(self):
         return self.canjear_token().headers["Set-Cookie"].split(";", 1)[0]
 
-    def esperar_job(self, job_id, limite=100):
-        for _ in range(limite):
-            codigo, estado = self.pedir(f"/api/synth/{job_id}")
-            self.assertEqual(codigo, 200)
-            if estado["listo"]:
-                return estado
-            time.sleep(0.05)
-        self.fail("la síntesis no terminó a tiempo")
-
     def limpiar_registro(self):
-        for nombre in ("argv.jsonl", "stdin.bin", "activo", "tts-argv.jsonl"):
+        for nombre in ("argv.jsonl", "stdin.bin", "activo", "estado.json"):
             (self.fake_dir / nombre).unlink(missing_ok=True)
 
     def ultimo_argv(self):
@@ -210,6 +173,10 @@ class SpeakdTest(unittest.TestCase):
         self.assertTrue(datos["ok"])
         self.assertFalse(datos["activo"])
         self.assertIn("sin reproducción activa", datos["salida"])
+
+    def test_state_requiere_autenticacion(self):
+        codigo, _ = self.pedir("/api/state", token=None)
+        self.assertEqual(codigo, 401)
 
     def test_token_canjea_por_cookie_httponly(self):
         respuesta = self.canjear_token()
@@ -246,6 +213,7 @@ class SpeakdTest(unittest.TestCase):
                 respuesta.headers["X-Content-Type-Options"], "nosniff"
             )
             self.assertEqual(respuesta.headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(respuesta.headers["Cache-Control"], "no-store")
             self.assertIn(
                 "default-src 'self'", respuesta.headers["Content-Security-Policy"]
             )
@@ -286,15 +254,18 @@ class SpeakdTest(unittest.TestCase):
         self.assertIn('window.open("/"', html)
         self.assertIn("window.close()", html)
         self.assertIn("popup=yes", html)
-        # Progreso y saltos de ±10/5 segundos.
+        # Progreso, saltos de ±10/5 segundos y seek sobre el worker real.
         self.assertIn('id="progreso"', html)
         self.assertIn('data-saltar="-10"', html)
         self.assertIn('data-saltar="-5"', html)
         self.assertIn('data-saltar="5"', html)
         self.assertIn('data-saltar="10"', html)
-        # Reproduce por trozos a medida que llegan.
-        self.assertIn("/api/synth/", html)
-        self.assertIn("duracionTotal", html)
+        self.assertIn("/api/state", html)
+        self.assertIn("/api/seek", html)
+        self.assertIn("/api/play", html)
+        self.assertIn("historial", html)
+        self.assertIn("chunks", html)
+        self.assertNotIn("/api/synth", html)
 
     # --- estado y voces ----------------------------------------------------
 
@@ -306,6 +277,54 @@ class SpeakdTest(unittest.TestCase):
             (self.fake_dir / "activo").unlink()
         self.assertEqual(codigo, 200)
         self.assertTrue(datos["activo"])
+
+    def test_state_sin_reproduccion(self):
+        self.limpiar_registro()
+        codigo, datos = self.pedir("/api/state")
+        self.assertEqual(codigo, 200)
+        self.assertTrue(datos["ok"])
+        self.assertFalse(datos["activo"])
+        self.assertIsNone(datos["job"])
+        self.assertEqual(datos["historial"], [])
+        self.assertEqual(self.ultimo_argv(), ["state"])
+
+    def test_state_devuelve_worker_e_historial(self):
+        self.limpiar_registro()
+        estado = {
+            "ok": True,
+            "activo": True,
+            "pausado": False,
+            "job": {
+                "pid": 1234,
+                "lang": "es",
+                "voice": "diego",
+                "texto": "Hola mundo",
+                "chunks": [
+                    {"indice": 1, "texto": "Hola mundo", "chars": 10, "estado": "sonando", "audio_ms": 1000, "pausa_ms": 0}
+                ],
+                "chunk_actual": 1,
+                "sintetizando": None,
+                "progreso_ms": 250,
+                "total_ms": 1000,
+                "terminado": False,
+                "error": "",
+            },
+            "historial": [
+                {"texto": "Hola mundo", "lang": "es", "voice": "diego", "pid": 1234, "fecha_ms": 1766000000000}
+            ],
+        }
+        (self.fake_dir / "estado.json").write_text(json.dumps(estado), encoding="utf-8")
+        codigo, datos = self.pedir("/api/state")
+        self.assertEqual(codigo, 200)
+        self.assertEqual(datos, estado)
+        self.assertEqual(self.ultimo_argv(), ["state"])
+
+    def test_state_salida_invalida_es_502(self):
+        self.limpiar_registro()
+        (self.fake_dir / "estado.json").write_text("no es json", encoding="utf-8")
+        codigo, datos = self.pedir("/api/state")
+        self.assertEqual(codigo, 502)
+        self.assertFalse(datos["ok"])
 
     def test_voices(self):
         codigo, datos = self.pedir("/api/voices")
@@ -380,65 +399,32 @@ class SpeakdTest(unittest.TestCase):
         self.assertEqual(codigo, 400)
         self.assertEqual(datos, {"error": "cuerpo JSON inválido"})
 
-    # --- synth + audio -----------------------------------------------------
+    # --- seek --------------------------------------------------------------
 
-    def test_synth_genera_trozos_y_audio_con_range(self):
+    def test_seek_valido_formatea_segundos(self):
         self.limpiar_registro()
-        texto = "hola síntesis"
-        codigo, datos = self.pedir(
-            "/api/synth",
-            metodo="POST",
-            cuerpo={"texto": texto, "lang": "es", "voz": "diego"},
-        )
+        codigo, datos = self.pedir("/api/seek", metodo="POST", cuerpo={"segundos": 12.5})
         self.assertEqual(codigo, 200)
         self.assertTrue(datos["ok"])
-        job_id = datos["job"]
-        estado = self.esperar_job(job_id)
-        self.assertTrue(estado["ok"])
-        self.assertEqual(len(estado["chunks"]), 2)
-        self.assertAlmostEqual(estado["duracion_total"], 0.3, places=2)
-        self.assertEqual(estado["chunks"][0]["url"], f"/api/audio/{job_id}/1")
-        args = json.loads(
-            (self.fake_dir / "tts-argv.jsonl").read_text(encoding="utf-8").splitlines()[-1]
-        )
-        self.assertIn("--no-play", args)
-        self.assertNotIn(texto, " ".join(args))
+        self.assertIn("12.500", datos["salida"])
+        self.assertEqual(self.ultimo_argv(), ["seek", "12.500"])
 
-        audio_url = estado["chunks"][0]["url"]
-        codigo, _ = self.pedir(audio_url, token=None)
-        self.assertEqual(codigo, 401)
+    def test_seek_rechaza_valores_invalidos(self):
+        for cuerpo in (
+            {"segundos": -1},
+            {"segundos": "5"},
+            {"segundos": True},
+            {"segundos": None},
+            {},
+        ):
+            codigo, datos = self.pedir("/api/seek", metodo="POST", cuerpo=cuerpo)
+            self.assertEqual(codigo, 400, cuerpo)
+            self.assertIn("error", datos)
 
-        cookie = self.cookie_sesion()
-        pedido = urllib.request.Request(self.base + audio_url)
-        pedido.add_header("Cookie", cookie)
-        with urllib.request.urlopen(pedido, timeout=10) as respuesta:
-            self.assertEqual(respuesta.status, 200)
-            self.assertEqual(respuesta.headers["Content-Type"], "audio/wav")
-            self.assertEqual(respuesta.headers["Accept-Ranges"], "bytes")
-            cuerpo = respuesta.read()
-        self.assertTrue(cuerpo.startswith(b"RIFF"))
-
-        pedido = urllib.request.Request(self.base + audio_url)
-        pedido.add_header("Cookie", cookie)
-        pedido.add_header("Range", "bytes=0-3")
-        with urllib.request.urlopen(pedido, timeout=10) as respuesta:
-            self.assertEqual(respuesta.status, 206)
-            self.assertEqual(respuesta.headers["Content-Range"], f"bytes 0-3/{len(cuerpo)}")
-            self.assertEqual(respuesta.read(), b"RIFF")
-
-    def test_cancelar_job(self):
-        codigo, datos = self.pedir(
-            "/api/synth",
-            metodo="POST",
-            cuerpo={"texto": "hola", "lang": "es", "voz": "diego"},
-        )
-        self.assertEqual(codigo, 200)
-        job_id = datos["job"]
-        codigo, respuesta = self.pedir(f"/api/synth/{job_id}/cancel", metodo="POST")
-        self.assertEqual(codigo, 200)
-        self.assertTrue(respuesta["ok"])
-        codigo, _ = self.pedir("/api/synth/00000000000000000000000000000000")
-        self.assertEqual(codigo, 404)
+    def test_seek_json_invalido(self):
+        codigo, datos = self.pedir("/api/seek", metodo="POST", cuerpo=b"{no es json")
+        self.assertEqual(codigo, 400)
+        self.assertEqual(datos, {"error": "cuerpo JSON inválido"})
 
     # --- control -----------------------------------------------------------
 
@@ -454,6 +440,12 @@ class SpeakdTest(unittest.TestCase):
             self.assertIn(esperado, datos["salida"])
 
     # --- errores de ruta y método ------------------------------------------
+
+    def test_synth_eliminado(self):
+        codigo, _ = self.pedir("/api/synth", metodo="POST", cuerpo={"texto": "hola"})
+        self.assertEqual(codigo, 404)
+        codigo, _ = self.pedir("/api/audio/abc/1")
+        self.assertEqual(codigo, 404)
 
     def test_metodo_no_permitido(self):
         codigo, datos = self.pedir("/api/play", metodo="GET")

@@ -176,6 +176,99 @@ fn play_file_consume_and_controls() {
 }
 
 #[test]
+fn state_json_has_active_job_and_history() {
+    let root = temp_root("state");
+    let first = root.join("primero.txt");
+    fs::write(&first, "Hola prueba de estado.\n").unwrap();
+
+    let play = run(
+        &root,
+        &["play", "--lang", "es", "--file", first.to_str().unwrap()],
+        None,
+    );
+    assert!(play.status.success(), "play falló: {}", stderr(&play));
+    let state = run(&root, &["state"], None);
+    assert!(state.status.success(), "state falló: {}", stderr(&state));
+    let datos: serde_json::Value = serde_json::from_str(&stdout(&state)).unwrap();
+    assert_eq!(datos["ok"], true);
+    assert_eq!(datos["activo"], true);
+    assert_eq!(datos["historial"][0]["texto"], "Hola prueba de estado.\n");
+    assert_eq!(datos["historial"][0]["lang"], "es");
+    assert_eq!(datos["historial"][0]["voice"], "diego");
+    assert_eq!(datos["job"]["lang"], "es");
+    assert_eq!(datos["job"]["voice"], "diego");
+    assert!(
+        datos["job"]["texto"]
+            .as_str()
+            .unwrap()
+            .contains("Hola prueba")
+    );
+    assert!(datos["job"]["chunks"].is_array());
+
+    let second = run(&root, &["play", "--lang", "en"], Some("Second text.\n"));
+    if !second.status.success() {
+        stop_best_effort(&root);
+        let _ = fs::remove_dir_all(&root);
+        panic!("segundo play falló: {}", stderr(&second));
+    }
+    let state = run(&root, &["state"], None);
+    let datos: serde_json::Value = serde_json::from_str(&stdout(&state)).unwrap();
+    assert_eq!(datos["historial"].as_array().unwrap().len(), 2);
+    assert_eq!(datos["historial"][0]["texto"], "Second text.\n");
+    assert_eq!(datos["historial"][0]["voice"], "otis");
+    assert_eq!(datos["historial"][1]["texto"], "Hola prueba de estado.\n");
+
+    let stop = run(&root, &["stop"], None);
+    assert!(stop.status.success());
+    let state = run(&root, &["state"], None);
+    let datos: serde_json::Value = serde_json::from_str(&stdout(&state)).unwrap();
+    assert_eq!(datos["activo"], false);
+    assert!(datos["job"].is_null());
+    assert_eq!(datos["historial"].as_array().unwrap().len(), 2);
+
+    thread::sleep(Duration::from_millis(50));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn seek_validates_and_requires_active_worker() {
+    let root = temp_root("seek");
+
+    let none = run(&root, &["seek", "1"], None);
+    assert!(!none.status.success());
+    assert!(stderr(&none).contains("no hay reproducción activa"));
+
+    let bad = run(&root, &["seek", "no-es-numero"], None);
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("seek"));
+
+    let negative = run(&root, &["seek", "-1"], None);
+    assert!(!negative.status.success());
+
+    let missing = run(&root, &["seek"], None);
+    assert!(!missing.status.success());
+
+    let play = run(
+        &root,
+        &["play", "--lang", "es"],
+        Some("Texto para reposicionar.\n"),
+    );
+    assert!(play.status.success(), "play falló: {}", stderr(&play));
+    let seek = run(&root, &["seek", "0.1"], None);
+    assert!(seek.status.success(), "seek falló: {}", stderr(&seek));
+    assert!(stdout(&seek).contains("reproduciendo desde 0.10 s"));
+
+    let state = run(&root, &["state"], None);
+    let datos: serde_json::Value = serde_json::from_str(&stdout(&state)).unwrap();
+    assert_eq!(datos["activo"], true);
+    assert_eq!(datos["historial"][0]["texto"], "Texto para reposicionar.\n");
+
+    stop_best_effort(&root);
+    thread::sleep(Duration::from_millis(50));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn new_play_stops_previous_worker() {
     let root = temp_root("replace");
     let first = run(&root, &["play", "--lang", "es"], Some("Primer texto.\n"));

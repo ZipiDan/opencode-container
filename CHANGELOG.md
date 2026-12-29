@@ -15,6 +15,8 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [5.3.0] — 2026-12-29 · Skill `image-to-svg`, `mermaid2png` v3, `speak` Web/TUI y `--privileged`
+
 ### Added
 
 - **`opencode.sh --privileged`**: flag opcional (apagado por defecto, aplica en web
@@ -64,13 +66,20 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
   `plugins` que despliega `src/plugins/**` en `~/.config/opencode/plugins/**`
   (con `--no-plugins` para omitirla), para que instalaciones nuevas y
   actualizaciones reciban el plugin sin copia manual.
-- **Reproductor Web: progreso, saltos y síntesis incremental**: `POST /api/synth`
-  inicia `tts-kitten-portable --no-play --out-dir` y devuelve un `job` en
-  enseguida; el navegador consulta `/api/synth/<job>` y reproduce cada
-  `chunk-NNN.wav` (`/api/audio/<job>/<n>`) en cuanto aparece, mientras la
-  duración total crece con los trozos nuevos. Muestra barra de progreso,
-  tiempo transcurrido/total y saltos **-10 s, -5 s, +5 s y +10 s**; el audio se
-  reproduce con el elemento `<audio>` del navegador.
+- **Reproductor Web: mismo worker que `/speak`, trozos en vivo, historial y
+  cola**: la página controla la reproducción real de `speak` (no un audio
+  paralelo del navegador). `speak state`/`GET /api/state` informa el job activo
+  con texto, trozos (`pendiente`/`sintetizando`/`en_cola`/`sonando`/
+  `terminado`/`omitido`), progreso y total, más las últimas 5 reproducciones
+  (`history.json` `0600`); `POST /api/play` reproduce texto, `POST /api/seek`
+  (`speak seek --start-ms`) reposiciona, y pausa/reanudar/detener actúan sobre
+  el mismo worker. La UI muestra el texto y el trozo sonando, barra con tiempo y
+  saltos **-10/-5/+5/+10 s**, cola interactiva local (Encolar, quitar,
+  reproducir ya, encadenado automático) e historial con Reproducir/Encolar/Usar.
+  Se elimina la síntesis paralela `/api/synth` y el `<audio>` del navegador.
+  El seek **reutiliza los trozos ya generados** desde una caché en disco por
+  texto/idioma/voz/speed/max_chars (hasta 5 entradas privadas); sólo regenera
+  lo que falta cuando se salta hacia adelante más allá de lo sintetizado.
 - **Acceso por cookie y enlace desde `/speak`**: el token inicial se canjea por
   una cookie de sesión `HttpOnly` (nunca se registra en el log), la API acepta
   cookie o header y la ventana emergente ya no lleva el token en la URL. La

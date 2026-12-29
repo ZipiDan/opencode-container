@@ -33,6 +33,10 @@ ln -s "opencode.sh" ~/.local/bin/opencode.sh  # O una carpeta que este en tu Pat
 [github.com/ZipiDan/opencode-container](https://github.com/ZipiDan/opencode-container)
 (mismo código, historia reescrita por separado: los SHA no coinciden).
 
+*Nota*: en el espejo público el binario `src/tools/tts-kitten-portable` (~116 MiB)
+viaja por **Git LFS**: instalá `git-lfs` (`git lfs install`) antes de clonar, o
+corré `git lfs pull` dentro del clon para materializarlo.
+
 *Nota*: si la imagen no está creada, la primera ejecución la genera sola
 (aunque yo tengo la mala costumbre de generarla a mano).
 

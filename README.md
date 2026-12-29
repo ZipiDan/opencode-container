@@ -208,6 +208,8 @@ dependencias extra:
 Código: binario único `src/tools/tts-kitten-portable` (se instala también como
 `speak`; fuente y tests en `src/tools/tts-kitten-portable-src/`); skill
 `src/skills/speak/`; comandos `src/commands/speak.md` y `src/commands/speack.md`.
+En el espejo público el binario viaja por Git LFS (`git lfs pull` si no estaba
+instalado al clonar).
 
 ### Voces y lenguajes soportados
 
@@ -587,6 +589,10 @@ git clone <url-del-repo>
 cd opencode-container
 chmod +x opencode.sh
 ```
+
+> En el espejo público el binario `src/tools/tts-kitten-portable` (~116 MiB)
+> viaja por **Git LFS**: tené `git-lfs` instalado (`git lfs install`) antes de
+> clonar o ejecutá `git lfs pull` dentro del clon para materializarlo.
 
 ### Acceso cómodo desde cualquier carpeta
 

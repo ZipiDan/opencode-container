@@ -99,8 +99,12 @@ RUN mkdir -p /tmp/ruff-install \
     && /usr/local/bin/ruff --version \
     && rm -rf /tmp/ruff-install
 
-# Dependencias horneadas (offline) de las skills globales frontend-slides y mermaid2png,
-# más una del agente `sysadmin`:
+# Dependencias horneadas (offline) de las skills globales frontend-slides, mermaid2png e
+# image-to-svg, más una del agente `sysadmin`:
+#  - potrace + python3-numpy + python3-skimage + python3-sklearn (image-to-svg):
+#    vectorización a SVG, métricas de fidelidad y modo color (KMeans + KNN con
+#    scikit-learn). scikit-image solo se usa para SSIM; si falta el script
+#    muestra SSIM n/a y sigue con PSNR/MAE/IoU.
 #  - python-pptx (conversión PPT). NO está en Debian trixie → pip del sistema.
 #  - python3-pil (Pillow) para la skill del agente `sysadmin` calisto-proxmox-console-fallback:
 #    convierte el PPM del screendump de Proxmox a PNG con /usr/bin/python3, porque el venv
@@ -127,7 +131,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update \
     && apt-get install -y --no-install-recommends \
          chromium fonts-liberation \
-         python3-pil \
+         python3-pil python3-numpy python3-skimage python3-sklearn potrace \
          fonts-noto-color-emoji fonts-wqy-zenhei fonts-ipafont-gothic \
     && pip install --break-system-packages python-pptx \
     && PUPPETEER_SKIP_DOWNLOAD=1 npm install -g playwright @mermaid-js/mermaid-cli --no-audit --no-fund \

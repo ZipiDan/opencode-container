@@ -125,7 +125,7 @@ check_podman() {
 
 show_help() {
   cat <<EOF
-${BLUE}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--extra-ports <n>,<n>...] [--tui] [--web] [--no-climb] [--rebuild] [--update] [--network-host] [--password <pwd>] [--auto|--no-auto] [--no-credentials-seed]
+${BLUE}Uso:${NC} $0 <ruta_del_proyecto> [-config <ruta>] [--port <puerto>] [--extra-ports <n>,<n>...] [--tui] [--web] [--no-climb] [--rebuild] [--update] [--network-host] [--privileged] [--password <pwd>] [--auto|--no-auto] [--no-credentials-seed]
        $0 --rebuild
        $0 --update
        $0 --renew
@@ -219,6 +219,9 @@ ${BLUE}Parámetros:${NC}
                                  en 127.0.0.1). Se pierde el aislamiento de
                                  red. En modo web el puerto se publica
                                  automáticamente (se omite -p).
+    --privileged                 Da todas las capabilities dentro del contenedor;
+                                 permite correr podman anidado dentro del sandbox;
+                                 usar solo si se necesita.
 
     --no-climb, --no-search-git  Desactiva la resolución del project root.
                                  Si pasás una subcarpeta de un proyecto,
@@ -307,7 +310,7 @@ ${BLUE}Combinaciones de parámetros:${NC}
                         | --credentials-export <proyecto>
                         | --sync-credentials <patrón>   (auth.json canónico)
       • Mundo EJECUCIÓN:  <proyecto> + [-config] [--port] [--extra-ports <n>,<n>...]
-                          [--tui|--web] [--network-host]
+                          [--tui|--web] [--network-host] [--privileged]
                           [--password <pwd>] [--auto|--no-auto]
                           [--no-credentials-seed]
 
@@ -345,6 +348,7 @@ ${BLUE}Combinaciones de parámetros:${NC}
         ├── --tui              arranca terminal interactiva (nombre: opencode-tuiN)
         │   ├── -config <ruta>
         │   ├── --network-host
+        │   ├── --privileged   capabilities completas en el contenedor
         │   └── --extra-ports <n>,<n>,...   publica puertos extra host→contenedor
         └── web (default)      arranca servidor web (nombre: opencode-<puerto>)
             ├── --web          fuerza modo web (default; gana a OPENCODE_GUI)
@@ -352,6 +356,7 @@ ${BLUE}Combinaciones de parámetros:${NC}
             ├── --password <pwd>   activa auth básica web (usuario: opencode)
             ├── -config <ruta>
             ├── --network-host
+            ├── --privileged   capabilities completas en el contenedor
             └── --extra-ports <n>,<n>,...   publica puertos extra host→contenedor
 
     Reglas clave:
@@ -391,6 +396,7 @@ ${BLUE}Ejemplos:${NC}
     $0 ./proyecto --extra-ports 3000,8080
     $0 ./proyecto --tui --extra-ports 3000   # puertos extra también en TUI
     $0 ./proyecto --network-host
+    $0 ./proyecto --privileged --extra-ports 8181
     $0 ./proyecto --password "secreto"
     $0 --update
     $0 --renew
@@ -415,6 +421,9 @@ ${BLUE}Nota:${NC}
     se lee en el host; al contenedor llega ya resuelta como OPENCODE_MODE.
     --network-host rompe el aislamiento de red del contenedor (uso de red
     del host). Úsalo solo cuando necesites alcanzar servicios del host.
+    --privileged da todas las capabilities dentro del user namespace del
+    contenedor (no root en el host); permite correr podman anidado. Úsalo
+    solo cuando se necesite.
     En modo web se publica además el mini reproductor Web (speakd) en un
     puerto libre (PORT+100, si no PORT+200, si no el primero libre desde
     PORT+1) y se imprime su URL con token de sesión. OPENCODE_NO_SPEAK_WEB=1
@@ -1414,6 +1423,9 @@ UPDATE=false
 RENEW=false
 PROJECT_DATA_DIR=""
 NETWORK_HOST=false
+# --privileged: da todas las capabilities dentro del user namespace del
+# contenedor (no root en el host). Necesario para correr Podman anidado.
+PRIVILEGED=false
 NO_CLIMB=false
 PS_MODE=false
 KILL_MODE=false
@@ -1494,6 +1506,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --network-host | --network_host)
     NETWORK_HOST=true
+    shift
+    ;;
+  --privileged)
+    PRIVILEGED=true
     shift
     ;;
   --no-climb | --no-search-git)
@@ -1652,7 +1668,7 @@ if [[ "$PS_MODE" == "true" || "$KILL_MODE" == "true" || "$RESTART_MODE" == "true
   fi
   if [[ "$RENEW" == "true" || "$REBUILD" == "true" || "$UPDATE" == "true" ||
     -n "$PROJECT_PATH" || "$TUI_MODE" == "true" || "$WEB_FLAG_SET" == "true" ||
-    "$NETWORK_HOST" == "true" || -n "$CREDENTIALS_MODE" ||
+    "$NETWORK_HOST" == "true" || "$PRIVILEGED" == "true" || -n "$CREDENTIALS_MODE" ||
     "$NO_CLIMB" == "true" || -n "$PROJECT_DATA_DIR" || "$PASSED_PORT_SET" == "true" ||
     "$EXTRA_PORTS_SET" == "true" ||
     "$PASSWORD_SET" == "true" || "$AUTO_SET" == "true" ]]; then
@@ -1697,9 +1713,9 @@ if [[ -n "$CREDENTIALS_MODE" ]]; then
     error_exit "--no-credentials-seed aplica al arranque del contenedor; no se combina con los comandos de credenciales."
   fi
   if [[ "$TUI_FLAG_SET" == "true" || "$WEB_FLAG_SET" == "true" || "$PASSED_PORT_SET" == "true" ||
-    "$EXTRA_PORTS_SET" == "true" || "$NETWORK_HOST" == "true" || "$PASSWORD_SET" == "true" ||
-    "$AUTO_SET" == "true" ]]; then
-    error_exit "Los comandos de credenciales no aceptan flags de ejecución (--port/--tui/--web/--password/--extra-ports/--network-host/--auto)."
+    "$EXTRA_PORTS_SET" == "true" || "$NETWORK_HOST" == "true" || "$PRIVILEGED" == "true" ||
+    "$PASSWORD_SET" == "true" || "$AUTO_SET" == "true" ]]; then
+    error_exit "Los comandos de credenciales no aceptan flags de ejecución (--port/--tui/--web/--password/--extra-ports/--network-host/--privileged/--auto)."
   fi
   case "$CREDENTIALS_MODE" in
   set | sync)
@@ -1912,6 +1928,11 @@ if [[ "$CREDENTIALS_SEED" == "false" ]]; then
   echo -e "${BLUE}[INFO]${NC} Siembra de credenciales desactivada (--no-credentials-seed)."
 fi
 
+PRIVILEGED_ARGS=()
+if [[ "$PRIVILEGED" == "true" ]]; then
+  PRIVILEGED_ARGS=(--privileged)
+fi
+
 NETWORK_ARGS=()
 if [[ "$NETWORK_HOST" == "true" ]]; then
   NETWORK_ARGS=(--network host)
@@ -2000,6 +2021,7 @@ echo -e "${BLUE}[INFO]${NC} Imagen: ${OPENCODE_IMAGE}"
 
 run_opencode_container() {
   podman run "$@" \
+    "${PRIVILEGED_ARGS[@]}" \
     "${NETWORK_ARGS[@]}" \
     "${PORT_ARGS[@]}" \
     "${EXTRA_PORT_ARGS[@]}" \

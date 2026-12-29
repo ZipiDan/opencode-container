@@ -17,6 +17,23 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ### Added
 
+- **`opencode.sh --privileged`**: flag opcional (apagado por defecto, aplica en web
+  y TUI) que pasa `--privileged` a `podman run`: da todas las capabilities dentro
+  del user namespace del contenedor (no root en el host) para correr Podman
+  anidado. Se rechaza combinado con comandos de credenciales y mundo GESTIÓN, y
+  se conserva en `--restart` vía `.Config.CreateCommand`. Help y ejemplo
+  `--privileged --extra-ports 8181`.
+- **Skill global `image-to-svg`**: vectoriza imágenes (line art, logos, bocetos e
+  ilustraciones en B/N o grises) a SVG editable con Potrace por capas
+  (`scripts/img2svg.py`) y compara el resultado contra la referencia con Chromium
+  (`scripts/compare_svg.py`: SSIM, PSNR, MAE, IoU). Anunciada por su `description`
+  breve y cargada solo a pedido (progressive disclosure de opencode). Imagen:
+  `potrace`, `python3-numpy` y `python3-skimage` (SSIM opcional) horneados.
+  Endurecida tras auditoría de `cyberseguridad`: binarios por ruta de sistema,
+  SVG sanitizado y Chromium sin JS/red (baja a `nobody` como root), colores
+  validados, escritura atómica y topes de recursos. Tres modos (`--mode
+  contours|tones|color`); el modo color usa KMeans + KNN (`scikit-learn`) con
+  `--colors N` (default 24) y traza una capa por color; `python3-sklearn` en la imagen.
 - **Skill `mermaid2png` v3 — exportación SVG compatible con Inkscape**: `-f svg|both`
   suma salida `.svg` (y combinada con PNG), `--keep-arrows` y corrige `--all`
   (`nargs="*"`). `scripts/inline-svg.js` convierte el SVG de Mermaid en texto nativo

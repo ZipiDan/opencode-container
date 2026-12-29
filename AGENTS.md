@@ -211,6 +211,22 @@ Since v2.7.0-pre1 local scope (`<proyecto>/.opencode/{agents,skills,commands}/`,
 
 The skills stage deploys skills from **two sources** to the **global** opencode skills directory (`skills/<nombre>/SKILL.md`, one level): an agent's own `skills/<nombre>/` folder and the standalone `src/skills/<nombre>/` tree (skills with no owning agent, e.g. `frontend-slides`, `mermaid2png`). The whole standalone tree is copied (scripts/templates included). Because opencode requires unique skill names across all locations, duplicate names **between both sources** are rejected. The `.md` files under `*/skills/` are never treated as agents, and meta-docs without `mode:` (e.g. `upgrade-heinzel.md`) are not deployed.
 
+### Skill global `image-to-svg`
+
+`src/skills/image-to-svg/` (global, anunciada por `description` y cargada solo a pedido)
+vectoriza imágenes a SVG editable con tres modos (`--mode contours|tones|color`; si el
+usuario no elige, se pregunta): por defecto `tones` en blanco/negro/grises (`scripts/img2svg.py`
+separa capas silueta gris + tinta y traza cada máscara con Potrace, Otsu automático, escala
+2x), `contours` solo tinta, y `color` (`--colors N`, default 24) con KMeans (scikit-learn)
+para los N colores principales + KNN (`NearestNeighbors`, k=1) para asignar píxeles y traza una
+capa por color;
+`scripts/compare_svg.py` sanitiza el SVG, lo renderiza como `<img>` bajo CSP con el
+Chromium del sistema (`--no-sandbox` y usuario `nobody` si corre como root; sin red) y
+compara contra la referencia (SSIM opcional con `scikit-image`, PSNR, MAE, IoU). En la
+imagen van `potrace`, `python3-pil`, `python3-numpy`, `python3-skimage` y `python3-sklearn`.
+No reconstruye semántica del dibujo. Auditoría de `cyberseguridad` en
+`documents/reports/`; `INSTRUCCIONES-opencode-container.md` del tarball no se despliega.
+
 ### Skill global `frontend-slides`
 
 `src/skills/frontend-slides/` (v1, vendorizada de `zarazhangrui/frontend-slides`, MIT) genera presentaciones HTML autocontenidas desde cero o convirtiendo un PPT, con descubrimiento visual de estilo anti-"AI slop", 34 bold templates y export a PDF local. **Vercel excluido** (no publica en terceros). Dependencias **horneadas y offline** en la imagen: `python-pptx` (conversión PPT), `playwright` (export PDF) y `@mermaid-js/mermaid-cli` (para `mermaid2png`), ambos apuntando al **único Chromium del sistema** (`/usr/bin/chromium`, vía `PLAYWRIGHT_CHROMIUM_EXECUTABLE` y `PUPPETEER_EXECUTABLE_PATH`) para no duplicar ~128 MB de navegador. En host, `bash scripts/deps.sh doctor` verifica y `bash scripts/deps.sh install` las aísla en `.deps/`. Se invoca con el comando `/frontend-slides` o cargando la skill por su `description`. **Regla para todo consumidor de Chromium** (hoy: `export-slides.mjs` y `mermaid2png`): el contenedor corre como root, así que cada invocación necesita `--no-sandbox` — `export-slides.mjs` lo fija en `LAUNCH_OPTIONS` y `mermaid2png.py` pasa un puppeteer-config con `-p`. Una herramienta nueva que renderice HTML (una tercera skill, un comando) debe hacer lo mismo o Chromium no arranca (`Running as root without --no-sandbox is not supported`).

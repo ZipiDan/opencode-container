@@ -269,13 +269,35 @@ function llenarVoces() {
 }
 
 async function api(ruta, { metodo = "GET", cuerpo } = {}) {
-  const opciones = { method: metodo, credentials: "same-origin", headers: {} };
+  const opciones = { method: metodo, credentials: "same-origin", cache: "no-store", headers: {} };
+  if (metodo !== "GET") {
+    opciones.headers["X-Speak-CSRF"] = "1";
+  }
   if (cuerpo !== undefined) {
     opciones.headers["Content-Type"] = "application/json";
     opciones.body = JSON.stringify(cuerpo);
   }
   const respuesta = await fetch(ruta, opciones);
-  return respuesta.json();
+  let datos = null;
+  try {
+    datos = await respuesta.json();
+  } catch (error) {
+    datos = null;
+  }
+  if (!respuesta.ok) {
+    const fallo = new Error((datos && datos.error) || "HTTP " + respuesta.status);
+    fallo.status = respuesta.status;
+    throw fallo;
+  }
+  return datos || {};
+}
+
+function textoError(error) {
+  if (error && error.status === 401) {
+    return "sesión no válida: abrí de nuevo el enlace con token que imprime el launcher";
+  }
+  if (error && error.message) return error.message;
+  return "sin conexión con speakd";
 }
 
 function formatearTiempo(segundos) {
@@ -512,7 +534,7 @@ async function iniciarPlay(item) {
       mensaje.textContent = resultado.salida || "reproduciendo";
     }
   } catch (error) {
-    mensaje.textContent = "sin conexión con speakd";
+    mensaje.textContent = textoError(error);
   } finally {
     lanzando = false;
   }
@@ -549,7 +571,7 @@ async function avanzarCola() {
       mensaje.textContent = resultado.salida || "reproduciendo";
     }
   } catch (error) {
-    mensaje.textContent = "sin conexión con speakd";
+    mensaje.textContent = textoError(error);
   } finally {
     lanzando = false;
   }
@@ -565,7 +587,7 @@ async function accion(ruta, nombre) {
       mensaje.textContent = resultado.salida || nombre;
     }
   } catch (error) {
-    mensaje.textContent = "sin conexión con speakd";
+    mensaje.textContent = textoError(error);
   }
   await actualizarEstado();
 }
@@ -588,7 +610,7 @@ async function buscar(ms) {
       mensaje.textContent = resultado.salida || "ok";
     }
   } catch (error) {
-    mensaje.textContent = "sin conexión con speakd";
+    mensaje.textContent = textoError(error);
   } finally {
     lanzando = false;
   }
@@ -615,7 +637,12 @@ async function actualizarEstado() {
     if (datos.ok === false && datos.error) mensaje.textContent = String(datos.error);
     renderizar();
   } catch (error) {
-    estado.textContent = "sin conexión con speakd";
+    estado.textContent = textoError(error);
+    if (error && error.status === 401) {
+      mensaje.textContent =
+        "La cookie de sesión vieja ya no sirve. Abrí la URL con token que imprimió el launcher.";
+      return;
+    }
   }
   programarSondeo();
   if (!lanzando && !estadoActual.activo && cola.length > 0) {

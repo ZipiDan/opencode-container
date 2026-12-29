@@ -71,7 +71,9 @@ tal como estaba.
   proyecto (ver [`filetunnel` más abajo](#filetunnel--gestor-de-archivos-con-esteroides)).
 - **Respuestas habladas con `/speak`**: convierte el pedido en un resumen breve
   para escuchar, lo muestra y lo reproduce con Kitten TTS local (sin red). Se
-  controla desde la skill `speak`: pausar, reanudar y detener.
+  controla desde la skill `speak`: pausar, reanudar y detener. En la interfaz
+  web, un reproductor chico sigue la reproducción en vivo: texto, avance, pausa,
+  saltos, historial y una cola para encadenar audios.
 - **Tus carpetas locales, primero**: el contenedor trabaja sobre tus directorios
   reales; nada de islas desconectadas.
 - **Un solo flujo de actualización** para el contenedor y para opencode tradicional.
@@ -223,11 +225,29 @@ texto se muestra pero no se reproduce. Voces embebidas:
 
 ### Mini reproductor Web
 
-En modo web el launcher levanta también un reproductor/visor (ventana o pestaña
-aparte; no modifica la interfaz de opencode) que controla la reproducción real
-de `speak` —la misma que lanza `/speak`— y no un audio paralelo del navegador:
-muestra el estado, el texto y los trozos en curso, barra de progreso con
-tiempo, controles, cola interactiva y las últimas 5 reproducciones.
+En modo web, el mismo `speak` que usa `/speak` tiene una página propia —se abre
+en una pestaña o ventana chica y no toca la interfaz de opencode—. No es un
+audio paralelo: la página muestra y controla la reproducción real, la que
+lanzaste vos o el agente.
+
+Lo que se nota al usarlo:
+
+- **Seguís el texto.** La página muestra el texto y resalta el trozo que está
+  sonando, con la barra y los tiempos corriendo al ritmo del audio. Si la abrís
+  a mitad de una reproducción, ya está todo en su lugar.
+- **Control que responde.** Pausar, reanudar y detener se aplican sobre la misma
+  reproducción. Arrastrar la barra o usar **-10, -5, +5 y +10 s** salta sobre lo
+  que ya fue sintetizado sin volver a procesarlo; sólo se genera lo que falta si
+  vas más allá de lo que existe. Volver atrás es inmediato.
+- **Las últimas 5.** Cada reproducción reciente queda a mano para volver a
+  escucharla, encolarla o traer su texto al editor.
+- **Cola.** Encolá textos o entradas del historial y se encadenan solos al
+  terminar el actual; cada uno se puede quitar o adelantar.
+- **Abrir en ventana.** Queda como una ventanita aparte, lista para dejar al
+  costado.
+
+Para probarlo, pedile `/speak` algo y seguí el enlace `[Abrir reproductor]`; o
+abrí la URL con token que imprime el launcher al arrancar.
 
 **Arranque, puerto y sesión**
 
@@ -237,61 +257,28 @@ tiempo, controles, cola interactiva y las últimas 5 reproducciones.
   imprime la URL `http://127.0.0.1:<puerto>/?token=<token>` justo debajo del link
   de acceso de opencode.
 - **Token → cookie**: el token de un solo uso se canjea por una cookie de sesión
-  `HttpOnly; SameSite=Strict` (derivada del token, nunca el token crudo). Después
-  la página, la API y la ventana emergente comparten esa cookie. El enlace
+  `HttpOnly; SameSite=Strict` (derivada de un secreto persistente en el estado
+  del proyecto, nunca del token crudo). Después la página, la API y la ventana
+  emergente comparten esa cookie, que sobrevive reinicios y reconstrucciones de
+  la imagen: abrir el enlace con token una vez alcanza. El enlace
   `[Abrir reproductor](http://127.0.0.1:<puerto>/)` que muestra `/speak` no lleva
   token. El puerto queda alcanzable desde la red local (como la web de opencode),
   así que la cookie y el token inicial son secretos.
 - **`OPENCODE_NO_SPEAK_WEB=1`** omite el reproductor Web. En modo TUI no se
   levanta (`speakd` no corre): ahí está el plugin TUI. Con `--network-host` no
   se agrega `-p` porque el puerto ya es del host.
-- `speakd` (`src/tools/speak-web/speakd.py`) corre dentro del contenedor y
-  `entrypoint.sh` lo inicia en segundo plano cuando `SPEAK_WEB_PORT` está
-  definido. El launcher publica `-p N:N`, define `SPEAK_WEB_PORT` y
-  `SPEAK_WEB_TOKEN` y muestra la URL; `index.html` se sirve desde
-  `/usr/local/share/speak-web/index.html`.
 
-**Reproducción por trozos y estado en vivo**
+**Detrás**
 
-1. `speak play` (llamado por `/speak` o por **Reproducir** de la página vía
-   `POST /api/play`) parte el texto con el chunker de Rust; el worker sintetiza
-   los trozos en orden, los encola al audio del host y publica su estado por el
-   socket de control (`speak state`): texto, trozos (`pendiente`,
-   `sintetizando`, `en_cola`, `sonando`, `terminado`, `omitido`), duración de
-   cada uno, progreso y total.
-2. `GET /api/state` es un proxy autenticado de `speak state` que devuelve el job
-   activo y el historial de las **últimas 5 reproducciones** (texto, idioma,
-   voz, fecha; `history.json` en el runtime privado del worker, `0600`, sin
-   duplicados de texto/idioma/voz). El historial lo escribe `speak play`, así que
-   aparece igual si el audio lo lanzó `/speak` desde el agente.
-3. La página consulta `/api/state` en vivo (cada 250 ms con reproducción activa
-   y 1 s inactiva). Si se abre a mitad de una reproducción muestra en seguida el
-   texto y el trozo que está sonando, la barra de progreso y el tiempo
-   transcurrido/total; los estados de los trozos avanzan solos.
-4. Controles: **Reproducir**, **Encolar**, **Pausar**, **Reanudar**, **Detener**,
-   barra de progreso arrastrable y saltos **-10 s, -5 s, +5 s y +10 s**. El seek
-   (`POST /api/seek` → `speak seek`) reposiciona **reutilizando los trozos ya
-   sintetizados** desde la caché en disco del worker (clave por texto, idioma,
-   voz, velocidad y max_chars; `chunk-NNN.wav` privados, últimas 5 entradas);
-   sólo sintetiza los trozos que faltan si se salta más allá del audio ya
-   generado, y no recarga el modelo si todo está en caché. **Detener** vacía
-   también la cola local.
-5. **Cola interactiva**: Encolar (desde el texto o desde el historial) agrega
-   ítems a una cola de la página; al terminar la reproducción actual arranca el
-   siguiente automáticamente y cada ítem se puede quitar o reproducir ya.
-6. **Últimas 5 reproducciones**: vista previa con idioma, voz y fecha; botones
-   **Reproducir**, **Encolar** y **Usar** (carga el texto en el editor). Un
-   `play` nuevo reemplaza la reproducción anterior, como en `speak play`.
-7. El botón **Abrir en ventana** abre el reproductor con `window.open` en una
-   ventana chica e intenta cerrar la pestaña que la abrió (`window.close()`); el
-   navegador puede bloquear el cierre y entonces la pestaña queda abierta. Un
-   enlace Markdown no puede forzar una ventana de tamaño fijo.
-
-API JSON autenticada: `GET /api/state`, `GET /api/status`, `GET /api/voices`,
-`POST /api/play` (texto por stdin), `POST /api/seek`, `POST /api/pause`,
-`POST /api/resume` y `POST /api/stop`; el servidor valida texto (<= 65536 bytes
-UTF-8), idioma y voz. Los trozos se sintetizan en el worker de `speak`, no en
-`speakd`.
+El texto se parte en trozos con el chunker de Rust; el worker de `speak` los
+sintetiza, los encola al audio del host y publica su estado (`speak state`:
+trozo actual, estados, duración, progreso y total). `speakd` sirve la página y
+un proxy JSON (`/api/state`, `/api/play`, `/api/seek`, `/api/pause`, `/api/resume`,
+`/api/stop`); el texto viaja por **stdin** y se valida idioma, voz y largo.
+Los trozos ya generados se guardan en una caché privada por texto y parámetros
+(hasta 5 entradas) para que el seek no repita trabajo. El **Abrir en ventana**
+usa `window.open` y, si el navegador lo permite, cierra la pestaña original; un
+enlace Markdown no puede fijar el tamaño de ventana.
 
 ### Reproductor TUI (V1)
 

@@ -3,8 +3,10 @@
 
 """Tests de speakd con un `speak` falso en PATH (sin audio real)."""
 
+import hashlib
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -101,9 +103,11 @@ class SpeakdTest(unittest.TestCase):
                 "PATH": f"{cls.fake_dir}:{os.environ.get('PATH', '')}",
                 "SPEAK_WEB_TOKEN": TOKEN,
                 "FAKE_SPEAK_DIR": str(cls.fake_dir),
+                "XDG_STATE_HOME": str(cls.fake_dir / "state"),
             },
         )
         cls.env_patch.start()
+        speakd._SESSION_SECRET = None
 
         cls.server = speakd.makeServer("127.0.0.1", 0, SilentHandler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -118,7 +122,16 @@ class SpeakdTest(unittest.TestCase):
         cls.env_patch.stop()
         cls.tmp.cleanup()
 
-    def pedir(self, ruta, metodo="GET", cuerpo=None, token=TOKEN, cookie=None):
+    def pedir(
+        self,
+        ruta,
+        metodo="GET",
+        cuerpo=None,
+        token=TOKEN,
+        cookie=None,
+        headers=None,
+        tipo="application/json",
+    ):
         datos = None
         if cuerpo is not None:
             datos = cuerpo if isinstance(cuerpo, bytes) else json.dumps(cuerpo).encode("utf-8")
@@ -127,8 +140,10 @@ class SpeakdTest(unittest.TestCase):
             pedido.add_header("X-Speak-Token", token)
         if cookie is not None:
             pedido.add_header("Cookie", cookie)
-        if datos is not None:
-            pedido.add_header("Content-Type", "application/json")
+        if datos is not None and tipo is not None:
+            pedido.add_header("Content-Type", tipo)
+        for nombre, valor in (headers or {}).items():
+            pedido.add_header(nombre, valor)
         try:
             with urllib.request.urlopen(pedido, timeout=10) as respuesta:
                 return respuesta.status, json.loads(respuesta.read())
@@ -203,6 +218,94 @@ class SpeakdTest(unittest.TestCase):
         self.assertEqual(codigo, 401)
         self.assertEqual(datos, {"error": "no autorizado"})
 
+    def test_cookie_persiste_aunque_cambie_el_token(self):
+        cookie = self.cookie_sesion()
+        with mock.patch.dict(os.environ, {"SPEAK_WEB_TOKEN": "token-nuevo-de-otro-arranque"}):
+            codigo, datos = self.pedir("/api/state", token=None, cookie=cookie)
+        self.assertEqual(codigo, 200)
+        self.assertTrue(datos["ok"])
+
+    def test_cookie_legacy_se_migra_a_secreto_persistente(self):
+        legacy = hashlib.sha256(f"speak-web-session:{TOKEN}".encode()).hexdigest()
+        pedido = urllib.request.Request(self.base + "/api/state")
+        pedido.add_header("Cookie", f"speak_session={legacy}")
+        with urllib.request.urlopen(pedido, timeout=10) as respuesta:
+            self.assertEqual(respuesta.status, 200)
+            set_cookie = respuesta.headers.get("Set-Cookie", "")
+        self.assertIn("speak_session=", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        cookie_nueva = set_cookie.split(";", 1)[0]
+        self.assertNotEqual(cookie_nueva, f"speak_session={legacy}")
+        codigo, _ = self.pedir("/api/state", token=None, cookie=cookie_nueva)
+        self.assertEqual(codigo, 200)
+
+    # --- CSRF / validación de origen ---------------------------------------
+
+    def test_post_con_cookie_sin_csrf_es_403(self):
+        self.limpiar_registro()
+        cookie = self.cookie_sesion()
+        codigo, datos = self.pedir(
+            "/api/pause",
+            metodo="POST",
+            token=None,
+            cookie=cookie,
+            headers={"Origin": self.base},
+        )
+        self.assertEqual(codigo, 403)
+        self.assertIn("error", datos)
+        self.assertFalse((self.fake_dir / "argv.jsonl").exists())
+
+    def test_post_con_cookie_y_origen_ajeno_es_403(self):
+        cookie = self.cookie_sesion()
+        codigo, _ = self.pedir(
+            "/api/stop",
+            metodo="POST",
+            token=None,
+            cookie=cookie,
+            headers={"X-Speak-CSRF": "1", "Origin": "http://127.0.0.1:3000"},
+        )
+        self.assertEqual(codigo, 403)
+
+    def test_post_con_cookie_y_referer_ajeno_es_403(self):
+        cookie = self.cookie_sesion()
+        codigo, _ = self.pedir(
+            "/api/resume",
+            metodo="POST",
+            token=None,
+            cookie=cookie,
+            headers={"X-Speak-CSRF": "1", "Referer": "https://evil.example/pagina"},
+        )
+        self.assertEqual(codigo, 403)
+
+    def test_post_con_cookie_csrf_y_origen_ok(self):
+        cookie = self.cookie_sesion()
+        codigo, datos = self.pedir(
+            "/api/pause",
+            metodo="POST",
+            token=None,
+            cookie=cookie,
+            headers={"X-Speak-CSRF": "1", "Origin": self.base},
+        )
+        self.assertEqual(codigo, 200)
+        self.assertIn("pausado", datos["salida"])
+
+    def test_post_con_cookie_csrf_y_referer_ok(self):
+        cookie = self.cookie_sesion()
+        codigo, datos = self.pedir(
+            "/api/pause",
+            metodo="POST",
+            token=None,
+            cookie=cookie,
+            headers={"X-Speak-CSRF": "1", "Referer": self.base + "/"},
+        )
+        self.assertEqual(codigo, 200)
+        self.assertTrue(datos["ok"])
+
+    def test_post_con_token_header_no_exige_csrf(self):
+        codigo, datos = self.pedir("/api/pause", metodo="POST")
+        self.assertEqual(codigo, 200)
+        self.assertIn("pausado", datos["salida"])
+
     # --- página ------------------------------------------------------------
 
     def test_pagina_sin_token(self):
@@ -250,6 +353,10 @@ class SpeakdTest(unittest.TestCase):
         # La salida de speak se muestra como texto, nunca como HTML.
         self.assertIn("textContent", html)
         self.assertNotIn("innerHTML", html)
+        # La API por cookie manda el header CSRF no simple y no cachea fetch.
+        self.assertIn("X-Speak-CSRF", html)
+        self.assertIn('cache: "no-store"', html)
+        self.assertIn("sesión no válida", html)
         # El popup se abre desde el click y comparte la cookie de sesión.
         self.assertIn('window.open("/"', html)
         self.assertIn("window.close()", html)
@@ -399,6 +506,33 @@ class SpeakdTest(unittest.TestCase):
         self.assertEqual(codigo, 400)
         self.assertEqual(datos, {"error": "cuerpo JSON inválido"})
 
+    def test_play_exige_content_type_json(self):
+        for tipo in (None, "text/plain", "application/x-www-form-urlencoded"):
+            codigo, datos = self.pedir(
+                "/api/play",
+                metodo="POST",
+                cuerpo={"texto": "hola", "lang": "es", "voz": "diego"},
+                tipo=tipo,
+            )
+            self.assertEqual(codigo, 415, tipo)
+            self.assertIn("Content-Type", datos["error"])
+
+    def test_play_acepta_content_type_con_charset(self):
+        codigo, datos = self.pedir(
+            "/api/play",
+            metodo="POST",
+            cuerpo={"texto": "hola", "lang": "es", "voz": "diego"},
+            tipo="application/json; charset=utf-8",
+        )
+        self.assertEqual(codigo, 200)
+        self.assertTrue(datos["ok"])
+
+    def test_play_rechaza_surrogate_aislado(self):
+        crudo = b'{"texto":"\\ud800","lang":"es","voz":"diego"}'
+        codigo, datos = self.pedir("/api/play", metodo="POST", cuerpo=crudo)
+        self.assertEqual(codigo, 400)
+        self.assertEqual(datos, {"error": "texto inválido"})
+
     # --- seek --------------------------------------------------------------
 
     def test_seek_valido_formatea_segundos(self):
@@ -415,11 +549,38 @@ class SpeakdTest(unittest.TestCase):
             {"segundos": "5"},
             {"segundos": True},
             {"segundos": None},
+            {"segundos": 1e308},
+            {"segundos": 10**400},
+            {"segundos": speakd.MAX_SEEK_SEGUNDOS + 1},
             {},
         ):
             codigo, datos = self.pedir("/api/seek", metodo="POST", cuerpo=cuerpo)
             self.assertEqual(codigo, 400, cuerpo)
             self.assertIn("error", datos)
+
+    def test_conexion_parcial_se_cierra_por_timeout(self):
+        class HandlerCorto(speakd.SpeakHandler):
+            timeout = 0.2
+
+            def log_message(self, format, *args):
+                pass
+
+        server = speakd.makeServer("127.0.0.1", 0, HandlerCorto, max_conexiones=1)
+        hilo = threading.Thread(target=server.serve_forever, daemon=True)
+        hilo.start()
+        try:
+            with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=2) as sock:
+                sock.sendall(b"GET / HTTP/1.1\r\n")
+                sock.settimeout(2)
+                try:
+                    respuesta = sock.recv(1024)
+                except ConnectionResetError:
+                    respuesta = b""
+            self.assertEqual(respuesta, b"")
+        finally:
+            server.shutdown()
+            server.server_close()
+            hilo.join(timeout=5)
 
     def test_seek_json_invalido(self):
         codigo, datos = self.pedir("/api/seek", metodo="POST", cuerpo=b"{no es json")

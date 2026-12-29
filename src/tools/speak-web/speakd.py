@@ -21,6 +21,7 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -33,8 +34,11 @@ VOCES = {
 
 MAX_TEXTO = 65536  # bytes UTF-8 del texto a reproducir
 MAX_CUERPO = 1024 * 1024  # tope defensivo del cuerpo JSON completo
+MAX_SEEK_SEGUNDOS = 86400  # cota superior razonable para /api/seek
 SPEAK_TIMEOUT = 15  # segundos
 SESSION_COOKIE = "speak_session"
+HANDLER_TIMEOUT = 10  # segundos de espera por operación de socket
+MAX_CONEXIONES = 16  # tope de conexiones HTTP simultáneas
 
 CABECERAS_SEGURIDAD = {
     "Content-Security-Policy": (
@@ -59,9 +63,51 @@ def paginaPath() -> Path | None:
     return None
 
 
-def sessionCookieValue(token: str) -> str:
-    """Valor de la cookie de sesión derivado del token (nunca el token crudo)."""
-    return hashlib.sha256(f"speak-web-session:{token}".encode()).hexdigest()
+_SESSION_SECRET: str | None = None
+SESSION_SECRET_FILE = "session-secret"
+
+
+def sessionSecret() -> str:
+    """Secreto de sesión persistente en XDG_STATE_HOME (sobrevive reinicios).
+
+    La cookie se deriva de este secreto, no del token efímero del launcher;
+    abrir el enlace con token una vez alcanza para que la sesión siga válida
+    mientras el estado del proyecto se conserve.
+    """
+    global _SESSION_SECRET
+    if _SESSION_SECRET is not None:
+        return _SESSION_SECRET
+    estado = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    dir_speak = Path(estado) / "speak-web"
+    ruta = dir_speak / SESSION_SECRET_FILE
+    try:
+        if ruta.is_file():
+            valor = ruta.read_text(encoding="utf-8").strip()
+            if len(valor) >= 32:
+                _SESSION_SECRET = valor
+                return valor
+        dir_speak.mkdir(parents=True, exist_ok=True)
+        os.chmod(dir_speak, 0o700)
+        valor = secrets.token_hex(32)
+        tmp = ruta.with_name(f"{SESSION_SECRET_FILE}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as archivo:
+            archivo.write(valor)
+        os.replace(tmp, ruta)
+        os.chmod(ruta, 0o600)
+        _SESSION_SECRET = valor
+        return valor
+    except OSError:
+        # Sin state escribible: cookie derivada del token actual (no persiste).
+        token = os.environ.get("SPEAK_WEB_TOKEN", "")
+        _SESSION_SECRET = f"token:{token}"
+        return _SESSION_SECRET
+
+
+def sessionCookieValue(secreto: str | None = None) -> str:
+    """Valor de la cookie de sesión derivado del secreto persistente."""
+    valor = secreto if secreto is not None else sessionSecret()
+    return hashlib.sha256(f"speak-web-session:{valor}".encode()).hexdigest()
 
 
 def runCommand(
@@ -100,7 +146,11 @@ def parseTextRequest(datos: dict) -> tuple[tuple[str, str, str] | None, tuple[in
     texto = datos.get("texto")
     if not isinstance(texto, str) or not texto.strip():
         return None, (400, {"error": "texto vacío"})
-    if len(texto.encode("utf-8")) > MAX_TEXTO:
+    try:
+        largo = len(texto.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None, (400, {"error": "texto inválido"})
+    if largo > MAX_TEXTO:
         return None, (413, {"error": "texto demasiado largo"})
 
     lang = datos.get("lang", "es")
@@ -144,6 +194,8 @@ def apiPlay(handler: "SpeakHandler") -> tuple[int, dict]:
     codigo, datos = handler.readJson()
     if codigo == 413:
         return 413, {"error": "texto demasiado largo"}
+    if codigo == 415:
+        return 415, {"error": "Content-Type debe ser application/json"}
     if datos is None:
         return 400, {"error": "cuerpo JSON inválido"}
 
@@ -160,15 +212,21 @@ def apiSeek(handler: "SpeakHandler") -> tuple[int, dict]:
     codigo, datos = handler.readJson()
     if codigo == 413:
         return 413, {"error": "cuerpo demasiado grande"}
+    if codigo == 415:
+        return 415, {"error": "Content-Type debe ser application/json"}
     if datos is None:
         return 400, {"error": "cuerpo JSON inválido"}
 
     segundos = datos.get("segundos")
     if isinstance(segundos, bool) or not isinstance(segundos, (int, float)):
         return 400, {"error": "segundos inválido"}
-    if not math.isfinite(segundos) or segundos < 0:
+    try:
+        valor = float(segundos)
+    except (OverflowError, ValueError):
         return 400, {"error": "segundos inválido"}
-    ok, salida = runSpeak(["seek", f"{float(segundos):.3f}"])
+    if not math.isfinite(valor) or valor < 0 or valor > MAX_SEEK_SEGUNDOS:
+        return 400, {"error": "segundos inválido"}
+    ok, salida = runSpeak(["seek", f"{valor:.3f}"])
     return 200, {"ok": ok, "salida": salida}
 
 
@@ -186,6 +244,7 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
     """Atiende la página (GET /) y la API JSON (/api/*, con token)."""
 
     server_version = "speakd/2.0"
+    timeout = HANDLER_TIMEOUT
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         """Registra la petición sin query: el token viaja en ?token= al abrir la página."""
@@ -205,15 +264,21 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
         self.dispatch("POST")
 
     def dispatch(self, metodo: str) -> None:
-        ruta = urlsplit(self.path).path
+        try:
+            ruta = urlsplit(self.path).path
+        except ValueError:
+            return self.sendJson(400, {"error": "ruta inválida"})
         if ruta == "/":
             if metodo != "GET":
                 return self.sendJson(405, {"error": "método no permitido"})
             return self.sendPage()
         if not ruta.startswith("/api/"):
             return self.sendJson(404, {"error": "no encontrado"})
-        if not self.isAuthorized():
+        modo_auth = self.authMode()
+        if modo_auth is None:
             return self.sendJson(401, {"error": "no autorizado"})
+        if metodo != "GET" and modo_auth == "cookie" and not self.csrfValido():
+            return self.sendJson(403, {"error": "origen no permitido"})
         entrada = RUTAS.get(ruta)
         if entrada is None:
             return self.sendJson(404, {"error": "no encontrado"})
@@ -223,18 +288,45 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
         codigo, datos = accion(self)
         self.sendJson(codigo, datos)
 
-    def isAuthorized(self) -> bool:
+    def authMode(self) -> str | None:
+        self._cookie_legacy = False
         esperado = os.environ.get("SPEAK_WEB_TOKEN", "")
         if not esperado:
-            return False
+            return None
         recibido = self.headers.get("X-Speak-Token", "")
         if recibido and secrets.compare_digest(recibido.encode("utf-8"), esperado.encode("utf-8")):
-            return True
+            return "header"
         cookie = self.sessionCookie()
-        esperado_cookie = sessionCookieValue(esperado)
-        return bool(cookie) and secrets.compare_digest(
-            cookie.encode("utf-8"), esperado_cookie.encode("utf-8")
-        )
+        if not cookie:
+            return None
+        esperado_cookie = sessionCookieValue()
+        if secrets.compare_digest(cookie.encode("utf-8"), esperado_cookie.encode("utf-8")):
+            return "cookie"
+        # Cookie de sesión antigua derivada del token: se acepta y se migra al
+        # secreto persistente en la respuesta (así el navegador no queda roto).
+        cookie_legacy = sessionCookieValue(esperado)
+        if secrets.compare_digest(cookie.encode("utf-8"), cookie_legacy.encode("utf-8")):
+            self._cookie_legacy = True
+            return "cookie"
+        return None
+
+    def csrfValido(self) -> bool:
+        """Exige header no simple y origen del reproductor para peticiones con cookie."""
+        if self.headers.get("X-Speak-CSRF") != "1":
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        for cabecera in ("Origin", "Referer"):
+            valor = self.headers.get(cabecera)
+            if not valor:
+                continue
+            try:
+                parte = urlsplit(valor)
+            except ValueError:
+                return False
+            return parte.scheme in ("http", "https") and (parte.netloc or "").lower() == host
+        return False
 
     def sessionCookie(self) -> str:
         """Valor de la cookie de sesión de la petición, o cadena vacía."""
@@ -247,7 +339,12 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
         return morsel.value if morsel else ""
 
     def readJson(self) -> tuple[int, dict | None]:
-        """Lee el cuerpo JSON: (200, dict), (400, None) o (413, None) si excede el tope."""
+        """Lee el cuerpo JSON: (200, dict), (400, None), (413, None) o (415, None)."""
+        tipo = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if tipo != "application/json":
+            # El cuerpo queda sin leer: no reutilizar la conexión keep-alive.
+            self.close_connection = True
+            return 415, None
         try:
             largo = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -261,7 +358,7 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
         crudo = self.rfile.read(largo)
         try:
             datos = json.loads(crudo)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return 400, None
         if not isinstance(datos, dict):
             return 400, None
@@ -286,7 +383,7 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
 
     def sendSessionRedirect(self) -> None:
         """Canjea el token de la URL por una cookie HttpOnly y redirige a `/`."""
-        cookie = sessionCookieValue(os.environ.get("SPEAK_WEB_TOKEN", ""))
+        cookie = sessionCookieValue()
         self.send_response(303)
         self.send_header("Location", "/")
         self.send_header(
@@ -300,6 +397,12 @@ class SpeakHandler(http.server.BaseHTTPRequestHandler):
     def sendSecurityHeaders(self) -> None:
         for nombre, valor in CABECERAS_SEGURIDAD.items():
             self.send_header(nombre, valor)
+        if getattr(self, "_cookie_legacy", False):
+            self.send_header(
+                "Set-Cookie",
+                f"{SESSION_COOKIE}={sessionCookieValue()}; HttpOnly; SameSite=Strict; Path=/",
+            )
+            self._cookie_legacy = False
 
     def sendBytes(
         self,
@@ -333,13 +436,46 @@ RUTAS = {
 }
 
 
+class ServidorAcotado(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer con tope de conexiones simultáneas."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        direccion: tuple[str, int],
+        handler: type[http.server.BaseHTTPRequestHandler],
+        max_conexiones: int = MAX_CONEXIONES,
+    ):
+        super().__init__(direccion, handler)
+        self._cupo = threading.BoundedSemaphore(max(1, max_conexiones))
+
+    def process_request(self, request, client_address) -> None:
+        if not self._cupo.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._cupo.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._cupo.release()
+
+
 def makeServer(
     host: str,
     puerto: int,
     handler: type[http.server.BaseHTTPRequestHandler] = SpeakHandler,
-) -> http.server.ThreadingHTTPServer:
-    """Crea el servidor multihilo (los tests usan puerto efímero = 0)."""
-    return http.server.ThreadingHTTPServer((host, puerto), handler)
+    max_conexiones: int = MAX_CONEXIONES,
+) -> ServidorAcotado:
+    """Crea el servidor multihilo acotado (los tests usan puerto efímero = 0)."""
+    return ServidorAcotado((host, puerto), handler, max_conexiones)
 
 
 def parsePort(valor: str) -> int | None:

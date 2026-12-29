@@ -15,6 +15,22 @@ proyecto respeta [SemVer](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Security
+
+- **Sesión Web persistente de `speak`**: la cookie se deriva de un secreto
+  guardado en `XDG_STATE_HOME/speak-web/session-secret` (`0600`) en lugar del
+  token efímero del launcher; sobrevive reinicios/reconstrucciones y las
+  cookies derivadas del token actual se migran solas. La página usa
+  `cache: "no-store"` y muestra un error de sesión claro ante `401` en vez de
+  «sin reproducción activa».
+- **Reproductor Web de `speak` (auditoría `cyberseguridad` M-01/M-02)**: las
+  peticiones autenticadas por cookie ahora exigen el header no simple
+  `X-Speak-CSRF: 1` y `Origin`/`Referer` coincidente con el `Host`; `/api/play`
+  y `/api/seek` exigen `Content-Type: application/json`; el servidor tiene
+  timeout de socket (10 s) y un tope de 16 conexiones simultáneas. Se endureció
+  además la validación de `seek` (cota superior y enteros enormes), JSON/Unicode
+  malformado y rutas inválidas.
+
 ## [5.3.0] — 2026-12-29 · Skill `image-to-svg`, `mermaid2png` v3, `speak` Web/TUI y `--privileged`
 
 ### Added
